@@ -84,12 +84,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Binary log incrementals, the `nowo:site-backup:binlog-check` server probe, chain replays and restore drills failed
+  on a fresh volume: they create their staging directory directly under `backup.work_dir` with a non-recursive
+  `mkdir`, so when `work_dir` (default `var/site-backup/work`) did not exist yet all five attempts failed with
+  "Unable to create a private temporary directory for the backup staging tree". `PrivateTempDirectory` now creates a
+  missing `work_dir` first (recursively, `0700`, safe when another worker creates it at the same moment) and applies
+  the existing `work_dir` rules there too (never a symlink, owned by the PHP user, as full backups already did). The
+  per-run staging directory is still created exclusively (non-recursive `mkdir`, random name, `0700`). In 1.38.1 full
+  backups, imports and verifies were not affected (the archiver already created `work_dir`); without a configured
+  `work_dir` (direct construction) they keep staging in the system temp dir, which is never subject to these checks
+  (ZFC-M1: a root-owned `/tmp` stays usable for a non-root PHP user).
+- An unusable `work_dir` is now reported by name and path: "backup.work_dir missing / not writable: \"<path>\"",
+  instead of the generic message. `nowo:site-backup:binlog-check` gains a `work_dir` check (after `binaries`) and
+  stops there when it fails, instead of reporting the cause as "The server cannot be queried".
+
 ### Documentation
 
-- README and `docs/COVERAGE.md` publish the CI coverage figure: 99.10% Lines (10557/10653), 1821 tests (was 99.4%).
+- README and `docs/COVERAGE.md` publish the CI coverage figure: 99.08% Lines (10580/10678), 1834 tests (was 99.4%).
 
 ### Changed
 
+- Dev: `composer.lock` refreshed within the constraints (Symfony 7.4.24/25, UiKit 2.79.0, FormKit 2.25.2, Twig 3.31,
+  PHPUnit 10.5.67, Rector 2.9.2, PHPStan extensions); `composer audit` clean. Rector 2.9's `RemoveEmptyClassMethodRector`
+  is skipped for two duck-typed connection stand-ins whose empty methods the code under test calls.
 - PHP 8.6: `composer.json` allows PHP below 8.7 (was below 8.6). CI adds a forward-compatibility workflow with a
   PHP 8.6 cell and a Symfony 8.2 cell (both stable, no allowed failures).
 - Dev: Igor 0.11 (REQ-CS-008) — the existing `@igor-ignore` on the idempotent `AbstractCloner::$defaultCasters` registration moves onto the flagged lines (Igor 0.11 reads only the flagged line or the one above). `igor-php/igor-php` accepts `^0.11.0` (supersedes #86).

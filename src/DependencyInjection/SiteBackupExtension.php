@@ -718,7 +718,8 @@ final class SiteBackupExtension extends Extension implements PrependExtensionInt
             ])
             ->setArgument('$minExpirySeconds', (int) $database['binlog_min_expiry_seconds'])
             ->setArgument('$database', $url)
-            ->setArgument('$captureMode', (string) $database['binlog_capture']);
+            ->setArgument('$captureMode', (string) $database['binlog_capture'])
+            ->setArgument('$workDir', $workDir);
         $container->setAlias(BinlogPrerequisitesInterface::class, BinlogPrerequisites::class)->setPublic(false);
 
         $container->register(BinlogReplayer::class, BinlogReplayer::class)

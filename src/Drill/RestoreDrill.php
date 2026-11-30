@@ -27,7 +27,6 @@ use function preg_match;
 use function round;
 use function sort;
 use function strtolower;
-use function sys_get_temp_dir;
 
 /**
  * Restore drill (1.29+, Beacon Q-B8): loads a backup's dump into a throwaway schema, compares row counts and
@@ -71,7 +70,7 @@ final class RestoreDrill
         $expected = $this->expected($artifact);
 
         $started = hrtime(true);
-        $work    = PrivateTempDirectory::create('nowo-site-backup-drill-', $this->workDir ?? sys_get_temp_dir());
+        $work    = PrivateTempDirectory::create('nowo-site-backup-drill-', $this->workDir);
         $created = false;
 
         try {

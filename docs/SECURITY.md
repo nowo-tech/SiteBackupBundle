@@ -122,6 +122,9 @@ The site gate (`SetupRequestSubscriber`, the redirect to the wizard while setup 
   list is checked again before packing, and restore never writes them. `backup.forbidden_paths` adds patterns.
 - **Staging** happens in `backup.work_dir` (`0700`): per-run directories are removed in a `finally`; archives and
   sidecars are `0600` and are moved into `storage_dir` only when complete.
+  A missing `work_dir` is created `0700` (1.38.2+); the symlink and owner checks apply to the `work_dir` path itself
+  only, not to its parents (ZFC-L1): put `work_dir` under a parent that only the PHP user (or root) can write to, as the
+  default `var/site-backup/work` is. Without a configured `work_dir` the system temp dir is used unchecked.
 - **Database credentials** travel in `MYSQL_PWD` (dump, schema inspection, import), never argv; subprocess errors are
   redacted and cut; the importer keeps only the MySQL error code and line (never row data).
 - **Table rules** are validated against the live schema; names are checked against `[A-Za-z0-9_$]{1,64}` and passed as

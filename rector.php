@@ -3,6 +3,7 @@
 declare(strict_types=1);
 
 use Rector\Config\RectorConfig;
+use Rector\DeadCode\Rector\ClassMethod\RemoveEmptyClassMethodRector;
 use Rector\DeadCode\Rector\ClassMethod\RemoveUnusedPublicMethodParameterRector;
 use Rector\Symfony\CodeQuality\Rector\Class_\EventSubscriberToAttributeRector;
 use Rector\Symfony\Symfony72\Rector\StmtsAwareInterface\PushRequestToRequestStackConstructorRector;
@@ -39,6 +40,12 @@ return RectorConfig::configure()
             __DIR__ . '/src/EventSubscriber/ProductionSecretsGuardSubscriber.php',
             __DIR__ . '/src/EventSubscriber/SetupDbDoneRedirectSubscriber.php',
             __DIR__ . '/src/EventSubscriber/UnlocalizedDefaultLocaleSubscriber.php',
+        ],
+        // Rector 2.9: duck-typed connection stand-ins (anonymous classes) whose empty executeStatement() /
+        // executeQuery() are what the code under test calls; removing them makes the tests hit an undefined method.
+        RemoveEmptyClassMethodRector::class => [
+            __DIR__ . '/tests/Unit/LastMileCoverageTest.php',
+            __DIR__ . '/tests/Unit/Setup/Detector/DetectorsTest.php',
         ],
         RemoveUnusedPublicMethodParameterRector::class => [
             // castForVarDumper() is a VarDumper caster callback: VarDumper calls it with ($object, $array, ...); the

@@ -136,6 +136,15 @@
 
 ## Unreleased
 
+From **1.38.1**: `composer update nowo-tech/site-backup-bundle`. No configuration change.
+
+**`backup.work_dir` is created when missing.** Binary log captures, `nowo:site-backup:binlog-check`, chain replays
+and restore drills no longer fail on a fresh volume where `work_dir` does not exist yet: it is created `0700`
+(missing parents too). The rules full backups already applied to `work_dir` now hold on these paths as well: it must
+not be a symbolic link and must belong to the PHP user. `binlog-check` lists a new `work_dir` row; an unusable
+directory fails as "backup.work_dir missing / not writable: \"<path>\"". If you created `work_dir` by hand as another
+user (for example root in a Docker entrypoint), `chown` it to the PHP user.
+
 ## To 1.38.1
 
 From **1.38.0**:

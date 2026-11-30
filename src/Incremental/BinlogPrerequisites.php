@@ -5,9 +5,11 @@ declare(strict_types=1);
 namespace Nowo\SiteBackupBundle\Incremental;
 
 use InvalidArgumentException;
+use Nowo\SiteBackupBundle\Backup\PrivateTempDirectory;
 use Nowo\SiteBackupBundle\Database\MysqlDumpCommandFactory;
 use Nowo\SiteBackupBundle\Log\SecretRedactor;
 use Nowo\SiteBackupBundle\Process\ProcessDeadline;
+use RuntimeException;
 use SensitiveParameter;
 use Symfony\Component\Process\Process;
 use Throwable;
@@ -28,6 +30,7 @@ use function trim;
  * Default {@see BinlogPrerequisitesInterface} (1.36+). Checks, in order:
  *
  * - `binaries`: Oracle `mysqldump`, `mysql` and `mysqlbinlog` 8.0.26+ (the MariaDB tools cannot read MySQL binlogs);
+ * - `work_dir` (1.38.2+, when configured): the staging root exists (created 0700 when missing) and is writable;
  * - `server`: a reachable MySQL 8.0.26+ server (not MariaDB) with a `server_uuid`;
  * - `log_bin`: ON;
  * - `binlog_format`: ROW (MIXED is a warning, STATEMENT fails: `--database` filtering is unreliable);
@@ -52,12 +55,22 @@ final class BinlogPrerequisites implements BinlogPrerequisitesInterface
         #[SensitiveParameter]
         private readonly ?string $database = null,
         private readonly string $captureMode = IncrementalArtifact::FILTERED,
+        private readonly ?string $workDir = null,
     ) {
     }
 
     public function check(): array
     {
         $checks = [$this->binaries()];
+
+        if ($this->workDir !== null && $this->workDir !== '') {
+            $workDir  = $this->workDir();
+            $checks[] = $workDir;
+            if ($workDir->isFailure()) {
+                // Every server probe stages its option file in work_dir: they would all fail with the same cause.
+                return $checks;
+            }
+        }
 
         try {
             $version = $this->server->version();
@@ -126,6 +139,19 @@ final class BinlogPrerequisites implements BinlogPrerequisitesInterface
         return $problems === []
             ? Check::ok('binaries', implode(', ', $versions) . '.')
             : Check::fail('binaries', implode('; ', $problems) . ': install the Oracle MySQL client tools.');
+    }
+
+    /**
+     * 1.38.2+: the server probes and the captures stage their option files under backup.work_dir; a missing parent is
+     * created (0700), so only an unusable one fails here, by name and path.
+     */
+    private function workDir(): Check
+    {
+        try {
+            return Check::ok('work_dir', sprintf('"%s" is writable.', PrivateTempDirectory::ensureBase((string) $this->workDir)));
+        } catch (RuntimeException $e) {
+            return Check::fail('work_dir', $e->getMessage());
+        }
     }
 
     private function expiry(?string $value): Check
