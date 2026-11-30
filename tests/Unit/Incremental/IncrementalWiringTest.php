@@ -56,6 +56,8 @@ final class IncrementalWiringTest extends TestCase
         self::assertSame('/opt/mysql/bin/mysqlbinlog', $container->getDefinition(MysqlBinlogTool::class)->getArgument('$binary'));
         self::assertSame(86400, $container->getDefinition(BinlogPrerequisites::class)->getArgument('$minExpirySeconds'));
         self::assertSame('/opt/mysql/bin/mysqlbinlog', $container->getDefinition(BinlogPrerequisites::class)->getArgument('$binaries')['mysqlbinlog']);
+        // 1.38.2: binlog-check names an unusable work_dir instead of a failed server query.
+        self::assertSame($container->getDefinition(MysqlClientBinlogServer::class)->getArgument('$workDir'), $container->getDefinition(BinlogPrerequisites::class)->getArgument('$workDir'));
 
         // PP-M4 / PP-L6 / PP-M3: dedicated accounts, TLS options and the capture mode.
         $container = $this->load(['backup' => ['database' => [

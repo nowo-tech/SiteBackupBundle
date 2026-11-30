@@ -376,7 +376,8 @@ the data back unmasked). A chain cannot start on a schema without tables (clear 
   `var/site-backup/work`): captures, option files and staging live there in owner-only directories tagged with the
   owner process, so a killed worker's leftovers are removed by the next backup or `nowo:site-backup:cleanup`.
 - Check it all with `bin/console nowo:site-backup:binlog-check` (exit 0 when nothing fails; warnings are allowed). It
-  also warns when the backup account holds `ALL` / `SUPER` / `SYSTEM_VARIABLES_ADMIN` on `*.*`, and reports other
+  checks `backup.work_dir` (1.38.2+: created `0700` when missing; "missing / not writable" with the path otherwise),
+  and also warns when the backup account holds `ALL` / `SUPER` / `SYSTEM_VARIABLES_ADMIN` on `*.*`, and reports other
   application schemas on the server (a warning with `binlog_capture: raw`).
 
 Credentials: the binlog tools read them from an option file (`--defaults-file`, mode 0600, in a private directory

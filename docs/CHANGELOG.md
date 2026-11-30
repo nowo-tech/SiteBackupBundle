@@ -84,6 +84,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Binary log incrementals, the `nowo:site-backup:binlog-check` server probe, chain replays and restore drills failed
+  on a fresh volume: they create their staging directory directly under `backup.work_dir` with a non-recursive
+  `mkdir`, so when `work_dir` (default `var/site-backup/work`) did not exist yet all five attempts failed with
+  "Unable to create a private temporary directory for the backup staging tree". `PrivateTempDirectory` now creates a
+  missing `work_dir` first (recursively, `0700`, safe when another worker creates it at the same moment) and applies
+  the existing `work_dir` rules there too (never a symlink, owned by the PHP user, as full backups already did). The
+  per-run staging directory is still created exclusively (non-recursive `mkdir`, random name, `0700`). Full backups,
+  imports and verifies were not affected (the archiver already created `work_dir`).
+- An unusable `work_dir` is now reported by name and path: "backup.work_dir missing / not writable: \"<path>\"",
+  instead of the generic message. `nowo:site-backup:binlog-check` gains a `work_dir` check (after `binaries`) and
+  stops there when it fails, instead of reporting the cause as "The server cannot be queried".
+
 ### Documentation
 
 - README and `docs/COVERAGE.md` publish the CI coverage figure: 99.10% Lines (10557/10653), 1821 tests (was 99.4%).
