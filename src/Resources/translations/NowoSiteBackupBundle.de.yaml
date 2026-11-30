@@ -180,7 +180,7 @@ settings:
   label: 'Website-Sicherung'
   intro: 'Laufzeiteinstellungen des Sicherungs-Bundles. Leeres Feld = Wert aus der Konfiguration (env). Verbindungs-URLs, Schlüssel und Passwörter bleiben in der Umgebung.'
   process_timeout: 'Zeitlimit für Unterprozesse (Sekunden)'
-  process_timeout_help: 'Gesamt- und Leerlauf-Zeitlimit von tar, mysqldump, mysql und den Konsolenschritten der Einrichtung (30 bis 604800).'
+  process_timeout_help: 'Gesamt- und Leerlauf-Zeitlimit von tar, mysqldump, mysql und den Konsolenschritten der Einrichtung. Höchstens runtime_settings.max_process_timeout (Standard: der konfigurierte Wert), standardmäßig also nur niedriger.'
   retention_keep_last: 'Die letzten N Sicherungen behalten'
   retention_max_age_days: 'Auch Sicherungen jünger als N Tage behalten'
   retention_help: 'Lokale Aufbewahrung nach jeder erfolgreichen Sicherung. Ein ungültiger Wert löscht nichts.'

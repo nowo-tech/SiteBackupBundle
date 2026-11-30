@@ -24,7 +24,8 @@ Root key: `nowo_site_backup`.
 | `subscriber_priority` | `31` | After router (exclusions / attributes) |
 | `process_timeout` | `600` | Hard **and** idle timeout (seconds, min 30) of every subprocess: `tar`, `database_dump_command`, `nowo:site-backup:db-dump` and console setup steps. On expiry the process tree is killed — see [Timeouts](#timeouts-req-runtime-001) |
 | `runtime_settings.source` | `config` | (1.40+, REQ-RUNTIME-004) Where the runtime settings come from: `config` (bundle configuration and env, the 1.39 behaviour) or `instance_settings` (the `site_backup` section of `nowo-tech/instance-settings-bundle` over the configuration). See [Runtime settings](#runtime-settings-req-runtime-004) |
-| `runtime_settings.max_process_timeout` | `null` | (1.40+, env-only) Highest `process_timeout` a store may set; `null` = `process_timeout`, so a store can only lower it. The operation / setup lock TTL and the stale-restore window always cover the timeout in use (see [Runtime settings](#runtime-settings-req-runtime-004)). 30–604800 |
+| `runtime_settings.max_process_timeout` | `null` | (1.40+, env-only) Highest `process_timeout` any provider may serve (a store, Instance Settings or a host alias): every value is capped at it. `null` = `process_timeout`, so a provider can only lower it. The operation / setup lock TTL and the stale-restore window are computed from it, so they always cover the timeout in use (see [Runtime settings](#runtime-settings-req-runtime-004)). 30–604800 |
+| `runtime_settings.allow_store_retention` | `false` | (1.40+, env-only) With no `backup.retention` rule configured (nothing is deleted), may a store enable a local retention? `false` = a stored retention is ignored. With a configured rule a store can only keep more, whatever this flag |
 | `bump_time_limit` | `false` | (v1.16+) `set_time_limit()` on main requests under `panel.path_prefix` and `setup.path_prefix` (incl. `/{locale}` variants) so a short prod `max_execution_time` / FrankenPHP worker timer does not kill dump, restore or migrate subprocesses mid-pipe. Other requests keep the host limit |
 | `bump_time_limit_seconds` | `null` | Value for `set_time_limit()` when `bump_time_limit` is on; `null` = `process_timeout`, `0` = unlimited |
 | `conflict_response.status` | `409` | (1.37+, REQ-RUNTIME-003) Status of the panel and setup wizard when another backup / restore / setup run holds the lock: `409`, or `503` for clients that only retry on 503. Always with `Retry-After` and `X-Conflict-Code: CONFLICT_001` (nothing was done). See [Concurrency](CONCURRENCY.md) |
@@ -77,7 +78,7 @@ Root key: `nowo_site_backup`.
 | `backup.database.required_tables` / `backup.database.migrations_table` | `[]` / `doctrine_migration_versions` | (1.28+) Tables a table rule can never skip nor dump without rows |
 | `restore.progress_file` | `%kernel.project_dir%/var/site-backup/restore-progress.json` | Polled by the loading UI. v1.19+: excluded from archives and never overwritten by a restore, also outside `var/site-backup/` |
 | `restore.protected_paths` | `.env.local`, `var/site-backup` | Never overwritten on apply (in addition to `var/site-backup/` and, v1.19+, the configured `backup.storage_dir`, `restore.progress_file`, `storage.history_file` and `setup.progress_file`) |
-| `restore.stale_after_seconds` | `null` (= 2 × `process_timeout`) | (v1.19+) An *active* restore whose progress was not updated for this many seconds is treated as abandoned (worker killed / crashed mid-restore): the loading page (and its 503) stops being served, `progress.json` reports `active: false` and a new restore may start (its log records the abandoned one). `0` = never (pre-1.19: a dead worker kept the site in 503 until the progress file was edited). Since the next release a running restore writes heartbeats during archive hashing, extraction and file apply (at most every 5 s, or every third of this value when smaller), so this is the time since the last heartbeat, not the length of a single step |
+| `restore.stale_after_seconds` | `null` (= 2 × `process_timeout`) | (v1.19+) An *active* restore whose progress was not updated for this many seconds is treated as abandoned (worker killed / crashed mid-restore): the loading page (and its 503) stops being served, `progress.json` reports `active: false` and a new restore may start (its log records the abandoned one). `0` = never (pre-1.19: a dead worker kept the site in 503 until the progress file was edited). Since the next release a running restore writes heartbeats during archive hashing, extraction and file apply (at most every 5 s, or every third of this value when smaller), so this is the time since the last heartbeat, not the length of a single step. 1.40+: at least 2 × max(`process_timeout`, `runtime_settings.max_process_timeout`); a smaller explicit value is raised, `0` is kept |
 | `storage.history_file` | `%kernel.project_dir%/var/site-backup/history.jsonl` | Backup / restore / delete history (JSON lines) shown on the panel history page. v1.19+: excluded from archives and never overwritten by a restore |
 | `exclusions.paths` | `[]` | Exact request paths (`getPathInfo()`) that are never replaced by the loading page while a restore runs |
 | `exclusions.path_prefixes` | `[]` | Path prefixes never replaced by the loading page nor redirected by the setup gate. `web_ui.path_prefix`, `setup.path_prefix` and (1.21) `/_wdt/`, `/_profiler/` are always added |
@@ -308,11 +309,15 @@ The bundle validates every value it receives, whatever the provider (a provider 
 - `process_timeout` is clamped to 30–604800 and `stats_lock_wait_timeout` to 1–31536000. An unreadable value keeps the configured one. The rejected keys are logged; their values never are.
 - The retention deletes backups, so it **fails closed**. A negative or unreadable `keep_last` / `max_age_days` turns the whole retention off for that backup, nothing is deleted, and `SiteBackup: backup.retention is invalid …; nothing was deleted.` is logged.
 
-A store (Instance Settings) layered over the configuration can never weaken it (`SiteBackupConfig::with()`, audit ZFL). A bounded value is reported in the settings warning by its key:
+Values from a provider are bounded by the configuration (audits ZFL and ZFL-v). A bounded value is reported in the settings warning by its key:
 
-- **`process_timeout`** is capped at the env-only `runtime_settings.max_process_timeout`, which defaults to the configured `process_timeout`. So by default a store can only lower it. The shared operation / setup lock TTL is computed at every acquire and refresh as max(configured TTL, 4 × timeout in use + 300 s), and a derived stale-restore window as max(2 × configured, 2 × timeout in use). No subprocess outlives its lock, whatever the provider.
-- **`retention_keep_last` / `retention_max_age_days`** are raised to at least the configured rule, and at least 1. A store can keep more backups, never delete more. A store value of `0` becomes `1`, or the configured value.
-- **`drill_stats_lock_wait_timeout`** is capped at the configured value (default 5 s). A store can shorten the table lock wait of the statistics, never lengthen the write stall (ZFF-L3).
+- **`process_timeout`, every provider.** The value is capped at the env-only `runtime_settings.max_process_timeout`, which defaults to the configured `process_timeout`. This applies to the configured provider, Instance Settings and a host alias alike (`BoundedSiteBackupConfigProvider` decorates the port). So by default a provider can only lower the timeout.
+- **Lock TTL.** The shared operation / setup lock TTL is computed at every acquire and refresh as max(4 × max(configured, ceiling) + 300 s, 4 × timeout in use + 300 s).
+- **Stale-restore window.** It is computed from the configuration only, never from a store, as max(`restore.stale_after_seconds`, 2 × max(configured timeout, ceiling)). The restore gate runs on every request while the database is being replaced, so it must not read a store. An explicit window smaller than that is raised; `0` (never stale) is kept. No subprocess outlives its lock or its window.
+- **`retention_keep_last` / `retention_max_age_days`, from a store.** These go through `SiteBackupConfig::with()`:
+  - With a configured rule, a stored rule is raised to at least that rule, and at least 1. A store can only keep more.
+  - With no configured rule (the default, which deletes nothing), a stored rule is ignored, unless the env-only `runtime_settings.allow_store_retention: true` is set. Only then can a store enable a retention, minimum 1, where 1 keeps only the newest backup.
+- **`drill_stats_lock_wait_timeout`, from a store.** It is capped at the configured value (default 5 s). A store can shorten the table lock wait of the statistics, never lengthen the write stall (ZFF-L3).
 
 **Env-only.** Every other setting is env-only and never comes from a database. This covers:
 
@@ -322,7 +327,7 @@ A store (Instance Settings) layered over the configuration can never weaken it (
 - every security switch: the password gate, the login throttle, the production guard and the extract limits;
 - compile-time wiring: the dumper, the storage and work directories, the remote target and the locales;
 - the setup-phase TTLs, which are needed before the database exists;
-- `restore.stale_after_seconds`. The restore loading page reads it while the database is being replaced, so a database read there could hang on a table lock. It is resolved at runtime from the configuration.
+- `restore.stale_after_seconds`. The restore loading page reads it while the database is being replaced, so a database read there could hang on a table lock. The window is computed from the configuration only (an env placeholder is resolved at runtime), and it covers the timeout ceiling.
 
 The Instance Settings section has no field for these settings, and the provider reads only the five runtime keys. A value stored under any other key is ignored.
 
@@ -341,6 +346,7 @@ The declared list below is also `Nowo\SiteBackupBundle\Settings\SiteBackupSettin
 | `drill_stats_lock_wait_timeout` | int | `5` | no | no | `backup.drill.stats_lock_wait_timeout` | — |
 | `runtime_settings.source` | string | `config` | no | yes | `runtime_settings.source` | — |
 | `runtime_settings.max_process_timeout` | int | `null` | no | yes | `runtime_settings.max_process_timeout` | — |
+| `runtime_settings.allow_store_retention` | bool | `false` | no | yes | `runtime_settings.allow_store_retention` | — |
 | `backup.database.url` | url | `%env(default::DATABASE_URL)%` | yes | yes | `backup.database.url` | `DATABASE_URL` |
 | `backup.database.binlog_url` | url | `null` | yes | yes | `backup.database.binlog_url` | — |
 | `backup.database.binlog_fallback_to_database_url` | bool | `false` | no | yes | `backup.database.binlog_fallback_to_database_url` | — |

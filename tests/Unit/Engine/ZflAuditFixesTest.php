@@ -4,10 +4,8 @@ declare(strict_types=1);
 
 namespace Nowo\SiteBackupBundle\Tests\Unit\Engine;
 
-use Nowo\SiteBackupBundle\Backup\BackupArchiver;
 use Nowo\SiteBackupBundle\Database\DedicatedAccountUrl;
 use Nowo\SiteBackupBundle\Lock\BackupOperationLock;
-use Nowo\SiteBackupBundle\Restore\RestoreOrchestrator;
 use Nowo\SiteBackupBundle\Settings\ConfiguredSiteBackupConfigProvider;
 use Nowo\SiteBackupBundle\Settings\InstanceSettingsSiteBackupConfigProvider;
 use Nowo\SiteBackupBundle\Settings\SiteBackupConfig;
@@ -16,7 +14,6 @@ use Nowo\SiteBackupBundle\Tests\Support\Settings\InMemoryInstanceSettings;
 use Nowo\SiteBackupBundle\Tests\Support\Settings\MutableConfigProvider;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
-use ReflectionMethod;
 use Symfony\Component\Filesystem\Filesystem;
 use Symfony\Component\Lock\LockFactory;
 
@@ -72,21 +69,6 @@ final class ZflAuditFixesTest extends TestCase
         self::assertSame(2700.0, (new BackupOperationLock($this->root, ttlSeconds: 2700.0))->ttlSeconds());
     }
 
-    public function testM1StaleWindowCoversTheRuntimeTimeout(): void
-    {
-        $project    = $this->root . '/project';
-        $archiver   = new BackupArchiver($project, $this->root . '/storage', [], [], null, 60);
-        $host       = new MutableConfigProvider();
-        $staleAfter = new ReflectionMethod(RestoreOrchestrator::class, 'staleAfter');
-
-        $host->config = new SiteBackupConfig(3600);
-        self::assertSame(7200, $staleAfter->invoke(new RestoreOrchestrator($project, $archiver, new MemoryRestoreProgressStorage(), [], staleAfterSeconds: 1200, settings: $host)));
-        $host->config = new SiteBackupConfig(60);
-        self::assertSame(1200, $staleAfter->invoke(new RestoreOrchestrator($project, $archiver, new MemoryRestoreProgressStorage(), [], staleAfterSeconds: 1200, settings: $host)), 'never below the configured window');
-        self::assertSame(0, $staleAfter->invoke(new RestoreOrchestrator($project, $archiver, new MemoryRestoreProgressStorage(), [], staleAfterSeconds: 0, settings: $host)), '0 = never stale');
-        self::assertNull($staleAfter->invoke(new RestoreOrchestrator($project, $archiver, new MemoryRestoreProgressStorage(), [], settings: $host)));
-    }
-
     /**
      * @return iterable<string, array{string}>
      */
@@ -116,6 +98,8 @@ final class ZflAuditFixesTest extends TestCase
         yield '127.0.1' => ['127.0.1', false];
         yield 'hex 0x7f.1' => ['0x7f.1', false];
         yield 'octal 0177.0.0.1' => ['0177.0.0.1', false];
+        yield 'single-part octal' => ['017700000001', false];
+        yield 'single-part hex' => ['0x7f000001', false];
         yield 'zero' => ['0', false];
         yield '10.1 (not loopback)' => ['10.1', true];
         yield '167772161 (10.0.0.1)' => ['167772161', true];

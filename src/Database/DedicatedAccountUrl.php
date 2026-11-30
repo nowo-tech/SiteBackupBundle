@@ -200,7 +200,8 @@ final class DedicatedAccountUrl
         foreach (explode('.', $host) as $part) {
             $base   = str_starts_with($part, '0x') ? 16 : (strlen($part) > 1 && $part[0] === '0' ? 8 : 10);
             $digits = $base === 16 ? substr($part, 2) : $part;
-            if (strlen(ltrim($digits, '0')) > 10 || ($base === 8 && preg_match('/[89]/', $digits) === 1)) {
+            // Bounded by length per base (8 hex, 10 decimal, 11 octal digits, ZFL-v-I4), then by value below.
+            if (strlen(ltrim($digits, '0')) > [16 => 8, 10 => 10, 8 => 11][$base] || ($base === 8 && preg_match('/[89]/', $digits) === 1)) {
                 return null;
             }
             $values[] = (int) base_convert($digits === '' ? '0' : $digits, $base, 10);

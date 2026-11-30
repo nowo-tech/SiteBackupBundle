@@ -184,7 +184,7 @@ final class SiteBackupConfigTest extends TestCase
         self::assertSame(14, $kept->retentionMaxAgeDays());
         self::assertFalse($kept->retentionInvalid());
         self::assertSame([SiteBackupSettings::RETENTION_KEEP_LAST . ':raised', SiteBackupSettings::RETENTION_MAX_AGE_DAYS . ':raised'], $kept->invalidSettings());
-        self::assertSame(1, (new SiteBackupConfig())->with(retentionKeepLast: '0')->retentionKeepLast());
+        self::assertSame(25, $base->with(retentionMaxAgeDays: 25)->retentionMaxAgeDays());
         self::assertSame(25, $base->with(retentionKeepLast: 25)->retentionKeepLast(), 'keeping more is allowed');
 
         // ZFL-L2: a stored statistics lock wait can only be shorter.
@@ -194,6 +194,45 @@ final class SiteBackupConfigTest extends TestCase
         self::assertSame(2, $base->with(statsLockWaitTimeout: 2)->statsLockWaitTimeout());
     }
 
+    public function testZflvL1NoConfiguredRuleIgnoresAStoredOneUnlessOptedIn(): void
+    {
+        // Default: no rule configured, nothing is deleted; a stored rule is ignored (reported) and stays off.
+        $ignored = (new SiteBackupConfig())->with(retentionKeepLast: 1, retentionMaxAgeDays: '3');
+        self::assertNull($ignored->retentionPolicy());
+        self::assertFalse($ignored->retentionInvalid());
+        self::assertSame([SiteBackupSettings::RETENTION_KEEP_LAST . ':ignored', SiteBackupSettings::RETENTION_MAX_AGE_DAYS . ':ignored'], $ignored->invalidSettings());
+        self::assertSame([], (new SiteBackupConfig())->with(processTimeout: 60, retentionKeepLast: ' ')->invalidSettings());
+
+        // Env-only opt-in: a store may enable a rule, minimum 1.
+        $optIn = new SiteBackupConfig(allowStoreRetention: true);
+        self::assertSame(1, $optIn->with(retentionKeepLast: 0)->retentionKeepLast());
+        self::assertSame(7, $optIn->with(retentionMaxAgeDays: 7)->retentionMaxAgeDays());
+        self::assertSame(3, $optIn->with(retentionKeepLast: 3)->with(processTimeout: 60)->retentionKeepLast(), 'the opt-in is carried');
+        self::assertSame(3, (new SiteBackupConfig(allowStoreRetention: 'true'))->with(retentionKeepLast: 3)->retentionKeepLast());
+        self::assertNull((new SiteBackupConfig(allowStoreRetention: 'nope'))->with(retentionKeepLast: 3)->retentionKeepLast(), 'an unreadable opt-in is off');
+
+        // An invalid stored rule still fails closed with the opt-in.
+        self::assertTrue($optIn->with(retentionKeepLast: -1)->retentionInvalid());
+    }
+
+    public function testZflvI3BoundedByCapsEveryProviderValue(): void
+    {
+        $limits = new SiteBackupConfig(600, processTimeoutCeiling: 3600);
+        $host   = new SiteBackupConfig(86400, 4, null, true, 9);
+
+        $bounded = $host->boundedBy($limits);
+        self::assertSame(3600, $bounded->processTimeout());
+        self::assertSame(3600, $bounded->processTimeoutCeiling());
+        self::assertSame(4, $bounded->retentionKeepLast());
+        self::assertTrue($bounded->recordTableStats());
+        self::assertSame(9, $bounded->statsLockWaitTimeout());
+        self::assertSame([SiteBackupSettings::PROCESS_TIMEOUT], $bounded->invalidSettings());
+
+        $within = new SiteBackupConfig(1200, processTimeoutCeiling: 3600);
+        self::assertSame($within, $within->boundedBy($limits), 'nothing to cap: the same object');
+        self::assertSame(1200, (new SiteBackupConfig(1200))->boundedBy($limits)->processTimeout());
+    }
+
     public function testStaleAfterAndLockTtlFactories(): void
     {
         self::assertSame(14400, SiteBackupConfig::staleAfterSeconds(null, 600, 7200));
@@ -201,7 +240,8 @@ final class SiteBackupConfigTest extends TestCase
         self::assertSame(1200, SiteBackupConfig::staleAfterSeconds(null, 600));
         self::assertSame(1800, SiteBackupConfig::staleAfterSeconds(null, '900'));
         self::assertSame(0, SiteBackupConfig::staleAfterSeconds(0, 600));
-        self::assertSame(45, SiteBackupConfig::staleAfterSeconds('45', 600));
+        self::assertSame(1200, SiteBackupConfig::staleAfterSeconds('45', 600), 'ZFL-v-I2: an explicit smaller window is raised');
+        self::assertSame(5000, SiteBackupConfig::staleAfterSeconds(5000, 600));
         self::assertSame(1200, SiteBackupConfig::staleAfterSeconds('-1', 600));
         self::assertSame(60, SiteBackupConfig::staleAfterSeconds(null, 0), 'a 0 timeout is clamped to 30 s');
 

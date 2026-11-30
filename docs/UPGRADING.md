@@ -185,11 +185,19 @@ Nothing to change: without a new key the bundle behaves as 1.39.1. What is new o
   binlog captures use the app account because no dedicated URL is set.
 - **`process_timeout` is clamped to 30–604800 s** wherever it is used at runtime. A literal above 604800 (one week),
   which 1.39 accepted, now runs subprocesses with 604800; the lock TTL derived from a literal is unchanged.
-- **Lock TTL and stale window follow the timeout in use.** The shared operation / setup lock TTL is computed at every
-  acquire and refresh as max(4 × configured `process_timeout` + 300 s, 4 × runtime value + 300 s). A derived
-  `restore.stale_after_seconds` (not set) is likewise max(2 × configured, 2 × runtime); an explicit one is kept. A
-  store can set `process_timeout` only up to the new env-only `runtime_settings.max_process_timeout` (default: the
-  configured `process_timeout`), and can only make the retention keep more and the statistics lock wait shorter.
+- **Timeout ceiling, lock TTL and stale window.** Every provider (Instance Settings or a host alias) is capped at the
+  new env-only `runtime_settings.max_process_timeout`. It defaults to the configured `process_timeout`, so by default a
+  provider can only lower the timeout; raise the ceiling to let it go higher.
+  - The shared operation / setup lock TTL is computed at every acquire and refresh as
+    max(4 × max(configured, ceiling) + 300 s, 4 × timeout in use + 300 s).
+  - The stale-restore window comes from the configuration only:
+    max(`restore.stale_after_seconds`, 2 × max(`process_timeout`, ceiling)). **An explicit `stale_after_seconds` below
+    2 × `process_timeout` is now raised to it**, so an abandoned-restore check can no longer fire while a step may
+    still run (the safe direction). `0` (never stale) is kept.
+- **Store bounds.**
+  - A stored retention keeps at least the configured rule. With no configured rule it is ignored, unless the new
+    env-only `runtime_settings.allow_store_retention: true` is set.
+  - A stored statistics lock wait is capped at the configured one.
 - New optional constructor arguments (all last, all defaulting to the 1.39.1 behaviour):
   - `$settings` on the classes that run subprocesses, on `SiteBackupManager` and on `LongRequestTimeLimitSubscriber`;
   - `$accountSource` / `$logger` on `ChainRestorer` and `BinlogCapture`;

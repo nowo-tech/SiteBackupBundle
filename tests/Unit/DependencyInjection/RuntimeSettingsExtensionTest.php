@@ -23,6 +23,7 @@ use Nowo\SiteBackupBundle\Lock\BackupOperationLock;
 use Nowo\SiteBackupBundle\Restore\ChainRestorer;
 use Nowo\SiteBackupBundle\Restore\RestoreOrchestrator;
 use Nowo\SiteBackupBundle\Service\SiteBackupManager;
+use Nowo\SiteBackupBundle\Settings\BoundedSiteBackupConfigProvider;
 use Nowo\SiteBackupBundle\Settings\ConfiguredSiteBackupConfigProvider;
 use Nowo\SiteBackupBundle\Settings\InstanceSettingsSiteBackupConfigProvider;
 use Nowo\SiteBackupBundle\Settings\SiteBackupConfigProviderInterface;
@@ -49,7 +50,7 @@ final class RuntimeSettingsExtensionTest extends TestCase
 
         self::assertSame(ConfiguredSiteBackupConfigProvider::class, (string) $container->getAlias(SiteBackupConfigProviderInterface::class));
         self::assertTrue($container->getAlias(SiteBackupConfigProviderInterface::class)->isPublic());
-        self::assertSame(['$processTimeout' => 900, '$retentionKeepLast' => 3, '$retentionMaxAgeDays' => null, '$recordTableStats' => true, '$statsLockWaitTimeout' => 9, '$maxProcessTimeout' => null], $container->getDefinition(ConfiguredSiteBackupConfigProvider::class)->getArguments());
+        self::assertSame(['$processTimeout' => 900, '$retentionKeepLast' => 3, '$retentionMaxAgeDays' => null, '$recordTableStats' => true, '$statsLockWaitTimeout' => 9, '$maxProcessTimeout' => null, '$allowStoreRetention' => false], $container->getDefinition(ConfiguredSiteBackupConfigProvider::class)->getArguments());
         self::assertFalse($container->hasDefinition(InstanceSettingsSiteBackupConfigProvider::class));
         self::assertFalse($container->hasDefinition(SiteBackupSettingsSection::class));
     }
@@ -88,11 +89,17 @@ final class RuntimeSettingsExtensionTest extends TestCase
         self::assertSame(3900.0, $container->getDefinition(SiteBackupExtension::SETUP_LOCK_ID)->getArgument('$ttlSeconds'));
         self::assertSame(1800, $container->getDefinition(RestoreOrchestrator::class)->getArgument('$staleAfterSeconds'));
 
-        // ZFL-M1: the locks and a derived stale window also ask the port at runtime.
+        // ZFL-M1: the locks also ask the port at runtime; the stale window never does (ZFL-v-L2).
         $port = new Reference(SiteBackupConfigProviderInterface::class);
         self::assertEquals($port, $container->getDefinition(BackupOperationLock::class)->getArgument('$settings'));
         self::assertEquals($port, $container->getDefinition(SiteBackupExtension::SETUP_LOCK_ID)->getArgument('$settings'));
-        self::assertEquals($port, $container->getDefinition(RestoreOrchestrator::class)->getArgument('$settings'));
+        self::assertArrayNotHasKey('$settings', $container->getDefinition(RestoreOrchestrator::class)->getArguments());
+
+        // ZFL-v-I3: every provider behind the port is capped at the ceiling.
+        $bounded = $container->getDefinition(BoundedSiteBackupConfigProvider::class);
+        self::assertSame([SiteBackupConfigProviderInterface::class, null, 0], $bounded->getDecoratedService());
+        self::assertEquals(new Reference(ConfiguredSiteBackupConfigProvider::class), $bounded->getArgument(1));
+        self::assertTrue($bounded->isPublic());
     }
 
     public function testCeilingRaisesTheDerivedTtlAndAnExplicitStaleWindowIsKept(): void
@@ -101,8 +108,10 @@ final class RuntimeSettingsExtensionTest extends TestCase
 
         self::assertSame(29100.0, $container->getDefinition(BackupOperationLock::class)->getArgument('$ttlSeconds'));
         self::assertSame(7200, $container->getDefinition(ConfiguredSiteBackupConfigProvider::class)->getArgument('$maxProcessTimeout'));
-        self::assertSame(50, $container->getDefinition(RestoreOrchestrator::class)->getArgument('$staleAfterSeconds'));
-        self::assertNull($container->getDefinition(RestoreOrchestrator::class)->getArgument('$settings'), 'an explicit window is the host choice');
+        self::assertSame(14400, $container->getDefinition(RestoreOrchestrator::class)->getArgument('$staleAfterSeconds'), 'ZFL-v-I2: an explicit smaller window is raised');
+        self::assertSame(20000, $this->load(['restore' => ['stale_after_seconds' => 20000]])->getDefinition(RestoreOrchestrator::class)->getArgument('$staleAfterSeconds'));
+        self::assertSame(0, $this->load(['restore' => ['stale_after_seconds' => 0]])->getDefinition(RestoreOrchestrator::class)->getArgument('$staleAfterSeconds'));
+        self::assertTrue($this->load(['runtime_settings' => ['allow_store_retention' => true]])->getDefinition(ConfiguredSiteBackupConfigProvider::class)->getArgument('$allowStoreRetention'));
         self::assertSame(14400, $this->load(['process_timeout' => 900, 'runtime_settings' => ['max_process_timeout' => 7200]])->getDefinition(RestoreOrchestrator::class)->getArgument('$staleAfterSeconds'));
     }
 

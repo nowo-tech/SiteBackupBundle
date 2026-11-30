@@ -180,7 +180,7 @@ settings:
   label: 'Backup del sito'
   intro: 'Impostazioni di runtime del bundle di backup. Lascia un campo vuoto per usare il valore della configurazione (env). URL di connessione, chiavi e password restano nell’ambiente.'
   process_timeout: 'Timeout dei sottoprocessi (secondi)'
-  process_timeout_help: 'Timeout totale e di inattività di tar, mysqldump, mysql e dei passi console della procedura guidata (da 30 a 604800).'
+  process_timeout_help: 'Timeout totale e di inattività di tar, mysqldump, mysql e dei passi console della procedura guidata. Al massimo runtime_settings.max_process_timeout (predefinito: il valore configurato): di norma può solo ridurlo.'
   retention_keep_last: 'Conserva gli ultimi N backup'
   retention_max_age_days: 'Conserva anche i backup più recenti di N giorni'
   retention_help: 'Conservazione locale dopo ogni backup riuscito. Un valore non valido non elimina nulla.'

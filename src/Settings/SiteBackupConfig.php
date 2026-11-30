@@ -68,6 +68,8 @@ final readonly class SiteBackupConfig implements JsonSerializable
 
     private int $processTimeoutCeiling;
 
+    private bool $allowStoreRetention;
+
     /** @var list<string> */
     private array $invalidSettings;
 
@@ -78,6 +80,8 @@ final readonly class SiteBackupConfig implements JsonSerializable
      * @param mixed $processTimeoutCeiling 1.40 (ZFL-M1): env-only `runtime_settings.max_process_timeout`, the highest
      *                                     `process_timeout` {@see self::with()} accepts from a store; null (or lower
      *                                     than `process_timeout`) = `process_timeout` itself
+     * @param mixed $allowStoreRetention 1.40 (ZFL-v-L1): env-only `runtime_settings.allow_store_retention`; without
+     *                                   it {@see self::with()} ignores a stored retention when no rule is configured
      */
     public function __construct(
         mixed $processTimeout = null,
@@ -87,6 +91,7 @@ final readonly class SiteBackupConfig implements JsonSerializable
         mixed $statsLockWaitTimeout = null,
         array $invalidSettings = [],
         mixed $processTimeoutCeiling = null,
+        mixed $allowStoreRetention = false,
     ) {
         $invalid = $invalidSettings;
 
@@ -95,6 +100,7 @@ final readonly class SiteBackupConfig implements JsonSerializable
         $ignored                     = [];
         $ceiling                     = self::int($processTimeoutCeiling, 'runtime_settings.max_process_timeout', $ignored);
         $this->processTimeoutCeiling = $ceiling === null ? $this->processTimeout : min(self::MAX_PROCESS_TIMEOUT, max($this->processTimeout, $ceiling));
+        $this->allowStoreRetention   = $this->bool($allowStoreRetention, 'runtime_settings.allow_store_retention', $ignored) ?? false;
         $this->recordTableStats      = $this->bool($recordTableStats, SiteBackupSettings::DRILL_RECORD_TABLE_STATS, $invalid) ?? false;
 
         $keepLast = $this->retention($retentionKeepLast, SiteBackupSettings::RETENTION_KEEP_LAST, $invalid);
@@ -119,8 +125,10 @@ final readonly class SiteBackupConfig implements JsonSerializable
      * 1.40 (audit ZFL) bounds what a store can change, so a settings admin cannot weaken the configuration:
      * - `process_timeout` is capped at {@see self::processTimeoutCeiling()} (env-only, default the configured value),
      *   so the operation lock TTL and the stale-restore window always cover it (ZFL-M1);
-     * - `retention_keep_last` / `retention_max_age_days` are raised to at least the current rule (and at least 1): a
-     *   store can keep more backups, never delete more (ZFL-L1);
+     * - `retention_keep_last` / `retention_max_age_days`: when a rule is configured, a stored rule is raised to at least
+     *   that rule (and at least 1), so the store can only keep more (ZFL-L1). When no rule is configured (nothing is
+     *   deleted), a stored rule is ignored (reported as `<key>:ignored`) unless the env-only
+     *   `runtime_settings.allow_store_retention` is true; then a stored rule of at least 1 applies (ZFL-v-L1);
      * - `drill_stats_lock_wait_timeout` is capped at the current value: a store can shorten the lock wait, never
      *   lengthen the write stall of `CHECKSUM TABLE` (ZFL-L2).
      * A capped value is reported in {@see self::invalidSettings()} by its key, a raised retention as `<key>:raised`.
@@ -133,6 +141,15 @@ final readonly class SiteBackupConfig implements JsonSerializable
         mixed $statsLockWaitTimeout = null,
     ): self {
         $invalid = $this->invalidSettings;
+        // ZFL-v-L1: no configured rule means "keep everything"; a store may enable one only with the env-only opt-in.
+        if ($this->retentionKeepLast === null && $this->retentionMaxAgeDays === null && !$this->retentionInvalid && !$this->allowStoreRetention) {
+            foreach ([SiteBackupSettings::RETENTION_KEEP_LAST => $retentionKeepLast, SiteBackupSettings::RETENTION_MAX_AGE_DAYS => $retentionMaxAgeDays] as $key => $stored) {
+                if ($this->blankToNull($stored) !== null) {
+                    $invalid[] = $key . ':ignored';
+                }
+            }
+            $retentionKeepLast = $retentionMaxAgeDays = null;
+        }
 
         return new self(
             $this->cap($this->overlayInt($processTimeout, $this->processTimeout, SiteBackupSettings::PROCESS_TIMEOUT, $invalid), $this->processTimeoutCeiling, SiteBackupSettings::PROCESS_TIMEOUT, $invalid),
@@ -142,6 +159,31 @@ final readonly class SiteBackupConfig implements JsonSerializable
             $this->cap($this->overlayInt($statsLockWaitTimeout, $this->statsLockWaitTimeout, SiteBackupSettings::DRILL_STATS_LOCK_WAIT_TIMEOUT, $invalid), $this->statsLockWaitTimeout, SiteBackupSettings::DRILL_STATS_LOCK_WAIT_TIMEOUT, $invalid),
             $invalid,
             $this->processTimeoutCeiling,
+            $this->allowStoreRetention,
+        );
+    }
+
+    /**
+     * 1.40 (ZFL-v-I3): this value with `process_timeout` capped at the ceiling of $limits (the bundle configuration).
+     * Applied by {@see BoundedSiteBackupConfigProvider} to every provider, host aliases included.
+     */
+    public function boundedBy(self $limits): self
+    {
+        $ceiling = $limits->processTimeoutCeiling;
+        if ($this->processTimeout <= $ceiling && $this->processTimeoutCeiling === $ceiling) {
+            return $this;
+        }
+        $invalid = $this->invalidSettings;
+
+        return new self(
+            $this->cap($this->processTimeout, $ceiling, SiteBackupSettings::PROCESS_TIMEOUT, $invalid),
+            $this->retentionKeepLast,
+            $this->retentionMaxAgeDays,
+            $this->recordTableStats,
+            $this->statsLockWaitTimeout,
+            $invalid,
+            $ceiling,
+            $this->allowStoreRetention,
         );
     }
 
@@ -234,19 +276,23 @@ final readonly class SiteBackupConfig implements JsonSerializable
     }
 
     /**
-     * `restore.stale_after_seconds` (env-only): the configured value, or 2 × `process_timeout` when it is not set.
-     * Used as a service factory so an env placeholder is resolved at runtime, not cast to 0 when the container is
-     * compiled.
+     * `restore.stale_after_seconds` (env-only), computed from the configuration only, never from a store (the restore
+     * gate runs on every request while the database is replaced, ZFL-v-L2): max(configured window,
+     * 2 × max(`process_timeout`, `runtime_settings.max_process_timeout`)). Every provider value is capped at that
+     * ceiling ({@see BoundedSiteBackupConfigProvider}), so the window covers the timeout in use. 0 = never stale (kept);
+     * an explicit smaller window is raised (ZFL-v-I2). Also used as a service factory so an env placeholder is resolved
+     * at runtime.
      */
     public static function staleAfterSeconds(mixed $staleAfterSeconds, mixed $processTimeout, mixed $processTimeoutCeiling = null): int
     {
         $ignored    = [];
         $configured = self::int($staleAfterSeconds, 'restore.stale_after_seconds', $ignored);
-        if ($configured !== null && $configured >= 0) {
-            return $configured;
+        if ($configured === 0) {
+            return 0;
         }
+        $derived = 2 * (new self($processTimeout, processTimeoutCeiling: $processTimeoutCeiling))->processTimeoutCeiling();
 
-        return 2 * (new self($processTimeout, processTimeoutCeiling: $processTimeoutCeiling))->processTimeoutCeiling();
+        return $configured !== null && $configured > 0 ? max($configured, $derived) : $derived;
     }
 
     /**

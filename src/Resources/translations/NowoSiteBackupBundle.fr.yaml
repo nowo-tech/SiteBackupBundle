@@ -180,7 +180,7 @@ settings:
   label: 'Sauvegarde du site'
   intro: 'Réglages d’exécution du bundle de sauvegarde. Laissez un champ vide pour utiliser la valeur de la configuration (env). Les URL de connexion, clés et mots de passe restent dans l’environnement.'
   process_timeout: 'Délai des sous-processus (secondes)'
-  process_timeout_help: 'Délai total et d’inactivité de tar, mysqldump, mysql et des étapes console de l’assistant (30 à 604800).'
+  process_timeout_help: 'Délai total et d’inactivité de tar, mysqldump, mysql et des étapes console de l’assistant. Au plus runtime_settings.max_process_timeout (par défaut : la valeur configurée) : par défaut, il ne peut que la réduire.'
   retention_keep_last: 'Conserver les N dernières sauvegardes'
   retention_max_age_days: 'Conserver aussi les sauvegardes de moins de N jours'
   retention_help: 'Rétention locale après chaque sauvegarde réussie. Une valeur invalide ne supprime rien.'

@@ -180,7 +180,7 @@ settings:
   label: 'Sitebackup'
   intro: 'Runtime-instellingen van de backupbundle. Laat een veld leeg om de waarde uit de configuratie (env) te gebruiken. Verbindings-URL’s, sleutels en wachtwoorden blijven in de omgeving.'
   process_timeout: 'Time-out van subprocessen (seconden)'
-  process_timeout_help: 'Totale en inactiviteits-time-out van tar, mysqldump, mysql en de consolestappen van de installatie (30 tot 604800).'
+  process_timeout_help: 'Totale en inactiviteits-time-out van tar, mysqldump, mysql en de consolestappen van de installatie. Hoogstens runtime_settings.max_process_timeout (standaard: de geconfigureerde waarde), dus standaard alleen lager.'
   retention_keep_last: 'Bewaar de laatste N backups'
   retention_max_age_days: 'Bewaar ook backups jonger dan N dagen'
   retention_help: 'Lokale bewaring na elke geslaagde backup. Een ongeldige waarde verwijdert niets.'

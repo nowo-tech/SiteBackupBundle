@@ -115,6 +115,14 @@ Target 1.40.0 (minor, no BC break: without a change to your configuration the bu
 
 ### Changed
 
+- Pre-tag audit ZFL-v:
+  - every provider, host aliases included, is capped at `runtime_settings.max_process_timeout`
+    (`BoundedSiteBackupConfigProvider`);
+  - the stale-restore window is computed from the configuration only (no store read on the restore gate), and an
+    explicit smaller window is raised;
+  - with no retention rule configured, a stored rule is ignored unless the new env-only
+    `runtime_settings.allow_store_retention` is true;
+  - the 11-digit single-part octal loopback form counts as local.
 - Pre-tag audit ZFL: values from a store are bounded by the configuration. `process_timeout` is capped at the new
   env-only `runtime_settings.max_process_timeout` (default: the configured value); the operation / setup lock TTL and a
   derived stale-restore window are computed at runtime from the timeout in use (ZFL-M1). A stored retention keeps at

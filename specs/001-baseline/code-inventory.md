@@ -401,6 +401,7 @@ These 121 `src/` files were added by releases after the last review. Each row ma
 | `Settings/SiteBackupConfigProviderInterface.php` | 010 FR-001, FR-004 (1.40, REQ-RUNTIME-004) |
 | `Settings/SiteBackupConfig.php` | 010 FR-003, FR-007, FR-009 |
 | `Settings/ConfiguredSiteBackupConfigProvider.php` | 010 FR-002, FR-003 |
+| `Settings/BoundedSiteBackupConfigProvider.php` | 010 FR-011, FR-012 (ZFL-v-I3 / L2) |
 | `Settings/InstanceSettingsSiteBackupConfigProvider.php` | 010 FR-002, FR-006, FR-007 |
 | `Settings/SiteBackupSettings.php` | 010 FR-005, FR-006 |
 | `Settings/SiteBackupSettingsSection.php` | 010 FR-002 |
@@ -428,6 +429,6 @@ These 121 `src/` files were added by releases after the last review. Each row ma
 | Twig templates | 18 |
 | Translations | 7 |
 | Sources added after the baseline review (table above) | listed there |
-| **Total production sources** | **302** |
+| **Total production sources** | **303** |
 
-Audit command: `git ls-files src | wc -l` → 302 (1.40.0).
+Audit command: `git ls-files src | wc -l` → 303 (1.40.0).

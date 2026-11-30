@@ -180,7 +180,7 @@ settings:
   label: 'Copia de seguridad del sitio'
   intro: 'Ajustes en tiempo de ejecución del bundle de copias. Deja un campo vacío para usar el valor de la configuración (env). Las URL de conexión, claves y contraseñas siguen en el entorno.'
   process_timeout: 'Tiempo límite de subprocesos (segundos)'
-  process_timeout_help: 'Tiempo límite total y de inactividad de tar, mysqldump, mysql y los pasos de consola del asistente (30 a 604800).'
+  process_timeout_help: 'Tiempo límite total y de inactividad de tar, mysqldump, mysql y los pasos de consola del asistente. Hasta runtime_settings.max_process_timeout (por defecto, el valor configurado): por defecto solo puede reducirlo.'
   retention_keep_last: 'Conservar las últimas N copias'
   retention_max_age_days: 'Conservar también las copias de menos de N días'
   retention_help: 'Retención local tras cada copia correcta. Un valor no válido no borra nada.'

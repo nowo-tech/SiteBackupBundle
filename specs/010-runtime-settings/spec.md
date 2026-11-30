@@ -13,11 +13,13 @@
 
 ### User Story 1: An operator raises the dump timeout from the settings screen (Priority: P1)
 
-As an instance admin, I raise the subprocess timeout, or change the local retention, in the Instance Settings page. The next backup uses the new value, with no deploy and no worker restart.
+As an instance admin, I lower the subprocess timeout, or keep more local backups, in the Instance Settings page. The next backup uses the new value, with no deploy and no worker restart.
+
+A stored timeout can only be raised above the configured value up to the env-only `runtime_settings.max_process_timeout`. A deployer raises that ceiling; by default it equals the configured value. A stored retention can only keep more than a configured rule. With no configured rule, a stored rule is ignored unless the env-only `runtime_settings.allow_store_retention` is true (audits ZFL and ZFL-v).
 
 **Independent Test**: `tests/Unit/Settings/ConfigProvidersTest`, `tests/Integration/Kernel/RuntimeSettingsKernelTest`.
 
-1. **Given** `runtime_settings.source: instance_settings` and `site_backup.process_timeout` stored, **When** a subprocess runs, **Then** it uses the stored value. When the field is cleared, the configured value applies again.
+1. **Given** `runtime_settings.source: instance_settings` and `site_backup.process_timeout` stored at or below the ceiling, **When** a subprocess runs, **Then** it uses the stored value. When the field is cleared, the configured value applies again.
 2. **Given** the store cannot be read (no database yet, a restore replacing it), **Then** the configured values apply, and a warning is logged with the exception class only.
 
 ### User Story 2: A host serves the settings itself (Priority: P1)
@@ -65,6 +67,12 @@ As an instance admin, I raise the subprocess timeout, or change the local retent
   - L2: a stored statistics lock wait is capped at the configured value.
   - I1: `describe()` refuses an `@` in the query or fragment.
   - I2: inet_aton loopback shorthands count as loopback.
+
+- **FR-012** (re-verification ZFL-v):
+  - L1: with no configured retention rule, a stored rule is ignored unless the env-only `runtime_settings.allow_store_retention` is set.
+  - L2: the stale window is computed from the configuration only. The restore gate never reads the port.
+  - I3: `BoundedSiteBackupConfigProvider` caps every provider at the ceiling.
+  - I4: the 11-digit octal loopback form is treated as loopback.
 
 ## Success Criteria
 

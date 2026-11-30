@@ -17,6 +17,7 @@ use Nowo\SiteBackupBundle\Incremental\MysqlClientBinlogServer;
 use Nowo\SiteBackupBundle\Lock\BackupOperationLock;
 use Nowo\SiteBackupBundle\Restore\RestoreOrchestrator;
 use Nowo\SiteBackupBundle\Service\SiteBackupManager;
+use Nowo\SiteBackupBundle\Settings\BoundedSiteBackupConfigProvider;
 use Nowo\SiteBackupBundle\Settings\ConfiguredSiteBackupConfigProvider;
 use Nowo\SiteBackupBundle\Settings\SiteBackupConfig;
 use Nowo\SiteBackupBundle\Settings\SiteBackupConfigProviderInterface;
@@ -71,8 +72,9 @@ final class RuntimeSettingsKernelTest extends TestCase
         try {
             $container = $this->container($kernel);
             $provider  = $container->get(SiteBackupConfigProviderInterface::class);
-            self::assertInstanceOf(ConfiguredSiteBackupConfigProvider::class, $provider);
+            self::assertInstanceOf(BoundedSiteBackupConfigProvider::class, $provider);
             self::assertEquals(new SiteBackupConfig(), $provider->current());
+            self::assertInstanceOf(ConfiguredSiteBackupConfigProvider::class, $container->get(ConfiguredSiteBackupConfigProvider::class));
 
             foreach (self::TIMEOUT_CONSUMERS as $id) {
                 self::assertSame(600, $this->timeout($container, $id), $id);
@@ -120,14 +122,17 @@ final class RuntimeSettingsKernelTest extends TestCase
         $client = EngineFixtures::client($this->baseDir . '/tools', 'fake-mysql', <<<SH
             for a in "\$@"; do echo "\$a" >> "{$log}"; done
             SH);
-        $kernel = new RuntimeSettingsTestKernel($this->baseDir, true, ['backup' => ['database' => ['dumper' => 'builtin', 'url' => self::URL, 'client_binary' => $client]]]);
+        $kernel = new RuntimeSettingsTestKernel($this->baseDir, true, ['runtime_settings' => ['max_process_timeout' => 7200], 'backup' => ['database' => ['dumper' => 'builtin', 'url' => self::URL, 'client_binary' => $client]]]);
         $kernel->boot();
 
         try {
             $container = $this->container($kernel);
             $host      = $container->get(MutableConfigProvider::class);
             self::assertInstanceOf(MutableConfigProvider::class, $host);
-            self::assertSame($host, $container->get(SiteBackupConfigProviderInterface::class));
+            // The host alias wins; the bundle only caps its timeout at the ceiling (ZFL-v-I3).
+            $port = $container->get(SiteBackupConfigProviderInterface::class);
+            self::assertInstanceOf(BoundedSiteBackupConfigProvider::class, $port);
+            self::assertSame($host, (new ReflectionProperty(BoundedSiteBackupConfigProvider::class, 'inner'))->getValue($port));
             $resetter = $kernel->getContainer()->get('services_resetter');
             self::assertInstanceOf(ResetInterface::class, $resetter);
             $stats   = $container->get(TableStatsCollector::class);
@@ -155,11 +160,22 @@ final class RuntimeSettingsKernelTest extends TestCase
             $host->config = new SiteBackupConfig(processTimeout: 1);
             self::assertSame(SiteBackupConfig::MIN_PROCESS_TIMEOUT, $this->timeout($container, DumpImporter::class));
 
-            // ZFL-M1: the operation lock TTL follows the host value above the configured one (600 s -> TTL 2700 s).
-            $host->config = new SiteBackupConfig(processTimeout: 3600);
-            $lock         = $container->get(BackupOperationLock::class);
+            // ZFL-M1 / ZFL-v-I3: a host value above the ceiling (7200 s here) is capped; the lock TTL covers the ceiling.
+            $host->config = new SiteBackupConfig(processTimeout: 86400);
+            self::assertSame(7200, $this->timeout($container, DumpImporter::class));
+            $lock = $container->get(BackupOperationLock::class);
             self::assertInstanceOf(BackupOperationLock::class, $lock);
-            self::assertSame(4.0 * 3600 + 300, $lock->ttlSeconds());
+            self::assertSame(4.0 * 7200 + 300, $lock->ttlSeconds());
+
+            // ZFL-v-L2: the restore gate (every request during a restore) never asks the port; its window covers
+            // the ceiling.
+            $orchestrator = $container->get(RestoreOrchestrator::class);
+            self::assertInstanceOf(RestoreOrchestrator::class, $orchestrator);
+            $calls = $host->calls;
+            self::assertFalse($orchestrator->isRestoreActive());
+            self::assertFalse($orchestrator->isRestoreStale());
+            self::assertSame($calls, $host->calls);
+            self::assertSame(14400, (new ReflectionProperty(RestoreOrchestrator::class, 'staleAfterSeconds'))->getValue($orchestrator));
         } finally {
             $kernel->shutdown();
         }

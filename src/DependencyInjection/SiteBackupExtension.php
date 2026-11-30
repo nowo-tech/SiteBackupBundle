@@ -70,6 +70,7 @@ use Nowo\SiteBackupBundle\Security\StaticActorResolver;
 use Nowo\SiteBackupBundle\Security\ThrottledSiteBackupAccessGate;
 use Nowo\SiteBackupBundle\Service\SiteBackupManager;
 use Nowo\SiteBackupBundle\Service\SiteBackupManagerInterface;
+use Nowo\SiteBackupBundle\Settings\BoundedSiteBackupConfigProvider;
 use Nowo\SiteBackupBundle\Settings\ConfiguredSiteBackupConfigProvider;
 use Nowo\SiteBackupBundle\Settings\InstanceSettingsSiteBackupConfigProvider;
 use Nowo\SiteBackupBundle\Settings\SiteBackupConfig;
@@ -414,6 +415,7 @@ final class SiteBackupExtension extends Extension implements PrependExtensionInt
             '$recordTableStats'     => $backup['drill']['record_table_stats'],
             '$statsLockWaitTimeout' => $backup['drill']['stats_lock_wait_timeout'],
             '$maxProcessTimeout'    => $config['runtime_settings']['max_process_timeout'] ?? null,
+            '$allowStoreRetention'  => $config['runtime_settings']['allow_store_retention'] ?? false,
         ]));
 
         $default = ConfiguredSiteBackupConfigProvider::class;
@@ -432,6 +434,11 @@ final class SiteBackupExtension extends Extension implements PrependExtensionInt
         }
 
         $container->setAlias(SiteBackupConfigProviderInterface::class, $default)->setPublic(true);
+        // ZFL-v-I3 / L2: whatever serves the port (a host alias included) is capped at the env-only timeout ceiling.
+        $container->register(BoundedSiteBackupConfigProvider::class, BoundedSiteBackupConfigProvider::class)
+            ->setDecoratedService(SiteBackupConfigProviderInterface::class)
+            ->setArguments([new Reference(BoundedSiteBackupConfigProvider::class . '.inner'), new Reference(ConfiguredSiteBackupConfigProvider::class)])
+            ->setPublic(true);
     }
 
     /**
@@ -1011,9 +1018,9 @@ final class SiteBackupExtension extends Extension implements PrependExtensionInt
             ->setArgument('$triggerSetupAfterRestore', (bool) ($setup['trigger_after_restore'] ?? true))
             ->setArgument('$postRestoreSetupProfile', (string) ($setup['post_restore_profile'] ?? 'post_restore'))
             ->setArgument('$workerRestartSignal', new Reference(WorkerRestartSignal::class))
+            // 1.40 (ZFL-M1 / ZFL-v-L2): from the configuration only (no store read on the restore gate); it covers the
+            // timeout ceiling every provider is capped at.
             ->setArgument('$staleAfterSeconds', $this->restoreStaleAfterSeconds($container, $config))
-            // 1.40 (ZFL-M1): a derived stale window also covers the runtime process_timeout (an explicit one is kept).
-            ->setArgument('$settings', is_int($config['restore']['stale_after_seconds'] ?? null) ? null : $this->settingsReference())
             // REQ-DI-001: framework `clock` service when available (union type: not autowired), else the system clock.
             ->setArgument('$clock', new Reference(ClockInterface::class, ContainerBuilder::IGNORE_ON_INVALID_REFERENCE));
     }
@@ -1024,18 +1031,20 @@ final class SiteBackupExtension extends Extension implements PrependExtensionInt
     private function restoreStaleAfterSeconds(ContainerBuilder $container, array $config): Definition|int
     {
         $configured = $config['restore']['stale_after_seconds'] ?? null;
-        if (is_int($configured)) {
-            return $configured;
-        }
-        $ceiling = $config['runtime_settings']['max_process_timeout'] ?? null;
+        $ceiling    = $config['runtime_settings']['max_process_timeout'] ?? null;
         // 1.40 (REQ-RUNTIME-004 rule 3): an env placeholder is resolved at runtime, not cast to 0 here.
         if ($this->isRuntimeValue($container, $configured) || $this->isRuntimeValue($container, $config['process_timeout']) || $this->isRuntimeValue($container, $ceiling)) {
             return (new Definition('int'))
                 ->setFactory([SiteBackupConfig::class, 'staleAfterSeconds'])
                 ->setArguments([$configured, $config['process_timeout'], $ceiling]);
         }
+        if ($configured === 0) {
+            return 0;
+        }
+        // 1.39 values when nothing exceeds 2 × process_timeout; an explicit smaller window is raised (ZFL-v-I2).
+        $derived = 2 * max((int) $config['process_timeout'], is_int($ceiling) ? $ceiling : 0);
 
-        return 2 * max((int) $config['process_timeout'], is_int($ceiling) ? $ceiling : 0);
+        return is_int($configured) ? max($configured, $derived) : $derived;
     }
 
     /**

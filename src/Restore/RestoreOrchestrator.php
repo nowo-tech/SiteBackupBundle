@@ -11,7 +11,6 @@ use Nowo\SiteBackupBundle\Backup\RuntimeStatePaths;
 use Nowo\SiteBackupBundle\Log\SecretRedactor;
 use Nowo\SiteBackupBundle\Model\BackupArtifact;
 use Nowo\SiteBackupBundle\Model\RestoreProgress;
-use Nowo\SiteBackupBundle\Settings\SiteBackupConfigProviderInterface;
 use Nowo\SiteBackupBundle\Setup\Storage\SetupMarkerManager;
 use Nowo\SiteBackupBundle\Storage\RestoreProgressStorageInterface;
 use Nowo\SiteBackupBundle\Worker\WorkerRestartSignal;
@@ -100,23 +99,7 @@ final class RestoreOrchestrator implements ResetInterface
         private readonly ?WorkerRestartSignal $workerRestartSignal = null,
         private readonly ?int $staleAfterSeconds = null,
         private readonly ClockInterface|Closure|null $clock = null,
-        private readonly ?SiteBackupConfigProviderInterface $settings = null,
     ) {
-    }
-
-    /**
-     * 1.40 (audit ZFL-M1): the stale window. With the settings port (wired when `restore.stale_after_seconds` is not
-     * set) it covers the runtime `process_timeout`: max(derived window, 2 × runtime timeout). Asked only while a
-     * restore is running. null or 0 = never stale.
-     */
-    private function staleAfter(): ?int
-    {
-        if ($this->staleAfterSeconds === null || $this->staleAfterSeconds <= 0 || !$this->settings instanceof SiteBackupConfigProviderInterface) {
-            return $this->staleAfterSeconds;
-        }
-        $config = $this->settings->current();
-
-        return max($this->staleAfterSeconds, 2 * max($config->processTimeout(), $config->processTimeoutCeiling()));
     }
 
     public function getProgress(): RestoreProgress
@@ -150,8 +133,7 @@ final class RestoreOrchestrator implements ResetInterface
 
     private function isStale(RestoreProgress $progress): bool
     {
-        $staleAfter = $this->staleAfter();
-        if ($staleAfter === null || $staleAfter <= 0) {
+        if ($this->staleAfterSeconds === null || $this->staleAfterSeconds <= 0) {
             return false;
         }
 
@@ -160,7 +142,7 @@ final class RestoreOrchestrator implements ResetInterface
             return false;
         }
 
-        return ($this->now()->getTimestamp() - $last->getTimestamp()) > $staleAfter;
+        return ($this->now()->getTimestamp() - $last->getTimestamp()) > $this->staleAfterSeconds;
     }
 
     private function now(): DateTimeImmutable
@@ -174,12 +156,11 @@ final class RestoreOrchestrator implements ResetInterface
 
     private function heartbeatIntervalSeconds(): int
     {
-        $staleAfter = $this->staleAfter();
-        if ($staleAfter === null || $staleAfter <= 0) {
+        if ($this->staleAfterSeconds === null || $this->staleAfterSeconds <= 0) {
             return self::HEARTBEAT_INTERVAL_SECONDS;
         }
 
-        return max(1, min(self::HEARTBEAT_INTERVAL_SECONDS, intdiv($staleAfter, 3)));
+        return max(1, min(self::HEARTBEAT_INTERVAL_SECONDS, intdiv($this->staleAfterSeconds, 3)));
     }
 
     /**
@@ -243,7 +224,7 @@ final class RestoreOrchestrator implements ResetInterface
             $initialLog[] = $this->logLine(sprintf(
                 'Previous restore%s abandoned: no progress for more than %d s (phase=%s).',
                 $previous->getBackupId() !== null ? ' of backup ' . $previous->getBackupId() : '',
-                (int) $this->staleAfter(),
+                (int) $this->staleAfterSeconds,
                 $previous->getPhase(),
             ));
         }
