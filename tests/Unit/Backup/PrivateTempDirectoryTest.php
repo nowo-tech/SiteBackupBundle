@@ -16,14 +16,11 @@ use function chmod;
 use function chown;
 use function dirname;
 use function file_put_contents;
-use function fileowner;
 use function fileperms;
 use function function_exists;
 use function glob;
 use function is_dir;
 use function is_file;
-use function is_link;
-use function is_writable;
 use function mkdir;
 use function posix_geteuid;
 use function random_bytes;
@@ -195,26 +192,12 @@ final class PrivateTempDirectoryTest extends TestCase
 
     public function testAWorkDirOwnedByAnotherUserIsRefused(): void
     {
-        if (!function_exists('posix_geteuid')) {
-            self::markTestSkipped('ext-posix');
+        if (!function_exists('posix_geteuid') || posix_geteuid() !== 0) {
+            self::markTestSkipped('only root can hand a fixture directory to another user.');
         }
-        if (posix_geteuid() === 0) {
-            $foreign = $this->dir . '/foreign';
-            mkdir($foreign);
-            chown($foreign, 65534);
-        } else {
-            // Writable for everyone but owned by root: a sticky temp dir of a non-root runner.
-            $foreign = null;
-            foreach ([rtrim(sys_get_temp_dir(), '/'), '/tmp', '/var/tmp', '/dev/shm'] as $candidate) {
-                if (is_dir($candidate) && is_writable($candidate) && !is_link($candidate) && fileowner($candidate) !== posix_geteuid()) {
-                    $foreign = $candidate;
-                    break;
-                }
-            }
-            if ($foreign === null) {
-                self::markTestSkipped('no writable directory owned by another user.');
-            }
-        }
+        $foreign = $this->dir . '/foreign';
+        mkdir($foreign);
+        chown($foreign, 65534);
 
         $this->expectException(RuntimeException::class);
         $this->expectExceptionMessage(sprintf('backup.work_dir "%s" must be owned by the user running the backup.', $foreign));

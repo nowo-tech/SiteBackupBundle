@@ -92,8 +92,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   "Unable to create a private temporary directory for the backup staging tree". `PrivateTempDirectory` now creates a
   missing `work_dir` first (recursively, `0700`, safe when another worker creates it at the same moment) and applies
   the existing `work_dir` rules there too (never a symlink, owned by the PHP user, as full backups already did). The
-  per-run staging directory is still created exclusively (non-recursive `mkdir`, random name, `0700`). Full backups,
-  imports and verifies were not affected (the archiver already created `work_dir`).
+  per-run staging directory is still created exclusively (non-recursive `mkdir`, random name, `0700`). In 1.38.1 full
+  backups, imports and verifies were not affected (the archiver already created `work_dir`); without a configured
+  `work_dir` (direct construction) they keep staging in the system temp dir, which is never subject to these checks
+  (ZFC-M1: a root-owned `/tmp` stays usable for a non-root PHP user).
 - An unusable `work_dir` is now reported by name and path: "backup.work_dir missing / not writable: \"<path>\"",
   instead of the generic message. `nowo:site-backup:binlog-check` gains a `work_dir` check (after `binaries`) and
   stops there when it fails, instead of reporting the cause as "The server cannot be queried".

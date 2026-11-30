@@ -287,7 +287,7 @@ final class BackupArchiver
         $filename = $id . '.' . $format->extension() . ($ageWrap ? $this->requireEncryptor()->suffix() : '');
         $target   = rtrim($this->storageDir, '/\\') . '/' . $filename;
         // Owner-only staging tree under an unpredictable name (CG L1): it holds the plaintext dump.
-        $workDir    = PrivateTempDirectory::create(self::WORK_DIR_PREFIX . $id . '-', $workRoot);
+        $workDir    = PrivateTempDirectory::create(self::WORK_DIR_PREFIX . $id . '-', $this->stagingBase($workRoot));
         $payloadDir = $workDir . '/payload';
         $packed     = $workDir . '/archive.' . $format->extension();
         $published  = false;
@@ -479,7 +479,7 @@ final class BackupArchiver
         $this->filesystem->mkdir($this->storageDir);
         $workRoot   = $this->workRoot();
         $id         = $this->clock->now()->format('Ymd-His') . '-' . bin2hex(random_bytes(4));
-        $workDir    = PrivateTempDirectory::create(self::WORK_DIR_PREFIX . 'import-' . $id . '-', $workRoot);
+        $workDir    = PrivateTempDirectory::create(self::WORK_DIR_PREFIX . 'import-' . $id . '-', $this->stagingBase($workRoot));
         $payloadDir = $workDir . '/payload';
         $packed     = $workDir . '/archive.tar.gz';
         $target     = rtrim($this->storageDir, '/\\') . '/' . $id . '.tar.gz';
@@ -590,7 +590,7 @@ final class BackupArchiver
         if (!is_file($path) || !is_readable($path)) {
             throw new CorruptArchiveException('The archive is missing or not readable.');
         }
-        $workDir = PrivateTempDirectory::create(self::WORK_DIR_PREFIX . 'meta-', $this->workRoot());
+        $workDir = PrivateTempDirectory::create(self::WORK_DIR_PREFIX . 'meta-', $this->stagingBase());
         try {
             $original = $this->unpack($path, $password, $workDir, $workDir . '/payload')['original'];
         } finally {
@@ -670,7 +670,7 @@ final class BackupArchiver
             return new VerifyFileResult(VerifyFileResult::SIGNATURE, [$signatureError]);
         }
 
-        $workDir = PrivateTempDirectory::create(self::WORK_DIR_PREFIX . 'verify-file-', $this->workRoot());
+        $workDir = PrivateTempDirectory::create(self::WORK_DIR_PREFIX . 'verify-file-', $this->stagingBase());
         try {
             $unpacked = $this->unpack($path, $password, $workDir, $workDir . '/payload', $allowPlaintext);
             $plain    = $sidecar['plaintext_sha256'] ?? null;
@@ -1129,7 +1129,7 @@ final class BackupArchiver
             return ['ok' => false, 'errors' => $errors, 'checksums' => []];
         }
 
-        $extractDir = PrivateTempDirectory::create(self::WORK_DIR_PREFIX . 'verify-' . $artifact->getId() . '-', $this->workRoot());
+        $extractDir = PrivateTempDirectory::create(self::WORK_DIR_PREFIX . 'verify-' . $artifact->getId() . '-', $this->stagingBase());
 
         try {
             $this->extractTo($artifact, $extractDir, $heartbeat, $password, $allowPlaintext);
@@ -1204,7 +1204,7 @@ final class BackupArchiver
             if (!$password instanceof ArchivePassword) {
                 throw new WrongPasswordException('This archive is encrypted: a password is needed.');
             }
-            $decrypted = PrivateTempDirectory::create(self::WORK_DIR_PREFIX . 'decrypt-', $this->workRoot());
+            $decrypted = PrivateTempDirectory::create(self::WORK_DIR_PREFIX . 'decrypt-', $this->stagingBase());
             $source    = $decrypted . '/plain';
             $this->requireEncryptor()->decrypt($artifact->getAbsolutePath(), $source, $password, $heartbeat);
         } elseif ($password instanceof ArchivePassword && !$allowPlaintext && $artifact->getFormat() !== ArchiveFormat::Zip) {
@@ -1428,7 +1428,7 @@ final class BackupArchiver
      */
     public function createPrivateWorkDirectory(string $prefix): string
     {
-        return PrivateTempDirectory::create(self::WORK_DIR_PREFIX . $prefix, $this->workRoot());
+        return PrivateTempDirectory::create(self::WORK_DIR_PREFIX . $prefix, $this->stagingBase());
     }
 
     /**
@@ -1491,6 +1491,15 @@ final class BackupArchiver
         }
 
         return $paths;
+    }
+
+    /**
+     * The base handed to {@see PrivateTempDirectory::create()}: null without a configured work_dir (the system temp
+     * dir, never checked: it is usually root-owned and shared), else the checked work_dir (ZFC-M1).
+     */
+    private function stagingBase(?string $workRoot = null): ?string
+    {
+        return $this->workDir === null || $this->workDir === '' ? null : ($workRoot ?? $this->workRoot());
     }
 
     private function workRoot(): string
