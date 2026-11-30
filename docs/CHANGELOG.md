@@ -85,6 +85,51 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+Target: **1.39.0** (minor).
+
+### Added
+
+- **Table statistics from the CLI (Beacon restore check 2026-11-30):** `nowo:site-backup:create --record-table-stats`
+  records the row counts and `CHECKSUM TABLE` values that `nowo:site-backup:drill` compares
+  (`BackupOptions::$recordTableStats`); `--no-record-table-stats` opts out of a default that is on. It is refused with
+  `--incremental-of` (an incremental has no full dump).
+- **`backup.drill.record_table_stats`** (default `false`): the default of the backups built from
+  `SiteBackupManager::defaultOptions()`, i.e. `nowo:site-backup:create` without the flag and the panel. Files-only
+  backups (`--no-database`) never record statistics. It stays opt-in because recording is a full read of every table
+  after the dump (exact `COUNT(*)` per table plus `CHECKSUM TABLE`, not `information_schema` estimates): measured on
+  MySQL 9.7.2 with 2.25 M rows / 735 MB, 0.9–1.2 s for the counts and 2.4–2.6 s for the checksums (about a third of
+  the 10.9 s mysqldump), against 0.1 s for the estimates; it grows with the data size and runs on the live database. Hosts that schedule backup plans pass
+  `recordTableStats: true` in the plan's `BackupOptions`.
+- `Database\DedicatedAccountUrl` and `Drill\DrillAccount`: the runtime choice between a dedicated account URL and
+  `backup.database.url`.
+
+### Changed
+
+- **`backup.drill.database_url` is resolved at runtime.** An env placeholder
+  (`'%env(default::BACKUP_DRILL_DATABASE_URL)%'`) is non-empty when the container is compiled, so until 1.38 a
+  placeholder always counted as "set": with the variable unset or empty the drill clients got an empty URL (every
+  drill failed with "DATABASE_URL is missing or invalid") and the drill counted as running on a restricted account.
+  Now the resolved value decides: set = the dedicated importer / statistics clients and imported archives allowed;
+  empty, blank or unset = the live clients (the same services, operation lock included) and imported archives refused,
+  as without the setting. A drill URL equal to `backup.database.url` counts as the live account.
+- The drill error for a backup without statistics names every way to record them: `--record-table-stats`,
+  `backup.drill.record_table_stats` and the plan setting (`BackupOptions` `recordTableStats: true`)
+  (`RestoreDrill::NO_TABLE_STATS`).
+- The column-masking-policy warning says what the dump still holds: every table, row, view and trigger; only the
+  `CREATE MASKING POLICY` definitions (MySQL Enterprise 9.7+ Dynamic Data Masking) are left out, so a restore shows
+  masked columns unmasked until they are re-created. It names the table mysqldump really reads,
+  `performance_schema.column_masking_policy` (`BuiltinMysqlDumper::MASKING_WARNING`).
+
+### Fixed
+
+- `backup.database.binlog_url` and `backup.database.restore_url` given as an env placeholder that resolves empty or
+  unset now fall back to `backup.database.url` at runtime, as a `null` value does (before, the binlog server, the
+  captures, the chain importer and the replayer got an empty URL and failed).
+- mysqldump 9.7 also reports the masking-policy problem as "when trying to dump masking polciies" (sic, the policy
+  details step): it is now the same warning instead of a failed dump.
+- Docs: the least-privilege grant for masking policies was `GRANT SELECT ON mysql.column_masking_policy`, a table that
+  does not exist (`ERROR 1146`); see USAGE "Accounts and MySQL grants" for the grant that works.
+
 ## [1.38.2] - 2026-11-30
 
 ### Fixed

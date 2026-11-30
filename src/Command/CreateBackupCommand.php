@@ -25,6 +25,7 @@ use Throwable;
 
 use function array_values;
 use function is_array;
+use function is_bool;
 use function is_numeric;
 use function is_string;
 use function json_encode;
@@ -67,6 +68,7 @@ final class CreateBackupCommand extends Command
             ->addOption('key-id', null, InputOption::VALUE_REQUIRED, 'Opaque id of the archive password in your key ring (recorded in the meta, 1.29+)')
             ->addOption('record-binlog', null, InputOption::VALUE_NONE, 'Record the binlog coordinates of the dump and start a chain (1.36+; builtin dumper, Oracle MySQL tools)')
             ->addOption('record-file-manifest', null, InputOption::VALUE_NONE, 'Record the file manifest and start a chain (1.36+)')
+            ->addOption('record-table-stats', null, InputOption::VALUE_NEGATABLE, 'Record row counts and CHECKSUM TABLE values for nowo:site-backup:drill (1.39+; default: backup.drill.record_table_stats). A full read of every table after the dump')
             ->addOption('routines', null, InputOption::VALUE_NONE, 'With --record-binlog: also dump stored routines and events (1.36+)')
             ->addOption('incremental-of', null, InputOption::VALUE_REQUIRED, 'Create an incremental backup after this backup (the head of its chain, 1.36+)');
         PasswordInput::configure($this);
@@ -175,7 +177,7 @@ final class CreateBackupCommand extends Command
             if (!$this->manager instanceof IncrementalBackupManagerInterface) {
                 throw new InvalidBackupOptionsException('--incremental-of needs the bundle\'s SiteBackupManager.');
             }
-            if ($input->getOption('no-database') || $input->getOption('no-files') || $paths !== null || $rules !== [] || $input->getOption('record-binlog') || $input->getOption('record-file-manifest') || $input->getOption('routines')) {
+            if ($input->getOption('no-database') || $input->getOption('no-files') || $paths !== null || $rules !== [] || $input->getOption('record-binlog') || $input->getOption('record-file-manifest') || $input->getOption('routines') || $input->getOption('record-table-stats') === true) {
                 throw new InvalidBackupOptionsException('--incremental-of takes its content from the chain: --no-database, --no-files, --path, table rules and --record-* do not apply.');
             }
 
@@ -189,8 +191,11 @@ final class CreateBackupCommand extends Command
             ));
         }
 
+        $includeDatabase = !(bool) $input->getOption('no-database');
+        $stats           = $input->getOption('record-table-stats');
+
         return new BackupOptions(
-            includeDatabase: !(bool) $input->getOption('no-database'),
+            includeDatabase: $includeDatabase,
             includeFiles: !(bool) $input->getOption('no-files') && $format !== ArchiveFormat::SqlGz,
             includePaths: $paths,
             tableRules: $rules,
@@ -201,6 +206,8 @@ final class CreateBackupCommand extends Command
             allowUnsafeTableRules: (bool) $input->getOption('allow-unsafe-table-rules'),
             password: PasswordInput::read($input),
             keyId: is_string($input->getOption('key-id')) && $input->getOption('key-id') !== '' ? $input->getOption('key-id') : null,
+            // 1.39+: --[no-]record-table-stats, else the configured default (never on a files-only backup).
+            recordTableStats: is_bool($stats) ? $stats : $default->recordTableStats && $includeDatabase,
             recordBinlogCoordinates: (bool) $input->getOption('record-binlog'),
             recordFileManifest: (bool) $input->getOption('record-file-manifest'),
             dumpRoutines: (bool) $input->getOption('routines'),

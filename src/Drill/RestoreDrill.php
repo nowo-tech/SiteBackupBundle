@@ -41,6 +41,9 @@ use function strtolower;
  */
 final class RestoreDrill
 {
+    /** 1.39+: names every way to record the statistics (CLI flag, bundle default, BackupOptions of a scheduled plan). */
+    public const NO_TABLE_STATS = 'This backup has no table statistics, so it cannot be drilled: create it with `nowo:site-backup:create --record-table-stats`, with backup.drill.record_table_stats: true (the default of the create command and the panel), or, for a scheduled backup plan, with its "record table statistics" setting (BackupOptions recordTableStats: true).';
+
     public function __construct(
         private readonly BackupArchiver $archiver,
         private readonly DumpImporter $importer,
@@ -134,7 +137,7 @@ final class RestoreDrill
     {
         $raw = $artifact->getMeta()['table_stats'] ?? null;
         if (!is_array($raw) || $raw === []) {
-            throw new InvalidArgumentException('This backup has no table statistics: create it with recordTableStats.');
+            throw new InvalidArgumentException(self::NO_TABLE_STATS);
         }
 
         $stats = [];

@@ -20,3 +20,5 @@
 | FR-009 | Optional Ed25519 signature of the sidecar (`backup.signing.*`), off by default (Q-O3) | Done |
 | FR-010 | Restore drill helpers (`BackupOptions::$recordTableStats`, `DumpImporter::importInto()`, `RestoreDrill::compare()`), Beacon Q-B8 | Done (+ `nowo:site-backup:drill`) |
 | FR-011 | `nowo:site-backup:verify --file` with exit codes | Done |
+| FR-012 | 1.39: `nowo:site-backup:create --[no-]record-table-stats` and `backup.drill.record_table_stats` (default off: a full read of every table, measured); the drill error names the flag, the setting and the plan option (Beacon 2026-11-30) | Done |
+| FR-013 | 1.39: `backup.drill.database_url` (and `binlog_url` / `restore_url`) resolved at runtime; an env var that is empty or unset = the live account, imported archives refused (Beacon 2026-11-30) | Done |

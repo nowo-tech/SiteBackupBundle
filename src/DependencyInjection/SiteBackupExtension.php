@@ -16,11 +16,13 @@ use Nowo\SiteBackupBundle\Controller\SiteBackupPanelController;
 use Nowo\SiteBackupBundle\Crypto\AgeBinaryEncryptor;
 use Nowo\SiteBackupBundle\Crypto\ArchiveEncryptorInterface;
 use Nowo\SiteBackupBundle\Database\BuiltinMysqlDumper;
+use Nowo\SiteBackupBundle\Database\DedicatedAccountUrl;
 use Nowo\SiteBackupBundle\Database\DumpImporter;
 use Nowo\SiteBackupBundle\Database\MysqlClientSchemaInspector;
 use Nowo\SiteBackupBundle\Database\SchemaInspectorInterface;
 use Nowo\SiteBackupBundle\Database\TableStatsCollector;
 use Nowo\SiteBackupBundle\DependencyInjection\Compiler\LoginThrottleStoragePass;
+use Nowo\SiteBackupBundle\Drill\DrillAccount;
 use Nowo\SiteBackupBundle\Drill\RestoreDrill;
 use Nowo\SiteBackupBundle\Enum\ArchiveFormat;
 use Nowo\SiteBackupBundle\EventSubscriber\ColdStartSchemaGateSubscriber;
@@ -554,31 +556,25 @@ final class SiteBackupExtension extends Extension implements PrependExtensionInt
             ->setArgument('$skipSslVerifyServerCert', $skipSsl)
             ->setArgument('$timeoutSeconds', $timeout);
 
-        $drillUrl      = $backup['drill']['database_url'];
-        $drillImporter = new Reference(DumpImporter::class);
-        $drillStats    = new Reference(TableStatsCollector::class);
-        if (is_string($drillUrl) && $drillUrl !== '') {
-            $container->register('nowo_site_backup.drill.importer', DumpImporter::class)
-                ->setArgument('$databaseUrl', $drillUrl)
-                ->setArgument('$clientBinary', (string) $database['client_binary'])
-                ->setArgument('$skipSslVerifyServerCert', $skipSsl)
-                ->setArgument('$timeoutSeconds', $timeout);
-            $container->register('nowo_site_backup.drill.stats', TableStatsCollector::class)
-                ->setArgument('$databaseUrl', $drillUrl)
-                ->setArgument('$clientBinary', (string) $database['client_binary'])
-                ->setArgument('$skipSslVerifyServerCert', $skipSsl)
-                ->setArgument('$timeoutSeconds', $timeout);
-            $drillImporter = new Reference('nowo_site_backup.drill.importer');
-            $drillStats    = new Reference('nowo_site_backup.drill.stats');
-        }
+        // 1.39+: backup.drill.database_url is resolved at runtime (an env placeholder is non-empty at compile time):
+        // empty or unset = the live clients and no restricted account, as without the setting.
+        $drillUrl = $backup['drill']['database_url'];
+        $container->register('nowo_site_backup.drill.importer', DumpImporter::class)
+            ->setFactory([DrillAccount::class, 'importer'])
+            ->setArguments([$drillUrl, $url, new Reference(DumpImporter::class), (string) $database['client_binary'], $skipSsl, $timeout]);
+        $container->register('nowo_site_backup.drill.stats', TableStatsCollector::class)
+            ->setFactory([DrillAccount::class, 'collector'])
+            ->setArguments([$drillUrl, $url, new Reference(TableStatsCollector::class), (string) $database['client_binary'], $skipSsl, $timeout]);
 
         $container->register(RestoreDrill::class, RestoreDrill::class)
             ->setArgument('$archiver', new Reference(BackupArchiver::class))
-            ->setArgument('$importer', $drillImporter)
-            ->setArgument('$collector', $drillStats)
+            ->setArgument('$importer', new Reference('nowo_site_backup.drill.importer'))
+            ->setArgument('$collector', new Reference('nowo_site_backup.drill.stats'))
             ->setArgument('$workDir', (string) $backup['work_dir'])
             ->setArgument('$liveImporter', new Reference(DumpImporter::class))
-            ->setArgument('$restrictedAccount', is_string($drillUrl) && $drillUrl !== '');
+            ->setArgument('$restrictedAccount', (new Definition('bool'))
+                ->setFactory([DrillAccount::class, 'isRestricted'])
+                ->setArguments([$drillUrl, $url]));
 
         $storage = $backup['remote']['flysystem_storage'];
         if (is_string($storage) && $storage !== '') {
@@ -663,6 +659,23 @@ final class SiteBackupExtension extends Extension implements PrependExtensionInt
             ->setArguments([$base, $locales, $setupPrefix]);
     }
 
+    /**
+     * A dedicated account URL with backup.database.url as fallback: chosen now for a literal value, or (env var) by
+     * {@see DedicatedAccountUrl::resolve()} at runtime, where an empty or unset variable means the fallback (1.39+).
+     */
+    private function accountUrl(ContainerBuilder $container, mixed $dedicated, string $default): Definition|string
+    {
+        if (!$this->isRuntimeValue($container, $dedicated)) {
+            $literal = DedicatedAccountUrl::resolve($dedicated, null);
+
+            return $literal !== '' ? $literal : $default;
+        }
+
+        return (new Definition('string'))
+            ->setFactory([DedicatedAccountUrl::class, 'resolve'])
+            ->setArguments([$dedicated, $default]);
+    }
+
     public function getAlias(): string
     {
         return Configuration::ALIAS;
@@ -682,8 +695,9 @@ final class SiteBackupExtension extends Extension implements PrependExtensionInt
         $url      = (string) $database['url'];
         $workDir  = (string) $backup['work_dir'];
         // PP-M4: dedicated accounts for captures and restores; both default to backup.database.url.
-        $binlogUrl  = is_string($database['binlog_url']) && $database['binlog_url'] !== '' ? $database['binlog_url'] : $url;
-        $restoreUrl = is_string($database['restore_url']) && $database['restore_url'] !== '' ? $database['restore_url'] : $url;
+        // 1.39+: an env placeholder that resolves empty means "not set" too (decided at runtime).
+        $binlogUrl  = $this->accountUrl($container, $database['binlog_url'], $url);
+        $restoreUrl = $this->accountUrl($container, $database['restore_url'], $url);
         // PP-L6: the TLS settings of extra_options reach the option files of the binlog tools.
         $tls = array_values(array_filter($database['extra_options'], static fn ($o): bool => is_string($o) && preg_match('/^--(?:ssl|tls)-/', $o) === 1));
 
@@ -1048,7 +1062,8 @@ final class SiteBackupExtension extends Extension implements PrependExtensionInt
             ->setArgument('$localRetention', $policy)
             ->setArgument('$defaultFormat', ArchiveFormat::from((string) $backup['default_format']))
             ->setArgument('$defaultCompressionLevel', (int) $backup['compression_level'])
-            ->setArgument('$chainRestorer', new Reference(ChainRestorer::class));
+            ->setArgument('$chainRestorer', new Reference(ChainRestorer::class))
+            ->setArgument('$defaultRecordTableStats', (bool) $backup['drill']['record_table_stats']);
         $container->setAlias(IncrementalBackupManagerInterface::class, SiteBackupManager::class)->setPublic(false);
     }
 

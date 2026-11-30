@@ -52,6 +52,12 @@ use function trim;
  */
 final class BuiltinMysqlDumper
 {
+    /**
+     * 1.39+: says what the dump still holds. Measured on MySQL 9.7.2: the dump is byte-identical with and without the
+     * grant; only `CREATE MASKING POLICY` statements (MySQL Enterprise Dynamic Data Masking) can be missing.
+     */
+    public const MASKING_WARNING = 'mysqldump could not read the column masking policies (MySQL 9.7+: no SELECT on performance_schema.column_masking_policy). The dump is still complete for the data: every table, row, view and trigger is in it. Only the masking policy definitions (CREATE MASKING POLICY, MySQL Enterprise) are left out, so after a restore masked columns are shown unmasked until the policies are re-created. Without the Enterprise masking component the server has no policies and nothing is lost. See USAGE "Accounts and MySQL grants".';
+
     public const FLAVOUR_MYSQL   = 'mysql';
     public const FLAVOUR_MARIADB = 'mariadb';
 
@@ -146,7 +152,7 @@ final class BuiltinMysqlDumper
                     $this->filesystem->chmod($file, 0o600);
                 }
                 if ($this->run(MysqlDumpCommandFactory::withOptions($command, ['--result-file=' . $file]), $spec['env'], $tick)) {
-                    $warnings[] = 'mysqldump could not read the column masking policies (no SELECT on mysql.column_masking_policy): they are not in the dump.';
+                    $warnings[] = self::MASKING_WARNING;
                 }
                 if ($index > 0) {
                     $this->append($file, $target);
@@ -287,9 +293,10 @@ final class BuiltinMysqlDumper
             throw new DumpFailedException(sprintf('Database dump timed out after %d seconds (process_timeout).', $this->timeoutSeconds));
         }
         // PP-D2-H1: mysqldump reports some errors ("Error: Server has GTIDs disabled.") and still exits 0. The one about
-        // column masking policies (MySQL 9.x, an account without SELECT on mysql.column_masking_policy) leaves the
-        // schema whole: it becomes a warning.
-        $masking = '/^mysqldump:\s*Error:.*when trying to dump masking policies\s*$/mi';
+        // column masking policies (Oracle mysqldump 9.7+, an account without SELECT on
+        // performance_schema.column_masking_policy) leaves the data whole: it becomes a warning. 1.39+: mysqldump 9.7
+        // also prints it as "masking polciies" (sic) for the policy details step.
+        $masking = '/^mysqldump:\s*Error:.*when trying to dump masking pol(?:icies|ciies)\s*$/mi';
         $stderr  = $process->getErrorOutput();
         if (!$process->isSuccessful() || preg_match('/^(?:mysqldump:\s*)?(?:Error\b|\[ERROR\]|Got error\b)/mi', (string) preg_replace($masking, '', $stderr)) === 1) {
             throw new DumpFailedException('Database dump failed: ' . mb_substr(SecretRedactor::redact(trim($stderr)), 0, 500));

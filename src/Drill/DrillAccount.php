@@ -1,0 +1,47 @@
+<?php
+
+declare(strict_types=1);
+
+namespace Nowo\SiteBackupBundle\Drill;
+
+use Nowo\SiteBackupBundle\Database\DedicatedAccountUrl;
+use Nowo\SiteBackupBundle\Database\DumpImporter;
+use Nowo\SiteBackupBundle\Database\TableStatsCollector;
+
+/**
+ * Service factories of the restore drill's account (1.39+), resolved at runtime.
+ *
+ * `backup.drill.database_url` may be an env placeholder. Until 1.38 the container decided at compile time whether it
+ * was set, and a placeholder always counted as set: with the variable unset the drill clients got an empty URL and
+ * the drill was marked as running on a restricted account. Now the resolved value decides: set (and different from
+ * `backup.database.url`) = the dedicated clients and the restricted flag; empty or unset = the live clients, exactly
+ * as without the setting.
+ */
+final class DrillAccount
+{
+    public static function importer(mixed $drillUrl, mixed $liveUrl, DumpImporter $live, string $clientBinary, bool $skipSslVerifyServerCert, int $timeoutSeconds): DumpImporter
+    {
+        if (!DedicatedAccountUrl::isDedicated($drillUrl, $liveUrl)) {
+            return $live;
+        }
+
+        return new DumpImporter(DedicatedAccountUrl::resolve($drillUrl, $liveUrl), $clientBinary, $skipSslVerifyServerCert, $timeoutSeconds);
+    }
+
+    public static function collector(mixed $drillUrl, mixed $liveUrl, TableStatsCollector $live, string $clientBinary, bool $skipSslVerifyServerCert, int $timeoutSeconds): TableStatsCollector
+    {
+        if (!DedicatedAccountUrl::isDedicated($drillUrl, $liveUrl)) {
+            return $live;
+        }
+
+        return new TableStatsCollector(DedicatedAccountUrl::resolve($drillUrl, $liveUrl), $clientBinary, $skipSslVerifyServerCert, $timeoutSeconds);
+    }
+
+    /**
+     * Whether the drill runs on its own account (required to drill imported archives, EO-R1).
+     */
+    public static function isRestricted(mixed $drillUrl, mixed $liveUrl): bool
+    {
+        return DedicatedAccountUrl::isDedicated($drillUrl, $liveUrl);
+    }
+}

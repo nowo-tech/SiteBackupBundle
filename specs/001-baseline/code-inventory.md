@@ -292,6 +292,7 @@ These 121 `src/` files were added by releases after the last review. Each row ma
 | `Database/DumpImporter.php` | FR-CG-007 |
 | `Database/DumpReport.php` | FR-CG-007 |
 | `Database/MysqlClientSchemaInspector.php` | FR-CG-007 |
+| `Database/DedicatedAccountUrl.php` | FR-CG-007 (1.39, 009 FR-013) |
 | `Database/MysqlOptionFile.php` | FR-CG-007 |
 | `Database/SchemaInspectorInterface.php` | FR-CG-007 |
 | `Database/SchemaSnapshot.php` | FR-CG-007 |
@@ -301,6 +302,7 @@ These 121 `src/` files were added by releases after the last review. Each row ma
 | `DependencyInjection/Compiler/PortAliasValidityPass.php` | FR-SEC-002 |
 | `DependencyInjection/Compiler/SetupReopenDetectorsPass.php` | FR-SEC-002 |
 | `DependencyInjection/Compiler/SetupStepsPass.php` | FR-SEC-002 |
+| `Drill/DrillAccount.php` | FR-DRILL-001 (1.39, 009 FR-013) |
 | `Drill/DrillReport.php` | FR-DRILL-001 |
 | `Drill/RestoreDrill.php` | FR-DRILL-001 |
 | `Enum/ArchiveFormat.php` | FR-SETUP-004 |

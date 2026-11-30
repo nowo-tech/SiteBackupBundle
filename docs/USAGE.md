@@ -320,6 +320,19 @@ supports daily / weekly / monthly buckets (`keepDaily`, `keepWeekly`, `keepMonth
 counts and `CHECKSUM TABLE` values with the `table_stats` recorded at backup time (`recordTableStats: true`), and always
 drops the schema. Exit 0 when the drill passes, 1 when tables differ, 2 on errors.
 
+- **Record the statistics when the backup is created (1.39+).** From the CLI:
+  `bin/console nowo:site-backup:create --record-table-stats`. As the default of the create command and the panel:
+  `backup.drill.record_table_stats: true` (then `--no-record-table-stats` opts out of one run). A scheduled backup plan
+  of the host passes `recordTableStats: true` in its `BackupOptions`. A backup without them is refused by the drill
+  with a message that names these three ways.
+- **Cost.** The statistics are exact, not `information_schema` estimates: one `SELECT COUNT(*)` per base table (one
+  `UNION ALL` query) and one `CHECKSUM TABLE` over all of them, run on the live database right after the dump. Both are
+  full reads of every table, so the cost grows with the data size. Measured on MySQL 9.7.2 (2.25 M rows, 735 MB of
+  InnoDB data): counts 0.9–1.2 s, checksums 2.4–2.6 s, the dump itself 10.9 s; the estimates would take 0.1 s but
+  cannot prove that a restore brought every row back. That is why recording stays opt-in. On a busy database, rows
+  written between the dump and the counts show up as differences: use `--row-tolerance`, or drill a backup taken at a
+  quiet time.
+
 - **Use a restricted account: `backup.drill.database_url`.** Grant it only on the drill schema(s), for example:
 
   ```sql
@@ -335,6 +348,9 @@ drops the schema. Exit 0 when the drill passes, 1 when tables differ, 2 on error
 - **It is required for archives from elsewhere (EO-R1).** Drilling an imported archive (`importArchive()`, meta
   `imported_from`) without `backup.drill.database_url` is refused. Archives this site created itself can still be
   drilled with the live account.
+- **From an env var (1.39+).** `database_url: '%env(default::BACKUP_DRILL_DATABASE_URL)%'` is resolved at runtime:
+  with the variable empty, blank or unset the drill uses the live account (and refuses imported archives), exactly as
+  without the setting; set, it uses the restricted account. A value equal to `backup.database.url` is the live account.
 - **The database named in the URL must already exist**: the client connects to it before it creates the drill
   schema, and a missing one fails with `ERROR 1049`. Point the URL at an existing database the account may use
   (`mysql://drill:…@db/nowo_backup_drill_home` above); the drill schema itself must not exist (it is created, never
@@ -357,10 +373,9 @@ event that is not the schema's.
 GTID is optional: chains use file + position coordinates only; the chain's dump asks for the GTID set
 (`--set-gtid-purged=COMMENTED`) only when `gtid_mode` is ON, and a dump that reports an error or holds no table is
 refused even when `mysqldump` exits 0 (one exception: MySQL 9.x mysqldump reports "Error … when trying to dump
-masking policies" when the account cannot read `mysql.column_masking_policy`; the dump is otherwise whole and the
-backup gets a warning in the CLI output, the panel and the history row — grant
-`SELECT ON mysql.column_masking_policy` to the dump account if the schema uses masking policies, or a restore brings
-the data back unmasked). A chain cannot start on a schema without tables (clear error: create the schema first) (`gtid_mode=OFF` is tested in CI, together with small
+masking policies" when the account cannot read `performance_schema.column_masking_policy`; the dump is otherwise
+whole — every table, row, view and trigger — and the backup gets a warning in the CLI output, the panel and the
+history row; only the masking policy definitions are missing, see [Accounts and MySQL grants](#accounts-and-mysql-grants)). A chain cannot start on a schema without tables (clear error: create the schema first) (`gtid_mode=OFF` is tested in CI, together with small
 `max_binlog_size` values so that one incremental spans several rotated logs).
 
 - **MySQL 8.0.26+** (8.4 LTS, 9.x) with `log_bin` on and **`binlog_format=ROW`** (required: MIXED / STATEMENT are
@@ -405,13 +420,34 @@ CREATE USER 'backup'@'%' IDENTIFIED BY '…';
 GRANT RELOAD, REPLICATION CLIENT, REPLICATION SLAVE ON *.* TO 'backup'@'%';
 GRANT SELECT, SHOW VIEW, TRIGGER, LOCK TABLES, EVENT ON app.* TO 'backup'@'%';
 GRANT SHOW_ROUTINE ON *.* TO 'backup'@'%';   -- only with --routines / dumpRoutines (8.0.20+)
-GRANT SELECT ON mysql.column_masking_policy TO 'backup'@'%';   -- MySQL 9.x, when the schema uses masking policies
+GRANT SELECT ON performance_schema.column_masking_policy TO 'backup'@'%';   -- MySQL Enterprise 9.7+ with masking policies (see below)
 
 -- restore_url: re-creates the schema, imports the dump, replays the events
 CREATE USER 'restore'@'%' IDENTIFIED BY '…';
 GRANT ALL ON app.* TO 'restore'@'%';
 GRANT REPLICATION_APPLIER, SESSION_VARIABLES_ADMIN ON *.* TO 'restore'@'%';
 ```
+
+**Column masking policies (MySQL 9.7+).** Oracle `mysqldump` 9.7 also dumps the column masking policies of MySQL
+Enterprise Dynamic Data Masking (`--masking-policies`, on by default): it runs
+`SELECT policy_name FROM performance_schema.column_masking_policy`. An account without `SELECT` on that table gets
+"mysqldump: Error: 'SELECT command denied … for table 'column_masking_policy'' when trying to dump masking policies";
+mysqldump still exits 0 and the bundle turns it into a warning:
+
+- **What is not lost: the data.** Every table, row, view and trigger is in the dump. Checked on MySQL 9.7.2: the dump
+  is byte-identical (apart from the `-- Dump completed` timestamp) with and without the grant.
+- **What is lost: the masking policies** (`CREATE MASKING POLICY` statements and the column assignments). A restore of
+  such a dump shows masked columns unmasked until the policies are re-created.
+- **Which servers.** Only Oracle mysqldump 9.7+ asks for them. MySQL 8.0 / 8.4 and MariaDB (`mariadb-dump`) have no
+  masking policies and never print the error.
+- **The grant.** On MySQL Enterprise with the masking component installed (the table exists):
+  `GRANT SELECT ON performance_schema.column_masking_policy TO 'backup'@'%';` (not verified on an Enterprise server
+  by the bundle's CI; the manual keeps the definitions in `mysql.column_masking_policies`, so if the warning remains,
+  also grant `SELECT ON mysql.column_masking_policies`). On MySQL Community (and Enterprise
+  without the component) the table does not exist: that grant fails with `ERROR 1146`, there are no policies to lose,
+  and the warning can be ignored. To silence it there anyway, `GRANT SELECT ON performance_schema.* TO 'backup'@'%';`
+  (read-only server instrumentation; check that this is acceptable for your server). The `mysql.column_masking_policy`
+  table named in docs before 1.39 does not exist.
 
 Views, triggers, stored routines and events carry the account that created them (`DEFINER`). When that is not the
 restore account (the usual case: the app creates them), the dump import and the replay need `SET_ANY_DEFINER` (8.2+;
