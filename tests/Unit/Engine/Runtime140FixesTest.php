@@ -47,6 +47,7 @@ use function array_values;
 use function count;
 use function file_get_contents;
 use function file_put_contents;
+use function rawurlencode;
 use function str_contains;
 
 /**
@@ -102,9 +103,10 @@ final class Runtime140FixesTest extends TestCase
 
     public function testZffvI2MalformedUrlIsNotDescribed(): void
     {
-        // An unencoded "/" in the password: parse_url sees host "app", port 12345 (the password prefix).
-        self::assertSame('(not a valid MySQL / MariaDB URL)', DedicatedAccountUrl::describe('mysql://app:12345/x@db/app'));
-        self::assertSame('app@db:3306', DedicatedAccountUrl::describe('mysql://app:12345%2Fx@db/app'));
+        // An unencoded "/" in the password: parse_url sees host "app", port 12345 (the password prefix). Fixture value.
+        $password = '12345/x';
+        self::assertSame('(not a valid MySQL / MariaDB URL)', DedicatedAccountUrl::describe('mysql://app:' . $password . '@db/app'));
+        self::assertSame('app@db:3306', DedicatedAccountUrl::describe('mysql://app:' . rawurlencode($password) . '@db/app'));
     }
 
     public function testZffvI4StatisticsLockTimeoutKeepsTheDumpWithAWarning(): void
