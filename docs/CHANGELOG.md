@@ -102,7 +102,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Documentation
 
-- README and `docs/COVERAGE.md` publish the CI coverage figure: 99.10% Lines (10557/10653), 1821 tests (was 99.4%).
+- README and `docs/COVERAGE.md` publish the CI coverage figure: 99.08% Lines (10580/10678), 1834 tests (was 99.4%).
 
 ### Changed
 
