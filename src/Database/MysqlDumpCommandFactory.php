@@ -174,6 +174,11 @@ final class MysqlDumpCommandFactory
      */
     private static function parse(string $databaseUrl): array
     {
+        // 1.39.1: an unconfigured binlog / restore account refuses before any option file or process.
+        $refusal = AccountFallback::refusal($databaseUrl);
+        if ($refusal !== null) {
+            throw new InvalidArgumentException($refusal);
+        }
         $parts = $databaseUrl !== '' ? parse_url($databaseUrl) : false;
         if (!is_array($parts) || !isset($parts['scheme'], $parts['path'])) {
             throw new InvalidArgumentException('DATABASE_URL is missing or invalid.');

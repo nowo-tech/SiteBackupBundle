@@ -118,6 +118,14 @@ final class ChainRestorer
         [$steps, $notes, $binlogLinks, $fileLinks] = $this->plan($chain, $until);
         $tick                                      = $heartbeat ?? static function (): void {};
 
+        // 1.39.1: an unconfigured restore account (backup.database.restore_url) refuses before any process starts.
+        if ($root->hasDump || $binlogLinks !== []) {
+            $refusal = $this->replayer?->accountRefusal() ?? $this->importer?->accountRefusal();
+            if ($refusal !== null) {
+                throw new ChainBrokenException([$refusal]);
+            }
+        }
+
         $this->verifyArchives($chain, $password, $tick);
         if ($binlogLinks !== [] && ($this->replayer?->databaseName() !== $root->database)) {
             throw new ChainBrokenException([sprintf('The chain captured database "%s"; the configured database differs (or no binlog replayer is configured): replays would write elsewhere.', (string) $root->database)]);

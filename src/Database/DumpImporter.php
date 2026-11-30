@@ -271,6 +271,15 @@ final class DumpImporter
         $this->execute(sprintf('DROP DATABASE IF EXISTS `%s`', $this->schemaName($schema)));
     }
 
+    /**
+     * 1.39.1: the "account not configured" error when this client's account was refused at runtime (an empty
+     * backup.database.restore_url without the fallback flag), else null.
+     */
+    public function accountRefusal(): ?string
+    {
+        return AccountFallback::refusal($this->databaseUrl);
+    }
+
     public function databaseName(): string
     {
         try {

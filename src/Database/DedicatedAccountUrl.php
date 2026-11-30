@@ -79,6 +79,9 @@ final class DedicatedAccountUrl
         if ($value === null) {
             return '(not set)';
         }
+        if (AccountFallback::refusal($value) !== null) {
+            return '(not configured)';
+        }
 
         try {
             $connection = MysqlDumpCommandFactory::connection($value);
