@@ -400,10 +400,11 @@ history row; only the masking policy definitions are missing, see [Accounts and 
 - Check it all with `bin/console nowo:site-backup:binlog-check` (exit 0 when nothing fails; warnings are allowed). It
   checks `backup.work_dir` (1.38.2+: created `0700` when missing; "missing / not writable" with the path otherwise),
   and also warns when the backup account holds `ALL` / `SUPER` / `SYSTEM_VARIABLES_ADMIN` on `*.*`, and reports other
-  application schemas on the server (a warning with `binlog_capture: raw`). 1.39+: two INFO rows show the effective
-  account of captures (`binlog_url`) and of chain restores (`restore_url`) as `user@host:port`, never the password,
-  and say when it is the account of `backup.database.url` (an empty or unset `binlog_url` / `restore_url` falls back
-  to it; map the env var without `default::` to fail closed instead).
+  application schemas on the server (a warning with `binlog_capture: raw`). 1.39+: two rows show the effective
+  account of captures (`binlog_url`) and of chain restores (`restore_url`) as `user@host:port`, never the password.
+  1.39.1+: `refused: not configured (…)` (WARN) when the URL resolves empty, blank or unset and the matching
+  `*_fallback_to_database_url` flag is off; `fallback: app account (user@host:port)` when the account of
+  `backup.database.url` is used (a literal `null` / `''`, or a flag on).
 
 Credentials: the binlog tools read them from an option file (`--defaults-file`, mode 0600, in a private directory
 under `backup.work_dir`, deleted in a `finally`), never from argv. The `--ssl-*` / `--tls-*` entries of
@@ -423,6 +424,22 @@ nowo_site_backup:
             binlog_url: '%env(BACKUP_BINLOG_DATABASE_URL)%'     # binlog coordinates + captures (and the coordinate dumps)
             restore_url: '%env(BACKUP_RESTORE_DATABASE_URL)%'   # chain restores (dump import + replay)
 ```
+
+1.39.1+: when one of these env vars resolves empty, blank or unset (for example `BACKUP_RESTORE_DATABASE_URL=` in
+`.env.dist` on a host without the restricted account), the matching work is **refused** before any client process
+starts: `restore account not configured: set backup.database.restore_url or enable
+backup.database.restore_fallback_to_database_url` (or `binlog …` for captures and coordinate dumps). To use the
+application account instead, opt in per account; a notice (`user@host:port`, no password) is logged once per process:
+
+```yaml
+nowo_site_backup:
+    backup:
+        database:
+            binlog_fallback_to_database_url: false    # default; '%env(bool:…)%' allowed
+            restore_fallback_to_database_url: false   # default; true = chain restores with backup.database.url
+```
+
+Leaving `binlog_url` / `restore_url` out (literal `null`) still means `backup.database.url`, as since 1.36.
 
 ```sql
 -- binlog_url: reads the binary logs and dumps the schema with its coordinates

@@ -86,6 +86,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+
+- **Chain restore and capture accounts fail closed again (Beacon 2026-11-30).** In 1.39.0, a
+  `backup.database.restore_url` / `binlog_url` env placeholder that resolved empty, blank or unset (the usual
+  `.env.dist` line `BACKUP_RESTORE_DATABASE_URL=`) silently fell back to `backup.database.url`: on a host that
+  deliberately never created the restricted restore account, chain restores (dump import + binlog replay) ran with the
+  live application account's privileges, where 1.38 refused. They are refused again, before any client process starts:
+  `restore account not configured: set backup.database.restore_url or enable backup.database.restore_fallback_to_database_url`
+  (and the same for `binlog`: captures, the binlog client and coordinate dumps). The fallback is now opt-in with
+  **`backup.database.restore_fallback_to_database_url`** and **`backup.database.binlog_fallback_to_database_url`**
+  (both default `false`, decided at runtime, `%env(bool:…)%` allowed); when it is used, a notice naming the account
+  (`user@host:port`, never the password) is logged once per process. A literal `null` or `''` still means
+  `backup.database.url`, as since 1.36. `backup.drill.database_url` keeps its 1.39.0 rule. See UPGRADING "To 1.39.1".
+
+### Fixed
+
+- **`nowo:site-backup:binlog-check` account rows:** they now say `refused: not configured (…)` (status `WARN`) or
+  `fallback: app account (user@host:port)`, never the password, instead of the 1.39.0 wording that presented an empty
+  env var as the account of `backup.database.url`.
+
 ## [1.39.0] - 2026-11-30
 
 Target: **1.39.0** (minor).
