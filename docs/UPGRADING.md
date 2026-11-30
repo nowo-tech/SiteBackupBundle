@@ -3,7 +3,8 @@
 ## Table of contents
 
 - [Unreleased](#unreleased)
-  - [To 1.39.0](#to-1390)
+- [To 1.39.0](#to-1390)
+  - [To 1.39.0](#to-1390-1)
 - [To 1.38.2](#to-1382)
 - [To 1.38.1](#to-1381)
 - [To 1.38.0](#to-1380)
@@ -137,6 +138,14 @@
   - [Breaking changes](#breaking-changes-1)
 
 ## Unreleased
+
+## To 1.39.0
+
+From **1.38.2**:
+
+```bash
+composer update nowo-tech/site-backup-bundle
+```
 
 ### To 1.39.0
 
