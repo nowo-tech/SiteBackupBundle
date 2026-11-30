@@ -198,7 +198,16 @@ jobs:
         if: env.HEAVY == 'true'
         run: |
           composer require symfony/config:^${{ matrix.symfony }} symfony/dependency-injection:^${{ matrix.symfony }} symfony/http-kernel:^${{ matrix.symfony }} symfony/http-foundation:^${{ matrix.symfony }} symfony/security-core:^${{ matrix.symfony }} --no-interaction --no-update
-          composer update "symfony/*" --with-all-dependencies --no-interaction --prefer-dist --no-progress
+          UPDATE_PKGS='symfony/*'
+          case '${{ matrix.symfony }}' in
+            8.*)
+              # 1.40: nowo-tech/instance-settings-bundle (dev) brings doctrine/doctrine-bundle; the lock (PHP 8.2) holds
+              # 2.x, which does not support Symfony 8; 3.1+ does.
+              composer require --dev doctrine/doctrine-bundle:^3.1 --no-interaction --no-update
+              UPDATE_PKGS="$UPDATE_PKGS doctrine/*"
+              ;;
+          esac
+          composer update $UPDATE_PKGS --with-all-dependencies --no-interaction --prefer-dist --no-progress
 
       - name: Composer audit (Critical/High)
         if: env.HEAVY == 'true'
