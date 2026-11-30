@@ -144,7 +144,7 @@ make release-check
 
 ## Tests and coverage
 - Tests: PHPUnit (PHP)
-- PHP: **99.09%** Lines (10667/10765; 1901 PHPUnit tests in the CI Code Coverage job; gate ≥ **99%** via `make coverage-check`)
+- PHP: **99.09%** Lines (10716/10814; 1950 PHPUnit tests in the CI Code Coverage job; gate ≥ **99%** via `make coverage-check`)
 - Residual OS/defensive branches: see [docs/COVERAGE.md](docs/COVERAGE.md)
 
 ## License and author
