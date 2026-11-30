@@ -177,6 +177,11 @@ restores their own account to keep `REPLICATION SLAVE` / `REPLICATION_APPLIER` o
 make it the default of the create command and the panel (`--no-record-table-stats` then opts out). Scheduled plans of
 the host pass `recordTableStats: true` in their `BackupOptions`. Recording reads every table in full after the dump
 (`COUNT(*)` + `CHECKSUM TABLE`, about a third of the dump time on MySQL 9.7), which is why it stays opt-in.
+`CHECKSUM TABLE` takes a read lock on each live table while it reads it: **writes to that table wait** until it is
+done. Each statistics query runs with `SET SESSION lock_wait_timeout` = `backup.drill.stats_lock_wait_timeout`
+(default 5 s): a table held by a long transaction or a schema change makes the statistics, and so the backup, fail
+after that wait, instead of queueing every later write behind a lock request that waits up to the server default (one
+year).
 
 **Masking-policy warning.** The text changed (it now says the data is complete and names
 `performance_schema.column_masking_policy`); match on "column masking policies" if you parse it. The grant documented

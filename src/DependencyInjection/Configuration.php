@@ -384,6 +384,7 @@ final class Configuration implements ConfigurationInterface
                     ->children()
                         ->scalarNode('database_url')->info('1.39+: resolved at runtime; an env var that is empty or unset (%env(default::BACKUP_DRILL_DATABASE_URL)%) means "not set": the drill uses the live account.')->defaultNull()->end()
                         ->booleanNode('record_table_stats')->info('1.39+: record table statistics (COUNT(*) + CHECKSUM TABLE per table, a full read of every table after the dump) on the backups built from the defaults: nowo:site-backup:create (--no-record-table-stats opts out) and the panel. Needed by nowo:site-backup:drill.')->defaultFalse()->end()
+                        ->integerNode('stats_lock_wait_timeout')->info('1.39+ (ZFF-L3): seconds each table statistics query waits for a table lock (SET SESSION lock_wait_timeout). CHECKSUM TABLE blocks writes to the table it reads; a table held by a long transaction or a DDL makes the statistics fail after this wait instead of queueing writes behind it.')->defaultValue(5)->min(1)->max(31536000)->end()
                     ->end()
                 ->end()
                 ->arrayNode('remote')

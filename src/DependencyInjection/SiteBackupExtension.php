@@ -551,11 +551,13 @@ final class SiteBackupExtension extends Extension implements PrependExtensionInt
             ->setArgument('$publicKeys', $signing['public_keys'])
             ->setArgument('$required', $signing['required']);
 
+        $statsLockWait = (int) $backup['drill']['stats_lock_wait_timeout'];
         $container->register(TableStatsCollector::class, TableStatsCollector::class)
             ->setArgument('$databaseUrl', $url)
             ->setArgument('$clientBinary', (string) $database['client_binary'])
             ->setArgument('$skipSslVerifyServerCert', $skipSsl)
-            ->setArgument('$timeoutSeconds', $timeout);
+            ->setArgument('$timeoutSeconds', $timeout)
+            ->setArgument('$lockWaitTimeoutSeconds', $statsLockWait);
 
         // 1.39+: backup.drill.database_url is resolved at runtime (an env placeholder is non-empty at compile time):
         // empty or unset = the live clients and no restricted account, as without the setting.
@@ -565,7 +567,7 @@ final class SiteBackupExtension extends Extension implements PrependExtensionInt
             ->setArguments([$drillUrl, $url, new Reference(DumpImporter::class), (string) $database['client_binary'], $skipSsl, $timeout]);
         $container->register('nowo_site_backup.drill.stats', TableStatsCollector::class)
             ->setFactory([DrillAccount::class, 'collector'])
-            ->setArguments([$drillUrl, $url, new Reference(TableStatsCollector::class), (string) $database['client_binary'], $skipSsl, $timeout]);
+            ->setArguments([$drillUrl, $url, new Reference(TableStatsCollector::class), (string) $database['client_binary'], $skipSsl, $timeout, $statsLockWait]);
 
         $container->register(RestoreDrill::class, RestoreDrill::class)
             ->setArgument('$archiver', new Reference(BackupArchiver::class))

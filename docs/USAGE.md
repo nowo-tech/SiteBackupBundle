@@ -332,6 +332,10 @@ drops the schema. Exit 0 when the drill passes, 1 when tables differ, 2 on error
   cannot prove that a restore brought every row back. That is why recording stays opt-in. On a busy database, rows
   written between the dump and the counts show up as differences: use `--row-tolerance`, or drill a backup taken at a
   quiet time.
+- **Locks.** `CHECKSUM TABLE` takes a read lock on each live table while it reads it: **writes to that table wait**
+  until it is done. Every statistics query runs with `SET SESSION lock_wait_timeout` =
+  `backup.drill.stats_lock_wait_timeout` (default 5 s), so a table held by a long transaction or a schema change fails
+  the statistics (and the backup) with a clear message instead of stalling the writes behind it.
 
 - **Use a restricted account: `backup.drill.database_url`.** Grant it only on the drill schema(s), for example:
 

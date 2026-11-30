@@ -140,4 +140,53 @@ final class ZffAuditFixesTest extends TestCase
         $tester->execute([]);
         self::assertStringNotContainsString('account (captures)', $tester->getDisplay());
     }
+
+    public function testL3StatisticsQueriesSetLockWaitTimeout(): void
+    {
+        $log    = $this->root . '/args';
+        $client = EngineFixtures::client($this->root, 'fake-mysql', <<<SH
+            for a in "\$@"; do echo "\$a" >> "{$log}"; done
+            for a in "\$@"; do case "\$a" in --execute=*) sql="\${a#--execute=}";; esac; done
+            case "\$sql" in
+              *information_schema*) echo t;;
+              "CHECKSUM TABLE"*) printf 'app.t\\t42\\n';;
+              *) printf 't\\t3\\n';;
+            esac
+            SH);
+
+        $stats = (new TableStatsCollector(self::LIVE, $client))->collect();
+        self::assertSame(['t' => ['rows' => 3, 'checksum' => '42']], $stats);
+        self::assertSame(3, substr_count((string) file_get_contents($log), "--init-command=SET SESSION lock_wait_timeout=5\n"));
+
+        (new Filesystem())->remove($log);
+        (new TableStatsCollector(self::LIVE, $client, false, 60, 9))->collect();
+        self::assertStringContainsString("--init-command=SET SESSION lock_wait_timeout=9\n", (string) file_get_contents($log));
+
+        // The drill's dedicated collector keeps the configured wait.
+        $drill = DrillAccount::collector('mysql://drill:pw@db/x', self::LIVE, new TableStatsCollector(self::LIVE), 'mysql', false, 60, 7);
+        self::assertSame(7, (new ReflectionProperty(TableStatsCollector::class, 'lockWaitTimeoutSeconds'))->getValue($drill));
+    }
+
+    public function testL3LockWaitTimeoutFailsWithAClearMessage(): void
+    {
+        $client = EngineFixtures::client($this->root, 'locked-mysql', <<<'SH'
+            echo "ERROR 1205 (HY000) at line 1: Lock wait timeout exceeded; try restarting transaction" >&2
+            exit 1
+            SH);
+
+        $this->expectException(DumpFailedException::class);
+        $this->expectExceptionMessage('a table stayed locked for more than 5 seconds');
+        (new TableStatsCollector(self::LIVE, $client))->collect();
+    }
+
+    public function testL3ConfigurationDefaultAndBounds(): void
+    {
+        $processor = new Processor();
+        $config    = $processor->processConfiguration(new Configuration(), [[]]);
+        self::assertSame(TableStatsCollector::DEFAULT_LOCK_WAIT_TIMEOUT, $config['backup']['drill']['stats_lock_wait_timeout']);
+        self::assertSame(30, $processor->processConfiguration(new Configuration(), [['backup' => ['drill' => ['stats_lock_wait_timeout' => 30]]]])['backup']['drill']['stats_lock_wait_timeout']);
+
+        $this->expectException(InvalidConfigurationException::class);
+        $processor->processConfiguration(new Configuration(), [['backup' => ['drill' => ['stats_lock_wait_timeout' => 0]]]]);
+    }
 }

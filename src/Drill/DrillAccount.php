@@ -28,13 +28,13 @@ final class DrillAccount
         return new DumpImporter(DedicatedAccountUrl::resolve($drillUrl, $liveUrl), $clientBinary, $skipSslVerifyServerCert, $timeoutSeconds);
     }
 
-    public static function collector(mixed $drillUrl, mixed $liveUrl, TableStatsCollector $live, string $clientBinary, bool $skipSslVerifyServerCert, int $timeoutSeconds): TableStatsCollector
+    public static function collector(mixed $drillUrl, mixed $liveUrl, TableStatsCollector $live, string $clientBinary, bool $skipSslVerifyServerCert, int $timeoutSeconds, int $lockWaitTimeoutSeconds = TableStatsCollector::DEFAULT_LOCK_WAIT_TIMEOUT): TableStatsCollector
     {
         if (!DedicatedAccountUrl::isDedicated($drillUrl, $liveUrl)) {
             return $live;
         }
 
-        return new TableStatsCollector(DedicatedAccountUrl::resolve($drillUrl, $liveUrl), $clientBinary, $skipSslVerifyServerCert, $timeoutSeconds);
+        return new TableStatsCollector(DedicatedAccountUrl::resolve($drillUrl, $liveUrl), $clientBinary, $skipSslVerifyServerCert, $timeoutSeconds, $lockWaitTimeoutSeconds);
     }
 
     /**
