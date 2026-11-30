@@ -155,7 +155,8 @@ nowo_site_backup:
 
 Before 1.39 such a placeholder always counted as set, and with the variable unset every drill failed ("DATABASE_URL is
 missing or invalid"). Now empty, blank or unset means "not set": the drill uses the live account and refuses imported
-archives. A value equal to `backup.database.url` also counts as the live account. `backup.database.binlog_url` and
+archives. A URL with the same account as `backup.database.url` (same user, host, port and socket, whatever the
+database or query parameters) also counts as the live account. `backup.database.binlog_url` and
 `backup.database.restore_url` follow the same rule (empty or unset = `backup.database.url`).
 
 **Table statistics for CLI backups.** `nowo:site-backup:drill` needs backups created with table statistics. Add

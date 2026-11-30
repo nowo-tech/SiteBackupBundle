@@ -350,7 +350,10 @@ drops the schema. Exit 0 when the drill passes, 1 when tables differ, 2 on error
   drilled with the live account.
 - **From an env var (1.39+).** `database_url: '%env(default::BACKUP_DRILL_DATABASE_URL)%'` is resolved at runtime:
   with the variable empty, blank or unset the drill uses the live account (and refuses imported archives), exactly as
-  without the setting; set, it uses the restricted account. A value equal to `backup.database.url` is the live account.
+  without the setting; set, it uses the restricted account. A URL with the same account as `backup.database.url` is the live account:
+  the same user on the same host, port (3306 by default) and socket, whatever the database and query parameters
+  (`localhost`, `127.0.0.0/8`, `::1` and a socket count as one host). Give the drill its own user: two names of one
+  remote server (a service name and its IP) cannot be told apart.
 - **The database named in the URL must already exist**: the client connects to it before it creates the drill
   schema, and a missing one fails with `ERROR 1049`. Point the URL at an existing database the account may use
   (`mysql://drill:…@db/nowo_backup_drill_home` above); the drill schema itself must not exist (it is created, never

@@ -13,9 +13,9 @@ use Nowo\SiteBackupBundle\Database\TableStatsCollector;
  *
  * `backup.drill.database_url` may be an env placeholder. Until 1.38 the container decided at compile time whether it
  * was set, and a placeholder always counted as set: with the variable unset the drill clients got an empty URL and
- * the drill was marked as running on a restricted account. Now the resolved value decides: set (and different from
- * `backup.database.url`) = the dedicated clients and the restricted flag; empty or unset = the live clients, exactly
- * as without the setting.
+ * the drill was marked as running on a restricted account. Now the resolved value decides: set, and another account
+ * than `backup.database.url` (user, host, port and socket, ZFF-L1) = the dedicated clients and the restricted flag;
+ * empty, unset or the same account = the live clients, exactly as without the setting.
  */
 final class DrillAccount
 {

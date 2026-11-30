@@ -4,7 +4,17 @@ declare(strict_types=1);
 
 namespace Nowo\SiteBackupBundle\Database;
 
+use InvalidArgumentException;
+
+use function in_array;
 use function is_string;
+use function preg_match;
+use function rtrim;
+use function sprintf;
+use function str_ends_with;
+use function str_starts_with;
+use function strtolower;
+use function substr;
 use function trim;
 
 /**
@@ -14,6 +24,11 @@ use function trim;
  * (`%env(default::BACKUP_DRILL_DATABASE_URL)%`): such a placeholder is a non-empty string when the container is
  * compiled, so "is a dedicated account configured?" can only be answered once the value is resolved. The container
  * passes the raw values to these factories; empty, blank or unset means "use the default URL".
+ *
+ * "Dedicated" compares the account, not the URL text (ZFF-L1): the same user on the same endpoint is the same account,
+ * whatever the database, query parameters, percent-encoding or default port. Loopback aliases (`localhost`,
+ * `127.0.0.0/8`, `::1`) and a Unix socket are one local endpoint: a pair of them counts as the same server. Different
+ * names of one remote server (a service name and its IP) cannot be told apart: give the dedicated account its own user.
  *
  * Pure: no I/O, no state.
  */
@@ -30,13 +45,96 @@ final class DedicatedAccountUrl
     }
 
     /**
-     * True when a dedicated URL is set and differs from the default one (the same URL is the same account).
+     * True when a dedicated URL is set and names another account than the default one.
+     *
+     * A URL that does not parse is never dedicated (fail closed: the caller treats it as the default account).
      */
     public static function isDedicated(mixed $dedicated, mixed $default): bool
     {
         $url = self::nonEmpty($dedicated);
+        if ($url === null) {
+            return false;
+        }
+        $defaultUrl = self::nonEmpty($default);
+        if ($defaultUrl === null) {
+            return true;
+        }
+        if ($url === $defaultUrl) {
+            return false;
+        }
 
-        return $url !== null && $url !== self::nonEmpty($default);
+        try {
+            return !self::sameAccount(MysqlDumpCommandFactory::connection($url), MysqlDumpCommandFactory::connection($defaultUrl));
+        } catch (InvalidArgumentException) {
+            return false;
+        }
+    }
+
+    /**
+     * The account of a URL without its password ("user@host:port", "user@localhost (socket /path)"), for diagnostics.
+     */
+    public static function describe(mixed $url): string
+    {
+        $value = self::nonEmpty($url);
+        if ($value === null) {
+            return '(not set)';
+        }
+
+        try {
+            $connection = MysqlDumpCommandFactory::connection($value);
+        } catch (InvalidArgumentException) {
+            return '(not a valid MySQL / MariaDB URL)';
+        }
+        $user = $connection['user'] !== '' ? $connection['user'] : '(no user)';
+        if ($connection['socket'] !== null) {
+            return sprintf('%s@localhost (socket %s)', $user, $connection['socket']);
+        }
+
+        return sprintf('%s@%s:%d', $user, (string) $connection['host'], $connection['port']);
+    }
+
+    /**
+     * @param array{host: ?string, port: int, socket: ?string, user: string} $a
+     * @param array{host: ?string, port: int, socket: ?string, user: string} $b
+     */
+    private static function sameAccount(array $a, array $b): bool
+    {
+        if ($a['user'] !== $b['user']) {
+            return false;
+        }
+        if ($a['socket'] !== null && $b['socket'] !== null) {
+            return $a['socket'] === $b['socket'];
+        }
+        $hostA = self::host($a['host']);
+        $hostB = self::host($b['host']);
+        // A socket and a loopback host may be the same local server: ambiguous, so the same account.
+        if ($a['socket'] !== null) {
+            return self::isLoopback($hostB);
+        }
+        if ($b['socket'] !== null) {
+            return self::isLoopback($hostA);
+        }
+        if ($a['port'] !== $b['port']) {
+            return false;
+        }
+
+        return $hostA === $hostB || (self::isLoopback($hostA) && self::isLoopback($hostB));
+    }
+
+    private static function host(?string $host): string
+    {
+        $host = strtolower(trim((string) $host));
+        if (str_starts_with($host, '[') && str_ends_with($host, ']')) {
+            $host = substr($host, 1, -1);
+        }
+
+        return rtrim($host, '.');
+    }
+
+    private static function isLoopback(string $host): bool
+    {
+        return in_array($host, ['localhost', '::1', '0:0:0:0:0:0:0:1'], true)
+            || preg_match('/^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/', $host) === 1;
     }
 
     private static function nonEmpty(mixed $value): ?string

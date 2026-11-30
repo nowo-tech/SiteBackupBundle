@@ -1,0 +1,115 @@
+<?php
+
+declare(strict_types=1);
+
+namespace Nowo\SiteBackupBundle\Tests\Unit\Engine;
+
+use Nowo\SiteBackupBundle\Backup\BackupArchiver;
+use Nowo\SiteBackupBundle\Command\BinlogCheckCommand;
+use Nowo\SiteBackupBundle\Command\CreateBackupCommand;
+use Nowo\SiteBackupBundle\Database\BuiltinMysqlDumper;
+use Nowo\SiteBackupBundle\Database\DedicatedAccountUrl;
+use Nowo\SiteBackupBundle\Database\DumpImporter;
+use Nowo\SiteBackupBundle\Database\TableStatsCollector;
+use Nowo\SiteBackupBundle\DependencyInjection\Configuration;
+use Nowo\SiteBackupBundle\Drill\DrillAccount;
+use Nowo\SiteBackupBundle\Exception\DumpFailedException;
+use Nowo\SiteBackupBundle\Exception\InvalidBackupOptionsException;
+use Nowo\SiteBackupBundle\Incremental\BinlogPrerequisitesInterface;
+use Nowo\SiteBackupBundle\Incremental\Check;
+use Nowo\SiteBackupBundle\Model\BackupOptions;
+use Nowo\SiteBackupBundle\Restore\RestoreOrchestrator;
+use Nowo\SiteBackupBundle\Service\SiteBackupManager;
+use PHPUnit\Framework\Attributes\DataProvider;
+use PHPUnit\Framework\TestCase;
+use ReflectionProperty;
+use Symfony\Component\Config\Definition\Exception\InvalidConfigurationException;
+use Symfony\Component\Config\Definition\Processor;
+use Symfony\Component\Console\Command\Command;
+use Symfony\Component\Console\Tester\CommandTester;
+use Symfony\Component\Filesystem\Filesystem;
+
+use function file_get_contents;
+use function implode;
+use function ini_get;
+use function ini_set;
+use function preg_replace;
+use function substr_count;
+
+/**
+ * Pre-tag audit ZFF of 1.39.0: the drill account compared by connection (L1), the effective binlog / restore accounts
+ * in binlog-check (L2), lock_wait_timeout on the table statistics (L3), the narrowed masking warning (I1), a PCRE
+ * failure in the error scan (I2) and the missing cases (I3).
+ */
+final class ZffAuditFixesTest extends TestCase
+{
+    private const LIVE = 'mysql://app:pw@db:3306/app?serverVersion=8.0.32&charset=utf8mb4';
+
+    private string $root;
+
+    protected function setUp(): void
+    {
+        $this->root = EngineFixtures::tempDir('sbb-zff-');
+    }
+
+    protected function tearDown(): void
+    {
+        (new Filesystem())->remove($this->root);
+    }
+
+    /**
+     * @return iterable<string, array{string, string, bool}>
+     */
+    public static function provideAccounts(): iterable
+    {
+        // Same account, other text: the live account (not dedicated).
+        yield 'other database, no port, no query' => ['mysql://app:pw@db/nowo_drill', self::LIVE, false];
+        yield 'same URL' => [self::LIVE, self::LIVE, false];
+        yield 'query parameters' => ['mysql://app:pw@db/app?charset=utf8', 'mysql://app:pw@db/app', false];
+        yield 'explicit default port' => ['mysql://app:pw@db:3306/x', 'mysql://app:pw@db/app', false];
+        yield 'host case' => ['mysql://app:pw@DB.Example.COM/x', 'mysql://app:pw@db.example.com/app', false];
+        yield 'percent-encoded user' => ['mysql://%61pp:pw@db/x', 'mysql://app:pw@db/app', false];
+        yield 'other password' => ['mysql://app:other@db/x', 'mysql://app:pw@db/app', false];
+        yield 'other scheme' => ['mariadb://app:pw@db/x', 'mysql://app:pw@db/app', false];
+        yield 'localhost vs 127.0.0.1' => ['mysql://app:pw@localhost/x', 'mysql://app:pw@127.0.0.1/app', false];
+        yield '127.0.0.1 vs ::1' => ['mysql://app:pw@127.0.0.1/x', 'mysql://app:pw@[::1]/app', false];
+        yield 'loopback 127.0.0.2' => ['mysql://app:pw@127.0.0.2/x', 'mysql://app:pw@localhost/app', false];
+        yield 'same socket' => ['mysql://app:pw@localhost/x?unix_socket=/run/mysqld/mysqld.sock', 'mysql://app:pw@localhost/app?unix_socket=/run/mysqld/mysqld.sock', false];
+        yield 'socket vs localhost' => ['mysql://app:pw@localhost/x?unix_socket=/run/mysqld/mysqld.sock', 'mysql://app:pw@127.0.0.1/app', false];
+        yield 'localhost vs socket' => ['mysql://app:pw@localhost/x', 'mysql://app:pw@localhost/app?unix_socket=/run/mysqld/mysqld.sock', false];
+        yield 'drill URL does not parse' => ['not a url', self::LIVE, false];
+        yield 'live URL does not parse' => ['mysql://drill:pw@db/x', 'postgres://app@db/app', false];
+
+        // Another account: dedicated.
+        yield 'other user' => ['mysql://drill:pw@db/x', self::LIVE, true];
+        yield 'user case' => ['mysql://App:pw@db/x', 'mysql://app:pw@db/app', true];
+        yield 'other host' => ['mysql://app:pw@db2/x', 'mysql://app:pw@db/app', true];
+        yield 'other port' => ['mysql://app:pw@db:3307/x', 'mysql://app:pw@db/app', true];
+        yield 'loopback, other port' => ['mysql://app:pw@localhost:3307/x', 'mysql://app:pw@127.0.0.1/app', true];
+        yield 'other socket' => ['mysql://app:pw@localhost/x?unix_socket=/run/a.sock', 'mysql://app:pw@localhost/app?unix_socket=/run/b.sock', true];
+        yield 'socket vs remote host' => ['mysql://app:pw@localhost/x?unix_socket=/run/a.sock', 'mysql://app:pw@db/app', true];
+        yield 'remote host vs socket' => ['mysql://app:pw@db/x', 'mysql://app:pw@localhost/app?unix_socket=/run/a.sock', true];
+    }
+
+    #[DataProvider('provideAccounts')]
+    public function testL1DedicatedComparesTheAccountNotTheText(string $drill, string $live, bool $dedicated): void
+    {
+        self::assertSame($dedicated, DedicatedAccountUrl::isDedicated($drill, $live));
+        self::assertSame($dedicated, DrillAccount::isRestricted($drill, $live));
+
+        $liveImporter = new DumpImporter($live);
+        if (!$dedicated) {
+            self::assertSame($liveImporter, DrillAccount::importer($drill, $live, $liveImporter, 'mysql', false, 60));
+        }
+    }
+
+    public function testL1DescribeNeverShowsThePassword(): void
+    {
+        self::assertSame('app@db:3306', DedicatedAccountUrl::describe(self::LIVE));
+        self::assertSame('bk@localhost (socket /run/mysqld.sock)', DedicatedAccountUrl::describe('mysql://bk:s3cret@localhost/app?unix_socket=/run/mysqld.sock'));
+        self::assertSame('(no user)@db:3307', DedicatedAccountUrl::describe('mysql://db:3307/app'));
+        self::assertSame('(not set)', DedicatedAccountUrl::describe('  '));
+        self::assertSame('(not set)', DedicatedAccountUrl::describe(null));
+        self::assertSame('(not a valid MySQL / MariaDB URL)', DedicatedAccountUrl::describe('nope'));
+    }
+}
