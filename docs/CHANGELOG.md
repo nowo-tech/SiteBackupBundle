@@ -102,6 +102,14 @@ Target: **1.39.0** (minor).
   `recordTableStats: true` in the plan's `BackupOptions`.
 - `Database\DedicatedAccountUrl` and `Drill\DrillAccount`: the runtime choice between a dedicated account URL and
   `backup.database.url`.
+- **`backup.drill.stats_lock_wait_timeout`** (default `5` seconds, ZFF-L3): every table statistics query runs with
+  `SET SESSION lock_wait_timeout` (`--init-command`). `CHECKSUM TABLE` takes a read lock on each live table and blocks
+  writes to it while it reads it; a table held by a long transaction or a DDL now fails the statistics (and the
+  backup) after this wait with a clear message, instead of queueing every later write behind a lock request that
+  waits up to the server default (one year).
+- **`nowo:site-backup:binlog-check` shows the effective accounts** (ZFF-L2) of captures (`binlog_url`) and chain
+  restores (`restore_url`) as `user@host:port`, never the password, and says when it is the account of
+  `backup.database.url` (`DedicatedAccountUrl::describe()`).
 
 ### Changed
 
@@ -111,7 +119,9 @@ Target: **1.39.0** (minor).
   drill failed with "DATABASE_URL is missing or invalid") and the drill counted as running on a restricted account.
   Now the resolved value decides: set = the dedicated importer / statistics clients and imported archives allowed;
   empty, blank or unset = the live clients (the same services, operation lock included) and imported archives refused,
-  as without the setting. A drill URL equal to `backup.database.url` counts as the live account.
+  as without the setting. A drill URL with the same account as `backup.database.url` counts as the live account: the
+  same user, lower-cased host, port (3306 by default) and socket, whatever the database, query parameters or
+  percent-encoding; `localhost`, `127.0.0.0/8`, `::1` and a socket count as one host (ZFF-L1).
 - The drill error for a backup without statistics names every way to record them: `--record-table-stats`,
   `backup.drill.record_table_stats` and the plan setting (`BackupOptions` `recordTableStats: true`)
   (`RestoreDrill::NO_TABLE_STATS`).
@@ -119,12 +129,20 @@ Target: **1.39.0** (minor).
   `CREATE MASKING POLICY` definitions (MySQL Enterprise 9.7+ Dynamic Data Masking) are left out, so a restore shows
   masked columns unmasked until they are re-created. It names the table mysqldump really reads,
   `performance_schema.column_masking_policy` (`BuiltinMysqlDumper::MASKING_WARNING`).
+- **Masking-policy warning narrowed (ZFF-I1):** only the permission error ("SELECT command denied … for table
+  'column_masking_policy'", in both spellings) becomes a warning (`BuiltinMysqlDumper::MASKING_ERROR`); any other error
+  in the masking step fails the dump. When it was turned into a warning, the dump must also end with the
+  `-- Dump completed` trailer, else the dump fails (`--skip-comments` / `--compact` in `extra_options` remove it).
 
 ### Fixed
 
 - `backup.database.binlog_url` and `backup.database.restore_url` given as an env placeholder that resolves empty or
   unset now fall back to `backup.database.url` at runtime, as a `null` value does (before, the binlog server, the
-  captures, the chain importer and the replayer got an empty URL and failed).
+  captures, the chain importer and the replayer got an empty URL and failed). **This turns a fail-closed setup into a
+  silent fallback** (ZFF-L2): see UPGRADING "To 1.39.0" to keep failing closed (`%env(X)%` without `default::`). The
+  builtin dumper's coordinates account follows the same runtime rule (ZFF-I4).
+- A PCRE failure while scanning mysqldump's error output (a `null` filter result or a failed match) now fails the dump
+  instead of counting as "no error line" (ZFF-I2).
 - mysqldump 9.7 also reports the masking-policy problem as "when trying to dump masking polciies" (sic, the policy
   details step): it is now the same warning instead of a failed dump.
 - Docs: the least-privilege grant for masking policies was `GRANT SELECT ON mysql.column_masking_policy`, a table that
