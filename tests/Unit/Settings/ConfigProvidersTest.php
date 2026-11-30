@@ -54,12 +54,13 @@ final class ConfigProvidersTest extends TestCase
     public function testStoredValuesOverTheConfigurationAndEmptyFieldsFallBack(): void
     {
         $store    = new InMemoryInstanceSettings();
-        $provider = new InstanceSettingsSiteBackupConfigProvider($store, new ConfiguredSiteBackupConfigProvider(900, 10, null, false, 5));
+        $provider = new InstanceSettingsSiteBackupConfigProvider($store, new ConfiguredSiteBackupConfigProvider(900, 2, null, false, 30, 3600));
 
         $config = $provider->current();
         self::assertSame(900, $config->processTimeout());
-        self::assertSame(10, $config->retentionKeepLast());
+        self::assertSame(2, $config->retentionKeepLast());
         self::assertFalse($config->recordTableStats());
+        self::assertSame(3600, $config->processTimeoutCeiling());
 
         $store->values = [
             'site_backup.process_timeout'               => 1800,
@@ -82,11 +83,13 @@ final class ConfigProvidersTest extends TestCase
         $provider = new InstanceSettingsSiteBackupConfigProvider($store, new ConfiguredSiteBackupConfigProvider());
 
         self::assertSame(600, $provider->current()->processTimeout());
+        $store->values['site_backup.process_timeout'] = 300;
+        self::assertSame(300, $provider->current()->processTimeout());
         $store->values['site_backup.process_timeout'] = 1200;
-        self::assertSame(1200, $provider->current()->processTimeout());
+        self::assertSame(600, $provider->current()->processTimeout(), 'ZFL-M1: capped at the configured ceiling');
         unset($store->values['site_backup.process_timeout']);
         self::assertSame(600, $provider->current()->processTimeout(), 'a cleared field falls back to the configuration');
-        self::assertSame(15, $store->reads, 'five keys read on every call, nothing memoized');
+        self::assertSame(20, $store->reads, 'five keys read on every call, nothing memoized');
     }
 
     public function testOnlyRuntimeKeysAreReadEnvOnlyValuesInTheStoreAreIgnored(): void
@@ -132,7 +135,7 @@ final class ConfigProvidersTest extends TestCase
         self::assertStringNotContainsString('fixture-not-a-number', json_encode($logger->records, JSON_THROW_ON_ERROR));
 
         $logger->records = [];
-        $store->values   = ['site_backup.process_timeout' => 1200];
+        $store->values   = ['site_backup.process_timeout' => 600];
         $provider->current();
         self::assertSame([], $logger->records, 'valid values log nothing');
     }
@@ -157,7 +160,7 @@ final class ConfigProvidersTest extends TestCase
     public function testNoSecretInDumpsOfTheProvidersOrTheSettings(): void
     {
         $store         = new InMemoryInstanceSettings();
-        $store->values = ['site_backup.database_url' => self::SECRET_DSN, 'site_backup.process_timeout' => 1200];
+        $store->values = ['site_backup.database_url' => self::SECRET_DSN, 'site_backup.process_timeout' => 321];
         $provider      = new InstanceSettingsSiteBackupConfigProvider($store, new ConfiguredSiteBackupConfigProvider());
         $config        = $provider->current();
 
@@ -166,14 +169,14 @@ final class ConfigProvidersTest extends TestCase
         $dump = (string) ob_get_clean();
         $dump .= print_r($config, true) . var_export($config, true) . serialize($config) . json_encode($config, JSON_THROW_ON_ERROR);
 
-        self::assertStringContainsString('1200', $dump);
+        self::assertStringContainsString('321', $dump);
         self::assertStringNotContainsString('fixture-dsn-password', $dump);
     }
 
     public function testWorkerLoopServesEachRequestItsValueAndKeepsNoState(): void
     {
         $store    = new InMemoryInstanceSettings();
-        $provider = new InstanceSettingsSiteBackupConfigProvider($store, new ConfiguredSiteBackupConfigProvider());
+        $provider = new InstanceSettingsSiteBackupConfigProvider($store, new ConfiguredSiteBackupConfigProvider(maxProcessTimeout: SiteBackupConfig::MAX_PROCESS_TIMEOUT));
 
         // Warm up, then 2000 "requests" of one long-lived worker, each with another stored value.
         for ($i = 0; $i < 50; ++$i) {

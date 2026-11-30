@@ -49,7 +49,7 @@ final class RuntimeSettingsExtensionTest extends TestCase
 
         self::assertSame(ConfiguredSiteBackupConfigProvider::class, (string) $container->getAlias(SiteBackupConfigProviderInterface::class));
         self::assertTrue($container->getAlias(SiteBackupConfigProviderInterface::class)->isPublic());
-        self::assertSame(['$processTimeout' => 900, '$retentionKeepLast' => 3, '$retentionMaxAgeDays' => null, '$recordTableStats' => true, '$statsLockWaitTimeout' => 9], $container->getDefinition(ConfiguredSiteBackupConfigProvider::class)->getArguments());
+        self::assertSame(['$processTimeout' => 900, '$retentionKeepLast' => 3, '$retentionMaxAgeDays' => null, '$recordTableStats' => true, '$statsLockWaitTimeout' => 9, '$maxProcessTimeout' => null], $container->getDefinition(ConfiguredSiteBackupConfigProvider::class)->getArguments());
         self::assertFalse($container->hasDefinition(InstanceSettingsSiteBackupConfigProvider::class));
         self::assertFalse($container->hasDefinition(SiteBackupSettingsSection::class));
     }
@@ -87,6 +87,23 @@ final class RuntimeSettingsExtensionTest extends TestCase
         self::assertSame(3900.0, $container->getDefinition(BackupOperationLock::class)->getArgument('$ttlSeconds'));
         self::assertSame(3900.0, $container->getDefinition(SiteBackupExtension::SETUP_LOCK_ID)->getArgument('$ttlSeconds'));
         self::assertSame(1800, $container->getDefinition(RestoreOrchestrator::class)->getArgument('$staleAfterSeconds'));
+
+        // ZFL-M1: the locks and a derived stale window also ask the port at runtime.
+        $port = new Reference(SiteBackupConfigProviderInterface::class);
+        self::assertEquals($port, $container->getDefinition(BackupOperationLock::class)->getArgument('$settings'));
+        self::assertEquals($port, $container->getDefinition(SiteBackupExtension::SETUP_LOCK_ID)->getArgument('$settings'));
+        self::assertEquals($port, $container->getDefinition(RestoreOrchestrator::class)->getArgument('$settings'));
+    }
+
+    public function testCeilingRaisesTheDerivedTtlAndAnExplicitStaleWindowIsKept(): void
+    {
+        $container = $this->load(['process_timeout' => 900, 'runtime_settings' => ['max_process_timeout' => 7200], 'restore' => ['stale_after_seconds' => 50]]);
+
+        self::assertSame(29100.0, $container->getDefinition(BackupOperationLock::class)->getArgument('$ttlSeconds'));
+        self::assertSame(7200, $container->getDefinition(ConfiguredSiteBackupConfigProvider::class)->getArgument('$maxProcessTimeout'));
+        self::assertSame(50, $container->getDefinition(RestoreOrchestrator::class)->getArgument('$staleAfterSeconds'));
+        self::assertNull($container->getDefinition(RestoreOrchestrator::class)->getArgument('$settings'), 'an explicit window is the host choice');
+        self::assertSame(14400, $this->load(['process_timeout' => 900, 'runtime_settings' => ['max_process_timeout' => 7200]])->getDefinition(RestoreOrchestrator::class)->getArgument('$staleAfterSeconds'));
     }
 
     public function testInstanceSettingsSourceRegistersTheProviderAndItsSection(): void

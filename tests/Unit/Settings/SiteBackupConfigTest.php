@@ -133,12 +133,12 @@ final class SiteBackupConfigTest extends TestCase
         self::assertTrue($same->recordTableStats());
         self::assertSame(7, $same->statsLockWaitTimeout());
 
-        $over = $base->with(1200, 2, 30, 'false', 11);
-        self::assertSame(1200, $over->processTimeout());
-        self::assertSame(2, $over->retentionKeepLast());
+        $over = $base->with(600, 20, 30, 'false', 3);
+        self::assertSame(600, $over->processTimeout());
+        self::assertSame(20, $over->retentionKeepLast());
         self::assertSame(30, $over->retentionMaxAgeDays());
         self::assertFalse($over->recordTableStats());
-        self::assertSame(11, $over->statsLockWaitTimeout());
+        self::assertSame(3, $over->statsLockWaitTimeout());
         self::assertSame([], $over->invalidSettings());
 
         // An invalid timeout / flag keeps the value underneath (reported).
@@ -159,8 +159,45 @@ final class SiteBackupConfigTest extends TestCase
         self::assertTrue($off->with(processTimeout: 60)->retentionInvalid(), 'stays off when layered again');
     }
 
+    public function testZflStoreValuesCannotWeakenTheConfiguration(): void
+    {
+        $base = new SiteBackupConfig(900, 10, 14, true, 7);
+
+        // ZFL-M1: the timeout is capped at the ceiling (default: the configured value).
+        self::assertSame(900, $base->processTimeoutCeiling());
+        $capped = $base->with(processTimeout: 86400);
+        self::assertSame(900, $capped->processTimeout());
+        self::assertSame([SiteBackupSettings::PROCESS_TIMEOUT], $capped->invalidSettings());
+        self::assertSame(3900.0, $capped->operationLockTtl());
+
+        $raised = new SiteBackupConfig(900, processTimeoutCeiling: 7200);
+        self::assertSame(7200, $raised->processTimeoutCeiling());
+        self::assertSame(3600, $raised->with(processTimeout: 3600)->processTimeout());
+        self::assertSame(7200, $raised->with(processTimeout: 86400)->processTimeout());
+        self::assertSame(4 * 7200 + 300.0, $raised->with(processTimeout: 3600)->operationLockTtl(), 'the TTL covers the ceiling');
+        self::assertSame(900, (new SiteBackupConfig(900, processTimeoutCeiling: 60))->processTimeoutCeiling(), 'a ceiling below the configured value is the configured value');
+        self::assertSame(SiteBackupConfig::MAX_PROCESS_TIMEOUT, (new SiteBackupConfig(900, processTimeoutCeiling: '9999999'))->processTimeoutCeiling());
+
+        // ZFL-L1: a stored retention keeps at least the configured rule, and at least 1.
+        $kept = $base->with(retentionKeepLast: 0, retentionMaxAgeDays: 3);
+        self::assertSame(10, $kept->retentionKeepLast());
+        self::assertSame(14, $kept->retentionMaxAgeDays());
+        self::assertFalse($kept->retentionInvalid());
+        self::assertSame([SiteBackupSettings::RETENTION_KEEP_LAST . ':raised', SiteBackupSettings::RETENTION_MAX_AGE_DAYS . ':raised'], $kept->invalidSettings());
+        self::assertSame(1, (new SiteBackupConfig())->with(retentionKeepLast: '0')->retentionKeepLast());
+        self::assertSame(25, $base->with(retentionKeepLast: 25)->retentionKeepLast(), 'keeping more is allowed');
+
+        // ZFL-L2: a stored statistics lock wait can only be shorter.
+        $wait = $base->with(statsLockWaitTimeout: 31_536_000);
+        self::assertSame(7, $wait->statsLockWaitTimeout());
+        self::assertSame([SiteBackupSettings::DRILL_STATS_LOCK_WAIT_TIMEOUT], $wait->invalidSettings());
+        self::assertSame(2, $base->with(statsLockWaitTimeout: 2)->statsLockWaitTimeout());
+    }
+
     public function testStaleAfterAndLockTtlFactories(): void
     {
+        self::assertSame(14400, SiteBackupConfig::staleAfterSeconds(null, 600, 7200));
+        self::assertSame(29100.0, SiteBackupConfig::lockTtl(600, '7200'));
         self::assertSame(1200, SiteBackupConfig::staleAfterSeconds(null, 600));
         self::assertSame(1800, SiteBackupConfig::staleAfterSeconds(null, '900'));
         self::assertSame(0, SiteBackupConfig::staleAfterSeconds(0, 600));

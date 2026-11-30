@@ -66,6 +66,8 @@ final readonly class SiteBackupConfig implements JsonSerializable
 
     private int $statsLockWaitTimeout;
 
+    private int $processTimeoutCeiling;
+
     /** @var list<string> */
     private array $invalidSettings;
 
@@ -73,6 +75,9 @@ final readonly class SiteBackupConfig implements JsonSerializable
      * Null means "not set": the documented default applies.
      *
      * @param list<string> $invalidSettings settings a layering provider already rejected ({@see self::with()})
+     * @param mixed $processTimeoutCeiling 1.40 (ZFL-M1): env-only `runtime_settings.max_process_timeout`, the highest
+     *                                     `process_timeout` {@see self::with()} accepts from a store; null (or lower
+     *                                     than `process_timeout`) = `process_timeout` itself
      */
     public function __construct(
         mixed $processTimeout = null,
@@ -81,12 +86,16 @@ final readonly class SiteBackupConfig implements JsonSerializable
         mixed $recordTableStats = null,
         mixed $statsLockWaitTimeout = null,
         array $invalidSettings = [],
+        mixed $processTimeoutCeiling = null,
     ) {
         $invalid = $invalidSettings;
 
-        $this->processTimeout       = $this->clamp(self::int($processTimeout, SiteBackupSettings::PROCESS_TIMEOUT, $invalid), self::DEFAULT_PROCESS_TIMEOUT, self::MIN_PROCESS_TIMEOUT, self::MAX_PROCESS_TIMEOUT, SiteBackupSettings::PROCESS_TIMEOUT, $invalid);
-        $this->statsLockWaitTimeout = $this->clamp(self::int($statsLockWaitTimeout, SiteBackupSettings::DRILL_STATS_LOCK_WAIT_TIMEOUT, $invalid), self::DEFAULT_STATS_LOCK_WAIT_TIMEOUT, self::MIN_STATS_LOCK_WAIT_TIMEOUT, self::MAX_STATS_LOCK_WAIT_TIMEOUT, SiteBackupSettings::DRILL_STATS_LOCK_WAIT_TIMEOUT, $invalid);
-        $this->recordTableStats     = $this->bool($recordTableStats, SiteBackupSettings::DRILL_RECORD_TABLE_STATS, $invalid) ?? false;
+        $this->processTimeout        = $this->clamp(self::int($processTimeout, SiteBackupSettings::PROCESS_TIMEOUT, $invalid), self::DEFAULT_PROCESS_TIMEOUT, self::MIN_PROCESS_TIMEOUT, self::MAX_PROCESS_TIMEOUT, SiteBackupSettings::PROCESS_TIMEOUT, $invalid);
+        $this->statsLockWaitTimeout  = $this->clamp(self::int($statsLockWaitTimeout, SiteBackupSettings::DRILL_STATS_LOCK_WAIT_TIMEOUT, $invalid), self::DEFAULT_STATS_LOCK_WAIT_TIMEOUT, self::MIN_STATS_LOCK_WAIT_TIMEOUT, self::MAX_STATS_LOCK_WAIT_TIMEOUT, SiteBackupSettings::DRILL_STATS_LOCK_WAIT_TIMEOUT, $invalid);
+        $ignored                     = [];
+        $ceiling                     = self::int($processTimeoutCeiling, 'runtime_settings.max_process_timeout', $ignored);
+        $this->processTimeoutCeiling = $ceiling === null ? $this->processTimeout : min(self::MAX_PROCESS_TIMEOUT, max($this->processTimeout, $ceiling));
+        $this->recordTableStats      = $this->bool($recordTableStats, SiteBackupSettings::DRILL_RECORD_TABLE_STATS, $invalid) ?? false;
 
         $keepLast = $this->retention($retentionKeepLast, SiteBackupSettings::RETENTION_KEEP_LAST, $invalid);
         $maxAge   = $this->retention($retentionMaxAgeDays, SiteBackupSettings::RETENTION_MAX_AGE_DAYS, $invalid);
@@ -106,6 +115,15 @@ final readonly class SiteBackupConfig implements JsonSerializable
      *
      * An invalid timeout or flag keeps the current value (and is reported). An invalid retention value turns the
      * retention off: a store must not make the bundle delete by a rule it could not read.
+     *
+     * 1.40 (audit ZFL) bounds what a store can change, so a settings admin cannot weaken the configuration:
+     * - `process_timeout` is capped at {@see self::processTimeoutCeiling()} (env-only, default the configured value),
+     *   so the operation lock TTL and the stale-restore window always cover it (ZFL-M1);
+     * - `retention_keep_last` / `retention_max_age_days` are raised to at least the current rule (and at least 1): a
+     *   store can keep more backups, never delete more (ZFL-L1);
+     * - `drill_stats_lock_wait_timeout` is capped at the current value: a store can shorten the lock wait, never
+     *   lengthen the write stall of `CHECKSUM TABLE` (ZFL-L2).
+     * A capped value is reported in {@see self::invalidSettings()} by its key, a raised retention as `<key>:raised`.
      */
     public function with(
         mixed $processTimeout = null,
@@ -117,12 +135,13 @@ final readonly class SiteBackupConfig implements JsonSerializable
         $invalid = $this->invalidSettings;
 
         return new self(
-            $this->overlayInt($processTimeout, $this->processTimeout, SiteBackupSettings::PROCESS_TIMEOUT, $invalid),
-            $this->blankToNull($retentionKeepLast) ?? $this->retentionKeepLast,
-            $this->blankToNull($retentionMaxAgeDays) ?? $this->retentionMaxAgeDays,
+            $this->cap($this->overlayInt($processTimeout, $this->processTimeout, SiteBackupSettings::PROCESS_TIMEOUT, $invalid), $this->processTimeoutCeiling, SiteBackupSettings::PROCESS_TIMEOUT, $invalid),
+            $this->retentionOverlay($retentionKeepLast, $this->retentionKeepLast, SiteBackupSettings::RETENTION_KEEP_LAST, $invalid),
+            $this->retentionOverlay($retentionMaxAgeDays, $this->retentionMaxAgeDays, SiteBackupSettings::RETENTION_MAX_AGE_DAYS, $invalid),
             $this->overlayBool($recordTableStats, $this->recordTableStats, $invalid),
-            $this->overlayInt($statsLockWaitTimeout, $this->statsLockWaitTimeout, SiteBackupSettings::DRILL_STATS_LOCK_WAIT_TIMEOUT, $invalid),
+            $this->cap($this->overlayInt($statsLockWaitTimeout, $this->statsLockWaitTimeout, SiteBackupSettings::DRILL_STATS_LOCK_WAIT_TIMEOUT, $invalid), $this->statsLockWaitTimeout, SiteBackupSettings::DRILL_STATS_LOCK_WAIT_TIMEOUT, $invalid),
             $invalid,
+            $this->processTimeoutCeiling,
         );
     }
 
@@ -132,6 +151,24 @@ final readonly class SiteBackupConfig implements JsonSerializable
     public function processTimeout(): int
     {
         return $this->processTimeout;
+    }
+
+    /**
+     * 1.40 (ZFL-M1): the highest `process_timeout` a layered store may set (env-only
+     * `runtime_settings.max_process_timeout`, default the configured `process_timeout`). The lock TTL and the
+     * stale-restore window are derived from it and from the runtime value, whichever is higher.
+     */
+    public function processTimeoutCeiling(): int
+    {
+        return $this->processTimeoutCeiling;
+    }
+
+    /**
+     * Operation / setup lock TTL for this value: 4 × max(`process_timeout`, ceiling) + 300 s (ZFL-M1).
+     */
+    public function operationLockTtl(): float
+    {
+        return (float) (4 * max($this->processTimeout, $this->processTimeoutCeiling) + 300);
     }
 
     /**
@@ -201,7 +238,7 @@ final readonly class SiteBackupConfig implements JsonSerializable
      * Used as a service factory so an env placeholder is resolved at runtime, not cast to 0 when the container is
      * compiled.
      */
-    public static function staleAfterSeconds(mixed $staleAfterSeconds, mixed $processTimeout): int
+    public static function staleAfterSeconds(mixed $staleAfterSeconds, mixed $processTimeout, mixed $processTimeoutCeiling = null): int
     {
         $ignored    = [];
         $configured = self::int($staleAfterSeconds, 'restore.stale_after_seconds', $ignored);
@@ -209,15 +246,16 @@ final readonly class SiteBackupConfig implements JsonSerializable
             return $configured;
         }
 
-        return 2 * (new self($processTimeout))->processTimeout();
+        return 2 * (new self($processTimeout, processTimeoutCeiling: $processTimeoutCeiling))->processTimeoutCeiling();
     }
 
     /**
-     * TTL of the operation and setup locks (env-only): 4 × `process_timeout` + 300 s, resolved at runtime.
+     * TTL of the operation and setup locks (env-only): 4 × max(`process_timeout`, `runtime_settings.max_process_timeout`)
+     * + 300 s, resolved at runtime. The lock also takes the runtime value of the settings port (ZFL-M1).
      */
-    public static function lockTtl(mixed $processTimeout): float
+    public static function lockTtl(mixed $processTimeout, mixed $processTimeoutCeiling = null): float
     {
-        return (float) (4 * (new self($processTimeout))->processTimeout() + 300);
+        return (new self($processTimeout, processTimeoutCeiling: $processTimeoutCeiling))->operationLockTtl();
     }
 
     /**
@@ -332,6 +370,49 @@ final readonly class SiteBackupConfig implements JsonSerializable
         $value  = self::int($overlay, $key, $invalid);
         if ($value === null || $invalid !== $before) {
             return $current;
+        }
+
+        return $value;
+    }
+
+    /**
+     * ZFL-M1 / ZFL-L2: a layered value above $max is lowered to $max (and reported).
+     *
+     * @param list<string> $invalid
+     */
+    private function cap(int $value, int $max, string $key, array &$invalid): int
+    {
+        if ($value <= $max) {
+            return $value;
+        }
+        $invalid[] = $key;
+
+        return $max;
+    }
+
+    /**
+     * ZFL-L1: a layered retention rule keeps at least as much as the current one, and at least 1. An unusable value
+     * (negative, not an integer) is passed on, so the retention fails closed.
+     *
+     * @param list<string> $invalid
+     */
+    private function retentionOverlay(mixed $overlay, ?int $current, string $key, array &$invalid): mixed
+    {
+        $overlay = $this->blankToNull($overlay);
+        if ($overlay === null) {
+            return $current;
+        }
+        $ignored = [];
+        $value   = self::int($overlay, $key, $ignored);
+        if ($value === null || $value < 0) {
+            return $overlay;
+        }
+        $floor = max(1, $current ?? 1);
+        if ($value < $floor) {
+            // Reported as "<key>:raised": the plain key would mean "unusable" and turn the retention off.
+            $invalid[] = $key . ':raised';
+
+            return $floor;
         }
 
         return $value;

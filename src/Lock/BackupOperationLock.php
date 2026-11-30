@@ -7,6 +7,7 @@ namespace Nowo\SiteBackupBundle\Lock;
 use Closure;
 use Nowo\SiteBackupBundle\Exception\BackupAlreadyRunningException;
 use Nowo\SiteBackupBundle\Exception\OperationLockUnavailableException;
+use Nowo\SiteBackupBundle\Settings\SiteBackupConfigProviderInterface;
 use Nowo\SiteBackupBundle\Setup\SetupOrchestrator;
 use Psr\Log\LoggerInterface;
 use Psr\Log\NullLogger;
@@ -31,7 +32,8 @@ use const LOCK_UN;
 /**
  * One backup / import / delete / restore at a time (1.28+). See docs/CONCURRENCY.md.
  *
- * - With symfony/lock (`lock.factory`): key `backup.lock.key`, TTL `process_timeout` × 4 + 300 s, refreshed by
+ * - With symfony/lock (`lock.factory`): key `backup.lock.key`, TTL `process_timeout` × 4 + 300 s (1.40: the runtime
+ *   value of the settings port when it is higher, {@see self::ttlSeconds()}), refreshed by
  *   {@see BackupOperationLockHandle::refresh()} on every heartbeat. Use a shared store (Redis, PDO / DBAL) when
  *   several app containers share the database.
  * - Without it: an `flock()` on `<storage_dir>/.operation.lock` (one host only; the kernel frees it when the process
@@ -67,7 +69,22 @@ final class BackupOperationLock
         private readonly int $retryAfterSeconds = 300,
         private readonly ?LocalLockFallbackPolicyInterface $localFallback = null,
         private readonly ?Closure $flock = null,
+        private readonly ?SiteBackupConfigProviderInterface $settings = null,
     ) {
+    }
+
+    /**
+     * 1.40 (audit ZFL-M1): the shared-lock TTL, asked on every acquire and refresh. With the settings port it covers
+     * the runtime `process_timeout` (which may come from a store): max(configured TTL, 4 × runtime timeout + 300 s),
+     * so no subprocess outlives the key.
+     */
+    public function ttlSeconds(): float
+    {
+        if (!$this->settings instanceof SiteBackupConfigProviderInterface) {
+            return $this->ttlSeconds;
+        }
+
+        return max($this->ttlSeconds, $this->settings->current()->operationLockTtl());
     }
 
     /**
@@ -178,7 +195,7 @@ final class BackupOperationLock
 
     private function acquireShared(LockFactory $factory): BackupOperationLockHandle
     {
-        $lock = $factory->createLock($this->key, $this->ttlSeconds, false);
+        $lock = $factory->createLock($this->key, $this->ttlSeconds(), false);
         try {
             $acquired = $lock->acquire(false);
         } catch (LockAcquiringException $e) {
@@ -188,13 +205,13 @@ final class BackupOperationLock
             throw new BackupAlreadyRunningException($this->retryAfterSeconds);
         }
 
-        $ttl    = $this->ttlSeconds;
+        $ttl    = $this->ttlSeconds(...);
         $key    = $this->key;
         $logger = $this->logger;
 
         return new BackupOperationLockHandle(
             refresh: static function () use ($lock, $ttl, $key, $logger): void {
-                self::refreshShared($lock, $ttl, $key, $logger);
+                self::refreshShared($lock, $ttl(), $key, $logger);
             },
             release: static function () use ($lock, $key, $logger): void {
                 try {

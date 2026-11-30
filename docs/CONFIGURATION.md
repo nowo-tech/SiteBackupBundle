@@ -24,6 +24,7 @@ Root key: `nowo_site_backup`.
 | `subscriber_priority` | `31` | After router (exclusions / attributes) |
 | `process_timeout` | `600` | Hard **and** idle timeout (seconds, min 30) of every subprocess: `tar`, `database_dump_command`, `nowo:site-backup:db-dump` and console setup steps. On expiry the process tree is killed — see [Timeouts](#timeouts-req-runtime-001) |
 | `runtime_settings.source` | `config` | (1.40+, REQ-RUNTIME-004) Where the runtime settings come from: `config` (bundle configuration and env, the 1.39 behaviour) or `instance_settings` (the `site_backup` section of `nowo-tech/instance-settings-bundle` over the configuration). See [Runtime settings](#runtime-settings-req-runtime-004) |
+| `runtime_settings.max_process_timeout` | `null` | (1.40+, env-only) Highest `process_timeout` a store may set; `null` = `process_timeout`, so a store can only lower it. The operation / setup lock TTL and the stale-restore window always cover the timeout in use (see [Runtime settings](#runtime-settings-req-runtime-004)). 30–604800 |
 | `bump_time_limit` | `false` | (v1.16+) `set_time_limit()` on main requests under `panel.path_prefix` and `setup.path_prefix` (incl. `/{locale}` variants) so a short prod `max_execution_time` / FrankenPHP worker timer does not kill dump, restore or migrate subprocesses mid-pipe. Other requests keep the host limit |
 | `bump_time_limit_seconds` | `null` | Value for `set_time_limit()` when `bump_time_limit` is on; `null` = `process_timeout`, `0` = unlimited |
 | `conflict_response.status` | `409` | (1.37+, REQ-RUNTIME-003) Status of the panel and setup wizard when another backup / restore / setup run holds the lock: `409`, or `503` for clients that only retry on 503. Always with `Retry-After` and `X-Conflict-Code: CONFLICT_001` (nothing was done). See [Concurrency](CONCURRENCY.md) |
@@ -60,7 +61,7 @@ Root key: `nowo_site_backup`.
 | `backup.remote.flysystem_storage` | `null` | (1.29+) Service id of a Flysystem `FilesystemOperator`: registers `FlysystemRemoteTarget` as `BackupRemoteTargetInterface` |
 | `backup.drill.database_url` | `null` | (1.29+) Connection of the restore drill: an account granted only on the drill schemas, whose URL database already exists. **Required to drill imported archives** (see [USAGE.md](USAGE.md#restore-drill-129)). 1.39+: resolved at runtime, so `'%env(default::BACKUP_DRILL_DATABASE_URL)%'` works: empty, blank or unset = the live account (imported archives refused); a value naming the same account as `backup.database.url` (same user, host, port and socket, whatever the database or query; `localhost`, `127.0.0.1` and a socket count as one host) is the live account too |
 | `backup.drill.record_table_stats` | `false` | (1.39+) Record table statistics (`COUNT(*)` + `CHECKSUM TABLE` per table, a full read after the dump) on the backups built from the defaults: `nowo:site-backup:create` (`--[no-]record-table-stats` overrides it) and the panel. Needed by `nowo:site-backup:drill`. Files-only backups never record them. `CHECKSUM TABLE` takes a read lock on each live table: writes to it wait while it is read |
-| `backup.drill.stats_lock_wait_timeout` | `5` | (1.39+) Seconds each table statistics query waits for a table lock (`SET SESSION lock_wait_timeout`). A table held by a long transaction or a DDL fails the statistics (and the backup) after this wait instead of queueing writes behind a lock request that waits up to the server default (one year). 1–31536000 |
+| `backup.drill.stats_lock_wait_timeout` | `5` | (1.39+) Seconds each table statistics query waits for a table lock (`SET SESSION lock_wait_timeout`). A table held by a long transaction or a DDL stops the statistics after this wait instead of queueing writes behind a lock request that waits up to the server default (one year). 1.40+: the backup is kept, without `table_stats` and with a warning (the restore drill refuses it). 1–31536000 |
 | `backup.database.dumper` | `command` | (1.28+) `command` = `database_dump_command`; `builtin` = `mysqldump` straight into the staging file (`--result-file`, no shell), needed for table rules; adds `--set-gtid-purged=OFF` with the Oracle client |
 | `backup.database.url` | `%env(default::DATABASE_URL)%` | (1.28+) Connection of the builtin dumper, the schema inspection and the `mysql` client importer. Password via `MYSQL_PWD`, never argv |
 | `backup.database.binary` / `backup.database.client_binary` | `mysqldump` / `mysql` | (1.28+) Dump and client binaries (`mariadb-dump` / `mariadb` work too) |
@@ -307,6 +308,12 @@ The bundle validates every value it receives, whatever the provider (a provider 
 - `process_timeout` is clamped to 30–604800 and `stats_lock_wait_timeout` to 1–31536000. An unreadable value keeps the configured one. The rejected keys are logged; their values never are.
 - The retention deletes backups, so it **fails closed**. A negative or unreadable `keep_last` / `max_age_days` turns the whole retention off for that backup, nothing is deleted, and `SiteBackup: backup.retention is invalid …; nothing was deleted.` is logged.
 
+A store (Instance Settings) layered over the configuration can never weaken it (`SiteBackupConfig::with()`, audit ZFL). A bounded value is reported in the settings warning by its key:
+
+- **`process_timeout`** is capped at the env-only `runtime_settings.max_process_timeout`, which defaults to the configured `process_timeout`. So by default a store can only lower it. The shared operation / setup lock TTL is computed at every acquire and refresh as max(configured TTL, 4 × timeout in use + 300 s), and a derived stale-restore window as max(2 × configured, 2 × timeout in use). No subprocess outlives its lock, whatever the provider.
+- **`retention_keep_last` / `retention_max_age_days`** are raised to at least the configured rule, and at least 1. A store can keep more backups, never delete more. A store value of `0` becomes `1`, or the configured value.
+- **`drill_stats_lock_wait_timeout`** is capped at the configured value (default 5 s). A store can shorten the table lock wait of the statistics, never lengthen the write stall (ZFF-L3).
+
 **Env-only.** Every other setting is env-only and never comes from a database. This covers:
 
 - the connection URLs and their credentials;
@@ -333,6 +340,7 @@ The declared list below is also `Nowo\SiteBackupBundle\Settings\SiteBackupSettin
 | `drill_record_table_stats` | bool | `false` | no | no | `backup.drill.record_table_stats` | — |
 | `drill_stats_lock_wait_timeout` | int | `5` | no | no | `backup.drill.stats_lock_wait_timeout` | — |
 | `runtime_settings.source` | string | `config` | no | yes | `runtime_settings.source` | — |
+| `runtime_settings.max_process_timeout` | int | `null` | no | yes | `runtime_settings.max_process_timeout` | — |
 | `backup.database.url` | url | `%env(default::DATABASE_URL)%` | yes | yes | `backup.database.url` | `DATABASE_URL` |
 | `backup.database.binlog_url` | url | `null` | yes | yes | `backup.database.binlog_url` | — |
 | `backup.database.binlog_fallback_to_database_url` | bool | `false` | no | yes | `backup.database.binlog_fallback_to_database_url` | — |

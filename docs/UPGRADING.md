@@ -183,6 +183,13 @@ Nothing to change: without a new key the bundle behaves as 1.39.1. What is new o
   - "same account as backup.database.url: backup.database.<x>_url names the app account (…)".
 - **Logs.** The fallback notice moved to the `site_backup` channel. A new one-time `info` line says when chain restores or
   binlog captures use the app account because no dedicated URL is set.
+- **`process_timeout` is clamped to 30–604800 s** wherever it is used at runtime. A literal above 604800 (one week),
+  which 1.39 accepted, now runs subprocesses with 604800; the lock TTL derived from a literal is unchanged.
+- **Lock TTL and stale window follow the timeout in use.** The shared operation / setup lock TTL is computed at every
+  acquire and refresh as max(4 × configured `process_timeout` + 300 s, 4 × runtime value + 300 s). A derived
+  `restore.stale_after_seconds` (not set) is likewise max(2 × configured, 2 × runtime); an explicit one is kept. A
+  store can set `process_timeout` only up to the new env-only `runtime_settings.max_process_timeout` (default: the
+  configured `process_timeout`), and can only make the retention keep more and the statistics lock wait shorter.
 - New optional constructor arguments (all last, all defaulting to the 1.39.1 behaviour):
   - `$settings` on the classes that run subprocesses, on `SiteBackupManager` and on `LongRequestTimeLimitSubscriber`;
   - `$accountSource` / `$logger` on `ChainRestorer` and `BinlogCapture`;

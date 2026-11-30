@@ -43,6 +43,7 @@ final class SiteBackupSettings
         self::DRILL_RECORD_TABLE_STATS                     => ['type' => 'bool', 'default' => false, 'secret' => false, 'env_only' => false, 'config' => 'backup.drill.record_table_stats', 'env' => null],
         self::DRILL_STATS_LOCK_WAIT_TIMEOUT                => ['type' => 'int', 'default' => SiteBackupConfig::DEFAULT_STATS_LOCK_WAIT_TIMEOUT, 'secret' => false, 'env_only' => false, 'config' => 'backup.drill.stats_lock_wait_timeout', 'env' => null],
         'runtime_settings.source'                          => ['type' => 'string', 'default' => 'config', 'secret' => false, 'env_only' => true, 'config' => 'runtime_settings.source', 'env' => null],
+        'runtime_settings.max_process_timeout'             => ['type' => 'int', 'default' => null, 'secret' => false, 'env_only' => true, 'config' => 'runtime_settings.max_process_timeout', 'env' => null],
         'backup.database.url'                              => ['type' => 'url', 'default' => '%env(default::DATABASE_URL)%', 'secret' => true, 'env_only' => true, 'config' => 'backup.database.url', 'env' => 'DATABASE_URL'],
         'backup.database.binlog_url'                       => ['type' => 'url', 'default' => null, 'secret' => true, 'env_only' => true, 'config' => 'backup.database.binlog_url', 'env' => null],
         'backup.database.binlog_fallback_to_database_url'  => ['type' => 'bool', 'default' => false, 'secret' => false, 'env_only' => true, 'config' => 'backup.database.binlog_fallback_to_database_url', 'env' => null],

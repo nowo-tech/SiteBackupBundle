@@ -149,7 +149,9 @@ The site gate (`SetupRequestSubscriber`, the redirect to the wizard while setup 
   So an admin who can edit settings cannot point a dump at another server, read a secret, or weaken a control. No
   outbound endpoint comes from the database, so no allowlist is needed (rule 8). Every value from a provider is validated
   by the bundle. A retention it cannot read deletes nothing (fail closed). Settings warnings name the key, never the
-  value; a store error logs only the exception class.
+  value; a store error logs only the exception class. A stored value can never weaken the configuration (audit ZFL):
+  `process_timeout` is capped at the env-only `runtime_settings.max_process_timeout` and the lock TTL always covers the
+  timeout in use; the retention can only keep more; the statistics lock wait can only be shorter.
 - Never commit real `.env` with production dump credentials
 
 ## Production secrets guard (opt-in, v1.16+)

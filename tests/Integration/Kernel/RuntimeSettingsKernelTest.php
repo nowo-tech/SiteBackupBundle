@@ -154,6 +154,12 @@ final class RuntimeSettingsKernelTest extends TestCase
             // An invalid host value is clamped by the bundle (a provider is never trusted).
             $host->config = new SiteBackupConfig(processTimeout: 1);
             self::assertSame(SiteBackupConfig::MIN_PROCESS_TIMEOUT, $this->timeout($container, DumpImporter::class));
+
+            // ZFL-M1: the operation lock TTL follows the host value above the configured one (600 s -> TTL 2700 s).
+            $host->config = new SiteBackupConfig(processTimeout: 3600);
+            $lock         = $container->get(BackupOperationLock::class);
+            self::assertInstanceOf(BackupOperationLock::class, $lock);
+            self::assertSame(4.0 * 3600 + 300, $lock->ttlSeconds());
         } finally {
             $kernel->shutdown();
         }

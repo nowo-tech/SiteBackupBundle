@@ -413,6 +413,7 @@ final class SiteBackupExtension extends Extension implements PrependExtensionInt
             '$retentionMaxAgeDays'  => $backup['retention']['max_age_days'],
             '$recordTableStats'     => $backup['drill']['record_table_stats'],
             '$statsLockWaitTimeout' => $backup['drill']['stats_lock_wait_timeout'],
+            '$maxProcessTimeout'    => $config['runtime_settings']['max_process_timeout'] ?? null,
         ]));
 
         $default = ConfiguredSiteBackupConfigProvider::class;
@@ -451,15 +452,15 @@ final class SiteBackupExtension extends Extension implements PrependExtensionInt
     /**
      * Operation / setup lock TTL: 4 × process_timeout + 300 s; an env placeholder is resolved at runtime (1.40).
      */
-    private function lockTtl(ContainerBuilder $container, mixed $processTimeout): Definition|float
+    private function lockTtl(ContainerBuilder $container, mixed $processTimeout, mixed $ceiling = null): Definition|float
     {
-        if (!$this->isRuntimeValue($container, $processTimeout)) {
-            return (float) (4 * (int) $processTimeout + 300);
+        if (!$this->isRuntimeValue($container, $processTimeout) && !$this->isRuntimeValue($container, $ceiling)) {
+            return (float) (4 * max((int) $processTimeout, is_int($ceiling) ? $ceiling : 0) + 300);
         }
 
         return (new Definition('float'))
             ->setFactory([SiteBackupConfig::class, 'lockTtl'])
-            ->setArguments([$processTimeout]);
+            ->setArguments([$processTimeout, $ceiling]);
     }
 
     /**
@@ -692,7 +693,9 @@ final class SiteBackupExtension extends Extension implements PrependExtensionInt
             ->setArgument('$lockDirectory', $backup['storage_dir'])
             ->setArgument('$lockFactory', new Reference('lock.factory', ContainerBuilder::IGNORE_ON_INVALID_REFERENCE))
             ->setArgument('$key', (string) $backup['lock']['key'])
-            ->setArgument('$ttlSeconds', $this->lockTtl($container, $config['process_timeout']))
+            ->setArgument('$ttlSeconds', $this->lockTtl($container, $config['process_timeout'], $config['runtime_settings']['max_process_timeout'] ?? null))
+            // 1.40 (ZFL-M1): the TTL also covers the runtime process_timeout of the settings port.
+            ->setArgument('$settings', $this->settingsReference())
             ->setArgument('$logger', new Reference('logger', ContainerBuilder::IGNORE_ON_INVALID_REFERENCE))
             ->addTag('monolog.logger', ['channel' => 'site_backup']);
 
@@ -701,7 +704,9 @@ final class SiteBackupExtension extends Extension implements PrependExtensionInt
             ->setArgument('$lockDirectory', $backup['storage_dir'])
             ->setArgument('$lockFactory', new Reference('lock.factory', ContainerBuilder::IGNORE_ON_INVALID_REFERENCE))
             ->setArgument('$key', $backup['lock']['key'] . '.setup')
-            ->setArgument('$ttlSeconds', $this->lockTtl($container, $config['process_timeout']))
+            ->setArgument('$ttlSeconds', $this->lockTtl($container, $config['process_timeout'], $config['runtime_settings']['max_process_timeout'] ?? null))
+            // 1.40 (ZFL-M1): the TTL also covers the runtime process_timeout of the settings port.
+            ->setArgument('$settings', $this->settingsReference())
             ->setArgument('$fileName', '.setup.lock')
             ->setArgument('$logger', new Reference('logger', ContainerBuilder::IGNORE_ON_INVALID_REFERENCE))
             ->setArgument('$retryAfterSeconds', 30)
@@ -1007,6 +1012,8 @@ final class SiteBackupExtension extends Extension implements PrependExtensionInt
             ->setArgument('$postRestoreSetupProfile', (string) ($setup['post_restore_profile'] ?? 'post_restore'))
             ->setArgument('$workerRestartSignal', new Reference(WorkerRestartSignal::class))
             ->setArgument('$staleAfterSeconds', $this->restoreStaleAfterSeconds($container, $config))
+            // 1.40 (ZFL-M1): a derived stale window also covers the runtime process_timeout (an explicit one is kept).
+            ->setArgument('$settings', is_int($config['restore']['stale_after_seconds'] ?? null) ? null : $this->settingsReference())
             // REQ-DI-001: framework `clock` service when available (union type: not autowired), else the system clock.
             ->setArgument('$clock', new Reference(ClockInterface::class, ContainerBuilder::IGNORE_ON_INVALID_REFERENCE));
     }
@@ -1020,14 +1027,15 @@ final class SiteBackupExtension extends Extension implements PrependExtensionInt
         if (is_int($configured)) {
             return $configured;
         }
+        $ceiling = $config['runtime_settings']['max_process_timeout'] ?? null;
         // 1.40 (REQ-RUNTIME-004 rule 3): an env placeholder is resolved at runtime, not cast to 0 here.
-        if ($this->isRuntimeValue($container, $configured) || $this->isRuntimeValue($container, $config['process_timeout'])) {
+        if ($this->isRuntimeValue($container, $configured) || $this->isRuntimeValue($container, $config['process_timeout']) || $this->isRuntimeValue($container, $ceiling)) {
             return (new Definition('int'))
                 ->setFactory([SiteBackupConfig::class, 'staleAfterSeconds'])
-                ->setArguments([$configured, $config['process_timeout']]);
+                ->setArguments([$configured, $config['process_timeout'], $ceiling]);
         }
 
-        return 2 * (int) $config['process_timeout'];
+        return 2 * max((int) $config['process_timeout'], is_int($ceiling) ? $ceiling : 0);
     }
 
     /**

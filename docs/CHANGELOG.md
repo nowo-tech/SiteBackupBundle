@@ -115,6 +115,12 @@ Target 1.40.0 (minor, no BC break: without a change to your configuration the bu
 
 ### Changed
 
+- Pre-tag audit ZFL: values from a store are bounded by the configuration. `process_timeout` is capped at the new
+  env-only `runtime_settings.max_process_timeout` (default: the configured value); the operation / setup lock TTL and a
+  derived stale-restore window are computed at runtime from the timeout in use (ZFL-M1). A stored retention keeps at
+  least the configured rule and at least 1 (ZFL-L1). A stored statistics lock wait is capped at the configured one
+  (ZFL-L2). `DedicatedAccountUrl::describe()` also refuses an `@` in the query or fragment (ZFL-I1); the inet_aton
+  loopback shorthands (`127.1`, `2130706433`) count as local (ZFL-I2).
 - A table statistics lock timeout (MySQL error 1205) keeps the backup: the dump is kept, `table_stats` is left out and
   the backup carries a warning (ZFF-v-I4). Before, the whole backup failed after the dump. Any other statistics failure
   still fails the backup.

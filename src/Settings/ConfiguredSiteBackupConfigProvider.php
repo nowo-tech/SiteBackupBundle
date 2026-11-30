@@ -24,8 +24,9 @@ final readonly class ConfiguredSiteBackupConfigProvider implements SiteBackupCon
         mixed $retentionMaxAgeDays = null,
         mixed $recordTableStats = false,
         mixed $statsLockWaitTimeout = SiteBackupConfig::DEFAULT_STATS_LOCK_WAIT_TIMEOUT,
+        mixed $maxProcessTimeout = null,
     ) {
-        $this->config = new SiteBackupConfig($processTimeout, $retentionKeepLast, $retentionMaxAgeDays, $recordTableStats, $statsLockWaitTimeout);
+        $this->config = new SiteBackupConfig($processTimeout, $retentionKeepLast, $retentionMaxAgeDays, $recordTableStats, $statsLockWaitTimeout, processTimeoutCeiling: $maxProcessTimeout);
     }
 
     /**

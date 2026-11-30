@@ -59,15 +59,17 @@ final class SiteBackupSettingsSection extends AbstractSettingsSection
     }
 
     /**
-     * Fields in form order; numeric ranges match the clamps of {@see SiteBackupConfig}.
+     * Fields in form order; numeric ranges match the clamps of {@see SiteBackupConfig}. 1.40 (audit ZFL): the stored
+     * values are further bounded by the configuration in {@see SiteBackupConfig::with()} (timeout ceiling, retention
+     * floor, lock wait cap).
      *
      * @return iterable<SettingField>
      */
     public function getFields(): iterable
     {
         yield SettingField::int(SiteBackupSettings::PROCESS_TIMEOUT, null, 'settings.process_timeout', 'settings.process_timeout_help', constraints: [new Range(min: SiteBackupConfig::MIN_PROCESS_TIMEOUT, max: SiteBackupConfig::MAX_PROCESS_TIMEOUT)]);
-        yield SettingField::int(SiteBackupSettings::RETENTION_KEEP_LAST, null, 'settings.retention_keep_last', 'settings.retention_help', constraints: [new Range(min: 0, max: SiteBackupConfig::MAX_RETENTION)]);
-        yield SettingField::int(SiteBackupSettings::RETENTION_MAX_AGE_DAYS, null, 'settings.retention_max_age_days', 'settings.retention_help', constraints: [new Range(min: 0, max: SiteBackupConfig::MAX_RETENTION)]);
+        yield SettingField::int(SiteBackupSettings::RETENTION_KEEP_LAST, null, 'settings.retention_keep_last', 'settings.retention_help', constraints: [new Range(min: 1, max: SiteBackupConfig::MAX_RETENTION)]);
+        yield SettingField::int(SiteBackupSettings::RETENTION_MAX_AGE_DAYS, null, 'settings.retention_max_age_days', 'settings.retention_help', constraints: [new Range(min: 1, max: SiteBackupConfig::MAX_RETENTION)]);
         yield SettingField::choice(SiteBackupSettings::DRILL_RECORD_TABLE_STATS, [
             'settings.record_table_stats_on'  => 'true',
             'settings.record_table_stats_off' => 'false',

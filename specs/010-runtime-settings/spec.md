@@ -59,6 +59,13 @@ As an instance admin, I raise the subprocess timeout, or change the local retent
   - ZFJ-I2: three binlog-check labels.
   - ZFJ-I3: the fallback notice goes to the `site_backup` channel.
 
+- **FR-011** (pre-tag audit ZFL):
+  - M1: the operation and setup lock TTL and a derived stale-restore window are computed at runtime from the timeout in use. A stored `process_timeout` is capped at the env-only `runtime_settings.max_process_timeout`, which defaults to the configured value.
+  - L1: a stored retention keeps at least the configured rule, and at least 1.
+  - L2: a stored statistics lock wait is capped at the configured value.
+  - I1: `describe()` refuses an `@` in the query or fragment.
+  - I2: inet_aton loopback shorthands count as loopback.
+
 ## Success Criteria
 
 - Coverage at or above the 99 % gate, and every changed line covered.
