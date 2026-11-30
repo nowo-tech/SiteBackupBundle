@@ -257,6 +257,25 @@ final class ZffAuditFixesTest extends TestCase
         }
     }
 
+    public function testI3FilesOnlyBackupRefusesExplicitTableStats(): void
+    {
+        $project = $this->root . '/project';
+        (new Filesystem())->mkdir($project . '/config');
+        $archiver = new BackupArchiver($project, $this->root . '/storage', ['config'], [], null, 60, statsCollector: new TableStatsCollector('mysql://app@db/app'));
+
+        try {
+            $archiver->create(new BackupOptions(includeDatabase: false, recordTableStats: true));
+            self::fail('a files-only backup with table statistics was accepted');
+        } catch (InvalidBackupOptionsException $e) {
+            self::assertStringContainsString('recordTableStats needs the database', $e->getMessage());
+        }
+
+        $manager = new SiteBackupManager($archiver, new RestoreOrchestrator($project, $archiver, new MemoryRestoreProgressStorage(), []), new MemoryHistoryStorage());
+        $tester  = new CommandTester(new CreateBackupCommand($manager));
+        self::assertSame(Command::INVALID, $tester->execute(['--no-database' => true, '--record-table-stats' => true]));
+        self::assertStringContainsString('recordTableStats needs the database', implode(' ', [$tester->getDisplay()]));
+    }
+
     private function maskingDump(string $stderr, int $exit, bool $trailer): string
     {
         $errFile = $this->root . '/stderr.txt';

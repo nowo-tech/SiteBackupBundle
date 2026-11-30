@@ -20,7 +20,7 @@ final class DrillUrlTestKernel extends Kernel
 {
     use MicroKernelTrait;
 
-    public function __construct(private readonly string $baseDir, private readonly ?string $accountUrl)
+    public function __construct(private readonly string $baseDir, private readonly ?string $accountUrl, private readonly string $liveUrl = DrillUrlEnvVarLoader::LIVE_URL)
     {
         parent::__construct('test', false);
     }
@@ -64,7 +64,7 @@ final class DrillUrlTestKernel extends Kernel
             'backup'   => [
                 'database' => [
                     'dumper'      => 'builtin',
-                    'url'         => DrillUrlEnvVarLoader::LIVE_URL,
+                    'url'         => $this->liveUrl,
                     'binlog_url'  => $this->accountUrl,
                     'restore_url' => $this->accountUrl,
                 ],

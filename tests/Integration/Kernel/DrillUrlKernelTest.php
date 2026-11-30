@@ -94,4 +94,38 @@ final class DrillUrlKernelTest extends TestCase
             $kernel->shutdown();
         }
     }
+
+    /**
+     * @return iterable<string, array{string|null, string}>
+     */
+    public static function provideLiveAccountDrillUrls(): iterable
+    {
+        // ZFF-I3: the drill URL equal to the live one, literal and through env vars.
+        yield 'literal equal to the literal live URL' => [DrillUrlEnvVarLoader::LIVE_URL, DrillUrlEnvVarLoader::LIVE_URL];
+        yield 'env equal to the env live URL' => ['%env(default::' . DrillUrlEnvVarLoader::LIVE . ')%', '%env(' . DrillUrlEnvVarLoader::LIVE . ')%'];
+        yield 'literal equal to the env live URL' => [DrillUrlEnvVarLoader::LIVE_URL, '%env(' . DrillUrlEnvVarLoader::LIVE . ')%'];
+        // ZFF-L1: the same account with other text (another database, :3306, query parameters).
+        yield 'same account, other text' => ['%env(default::' . DrillUrlEnvVarLoader::SAME_ACCOUNT . ')%', '%env(' . DrillUrlEnvVarLoader::LIVE . ')%'];
+        yield 'same account, other text, literal' => [DrillUrlEnvVarLoader::SAME_ACCOUNT_URL, DrillUrlEnvVarLoader::LIVE_URL];
+    }
+
+    #[DataProvider('provideLiveAccountDrillUrls')]
+    public function testDrillOnTheLiveAccountIsNotRestricted(string $drillUrl, string $liveUrl): void
+    {
+        $kernel = new DrillUrlTestKernel($this->baseDir, $drillUrl, $liveUrl);
+        $kernel->boot();
+
+        try {
+            $container = $kernel->getContainer()->get('test.service_container');
+            self::assertInstanceOf(ContainerInterface::class, $container);
+
+            $drill = $container->get(RestoreDrill::class);
+            self::assertInstanceOf(RestoreDrill::class, $drill);
+            self::assertFalse((new ReflectionProperty(RestoreDrill::class, 'restrictedAccount'))->getValue($drill), 'imported archives stay refused');
+            self::assertSame($container->get(DumpImporter::class), (new ReflectionProperty(RestoreDrill::class, 'importer'))->getValue($drill));
+            self::assertSame($container->get(TableStatsCollector::class), (new ReflectionProperty(RestoreDrill::class, 'collector'))->getValue($drill));
+        } finally {
+            $kernel->shutdown();
+        }
+    }
 }
