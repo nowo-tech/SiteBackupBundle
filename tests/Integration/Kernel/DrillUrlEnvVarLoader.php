@@ -17,6 +17,14 @@ final class DrillUrlEnvVarLoader implements EnvVarLoaderInterface
 
     public const UNSET = 'NOWO_SITE_BACKUP_TEST_DRILL_URL_UNSET';
 
+    /** 1.39.1: a value of only white space. */
+    public const BLANK = 'NOWO_SITE_BACKUP_TEST_DRILL_URL_BLANK';
+
+    /** 1.39.1: the fallback flags as env vars (%env(bool:...)%). */
+    public const FLAG_ON = 'NOWO_SITE_BACKUP_TEST_FALLBACK_ON';
+
+    public const FLAG_OFF = 'NOWO_SITE_BACKUP_TEST_FALLBACK_OFF';
+
     /** ZFF-I3: the live URL as an env var (the realistic %env(DATABASE_URL)%). */
     public const LIVE = 'NOWO_SITE_BACKUP_TEST_LIVE_URL';
 
@@ -31,6 +39,6 @@ final class DrillUrlEnvVarLoader implements EnvVarLoaderInterface
 
     public function loadEnvVars(): array
     {
-        return [self::SET => self::DRILL_URL, self::EMPTY => '', self::LIVE => self::LIVE_URL, self::SAME_ACCOUNT => self::SAME_ACCOUNT_URL];
+        return [self::SET => self::DRILL_URL, self::EMPTY => '', self::BLANK => " \t", self::FLAG_ON => 'true', self::FLAG_OFF => 'false', self::LIVE => self::LIVE_URL, self::SAME_ACCOUNT => self::SAME_ACCOUNT_URL];
     }
 }

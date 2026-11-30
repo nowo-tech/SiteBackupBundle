@@ -16,6 +16,7 @@ use Nowo\SiteBackupBundle\Controller\SetupWizardController;
 use Nowo\SiteBackupBundle\Controller\SiteBackupPanelController;
 use Nowo\SiteBackupBundle\Crypto\AgeBinaryEncryptor;
 use Nowo\SiteBackupBundle\Crypto\ArchiveEncryptorInterface;
+use Nowo\SiteBackupBundle\Database\AccountFallback;
 use Nowo\SiteBackupBundle\Database\BuiltinMysqlDumper;
 use Nowo\SiteBackupBundle\Database\DedicatedAccountUrl;
 use Nowo\SiteBackupBundle\Database\DumpImporter;
@@ -530,7 +531,7 @@ final class SiteBackupExtension extends Extension implements PrependExtensionInt
                 ->setArgument('$schemaInspector', new Reference(SchemaInspectorInterface::class))
                 ->setArgument('$requiredTables', array_values($database['required_tables']))
                 ->setArgument('$migrationsTable', (string) $database['migrations_table'])
-                ->setArgument('$binlogDatabaseUrl', $this->accountUrl($container, $database['binlog_url'], null));
+                ->setArgument('$binlogDatabaseUrl', $this->accountUrl($container, $database, AccountFallback::BINLOG));
         }
 
         $age = $backup['encryption']['age'];
@@ -663,22 +664,31 @@ final class SiteBackupExtension extends Extension implements PrependExtensionInt
     }
 
     /**
-     * A dedicated account URL with backup.database.url as fallback: chosen now for a literal value, or (env var) by
-     * {@see DedicatedAccountUrl::resolve()} at runtime, where an empty or unset variable means the fallback (1.39+).
-     * A null fallback (the builtin dumper's binlog account, ZFF-I4) stays null for a literal and '' at runtime: the
-     * dumper then uses backup.database.url.
+     * The capture (binlog) or chain restore account URL (1.39.1, fail closed).
+     *
+     * A literal null or '' is backup.database.url, as since 1.36 (the host never named a dedicated account); a literal
+     * URL is used as is. An env placeholder (or a blank literal) is decided at runtime by
+     * {@see AccountFallback::resolve()}: empty, blank or unset refuses (1.38's behaviour) unless
+     * backup.database.<account>_fallback_to_database_url is true, which falls back to backup.database.url with a notice.
+     *
+     * @param array<string, mixed> $database backup.database
+     * @param AccountFallback::BINLOG|AccountFallback::RESTORE $account
      */
-    private function accountUrl(ContainerBuilder $container, mixed $dedicated, ?string $default): Definition|string|null
+    private function accountUrl(ContainerBuilder $container, array $database, string $account): Definition|string
     {
-        if (!$this->isRuntimeValue($container, $dedicated)) {
-            $literal = DedicatedAccountUrl::resolve($dedicated, null);
-
-            return $literal !== '' ? $literal : $default;
+        $url       = (string) $database['url'];
+        $dedicated = $database[$account . '_url'];
+        $fallback  = $database[$account . '_fallback_to_database_url'];
+        if ($dedicated === null || $dedicated === '') {
+            return $url;
+        }
+        if (!$this->isRuntimeValue($container, $dedicated) && DedicatedAccountUrl::resolve($dedicated, null) !== '') {
+            return DedicatedAccountUrl::resolve($dedicated, null);
         }
 
         return (new Definition('string'))
-            ->setFactory([DedicatedAccountUrl::class, 'resolve'])
-            ->setArguments([$dedicated, $default]);
+            ->setFactory([AccountFallback::class, 'resolve'])
+            ->setArguments([$dedicated, $url, $fallback, $account, new Reference('logger', ContainerBuilder::IGNORE_ON_INVALID_REFERENCE)]);
     }
 
     public function getAlias(): string
@@ -699,10 +709,10 @@ final class SiteBackupExtension extends Extension implements PrependExtensionInt
         $timeout  = (int) $config['process_timeout'];
         $url      = (string) $database['url'];
         $workDir  = (string) $backup['work_dir'];
-        // PP-M4: dedicated accounts for captures and restores; both default to backup.database.url.
-        // 1.39+: an env placeholder that resolves empty means "not set" too (decided at runtime).
-        $binlogUrl  = $this->accountUrl($container, $database['binlog_url'], $url);
-        $restoreUrl = $this->accountUrl($container, $database['restore_url'], $url);
+        // PP-M4: dedicated accounts for captures and restores; null or '' = backup.database.url.
+        // 1.39.1: an env placeholder that resolves empty, blank or unset refuses, unless the fallback flag is on.
+        $binlogUrl  = $this->accountUrl($container, $database, AccountFallback::BINLOG);
+        $restoreUrl = $this->accountUrl($container, $database, AccountFallback::RESTORE);
         // PP-L6: the TLS settings of extra_options reach the option files of the binlog tools.
         $tls = array_values(array_filter($database['extra_options'], static fn ($o): bool => is_string($o) && preg_match('/^--(?:ssl|tls)-/', $o) === 1));
 

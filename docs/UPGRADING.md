@@ -3,6 +3,7 @@
 ## Table of contents
 
 - [Unreleased](#unreleased)
+  - [To 1.39.1](#to-1391)
 - [To 1.39.0](#to-1390)
   - [To 1.39.0](#to-1390-1)
 - [To 1.38.2](#to-1382)
@@ -138,6 +139,42 @@
   - [Breaking changes](#breaking-changes-1)
 
 ## Unreleased
+
+### To 1.39.1
+
+From **1.39.0**: `composer update nowo-tech/site-backup-bundle`.
+
+**Security: chain restores no longer fall back silently to the app account.** 1.39.0 treated a
+`backup.database.restore_url` or `backup.database.binlog_url` env placeholder that resolves empty, blank or unset as
+"use `backup.database.url`". Most hosts ship `.env.dist` with `BACKUP_RESTORE_DATABASE_URL=` and
+`BACKUP_BINLOG_DATABASE_URL=` empty, and `%env(X)%` resolves that to `''`: on a host where the restricted restore account
+was deliberately not created, chain restores ran with the live application account's privileges. 1.38 refused them;
+1.39.1 restores that fail-closed behaviour:
+
+- `restore_url` / `binlog_url` resolve empty, blank or unset at runtime (or are a blank literal) → chain restores,
+  captures, the binlog client and coordinate dumps refuse before any client process starts, with
+  `restore account not configured: set backup.database.restore_url or enable backup.database.restore_fallback_to_database_url`
+  (or the same for `binlog`). `nowo:site-backup:binlog-check` shows `refused: not configured` on the account rows.
+- A literal `null` (the default) or `''` is unchanged: it names no dedicated account and means `backup.database.url`, as
+  since 1.36.
+- `backup.drill.database_url` is unchanged (unset = the live account, imported archives refused, nothing written to the
+  live schema).
+
+To keep the 1.39.0 behaviour, opt in explicitly (both default `false`; decided at runtime, so env vars work):
+
+```yaml
+nowo_site_backup:
+    backup:
+        database:
+            restore_url: '%env(BACKUP_RESTORE_DATABASE_URL)%'
+            restore_fallback_to_database_url: true    # or '%env(bool:BACKUP_RESTORE_FALLBACK)%'
+            binlog_url: '%env(BACKUP_BINLOG_DATABASE_URL)%'
+            binlog_fallback_to_database_url: true
+```
+
+With a flag on and the URL empty, the account of `backup.database.url` is used and a notice is logged once per process
+(`user@host:port`, never the password); binlog-check shows `fallback: app account (user@host:port)`. Least privilege
+is better served by creating the restricted accounts (USAGE "Accounts and MySQL grants") and setting the URLs.
 
 ## To 1.39.0
 

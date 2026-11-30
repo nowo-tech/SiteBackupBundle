@@ -119,6 +119,7 @@ final class BuiltinMysqlDumper
 
         // 1.36+ (PP-M4): a dump that records binlog coordinates needs RELOAD + REPLICATION CLIENT: it runs with the
         // dedicated backup.database.binlog_url account when one is configured, never widening the app's account.
+        // 1.39.1: an unconfigured binlog account (refused at runtime) fails here, before any process.
         $url = $recordBinlogCoordinates && $this->binlogDatabaseUrl !== null && $this->binlogDatabaseUrl !== '' ? $this->binlogDatabaseUrl : (string) $this->databaseUrl;
         try {
             $spec     = MysqlDumpCommandFactory::fromDatabaseUrl($url, $this->skipSslVerifyServerCert, $this->binary, $this->extraOptions);

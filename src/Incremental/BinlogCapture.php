@@ -6,6 +6,7 @@ namespace Nowo\SiteBackupBundle\Incremental;
 
 use InvalidArgumentException;
 use Nowo\SiteBackupBundle\Backup\PrivateTempDirectory;
+use Nowo\SiteBackupBundle\Database\AccountFallback;
 use Nowo\SiteBackupBundle\Database\MysqlOptionFile;
 use Nowo\SiteBackupBundle\Exception\BinlogFilterException;
 use Nowo\SiteBackupBundle\Exception\BinlogGapException;
@@ -69,6 +70,11 @@ final class BinlogCapture implements BinlogCaptureInterface
     {
         if (preg_match('/^[A-Za-z0-9_]{1,64}$/', $database) !== 1) {
             throw new InvalidArgumentException('Schema names must match [A-Za-z0-9_]{1,64}.');
+        }
+        // 1.39.1: an unconfigured capture account (backup.database.binlog_url) refuses before any process starts.
+        $refusal = AccountFallback::refusal($this->databaseUrl);
+        if ($refusal !== null) {
+            throw new BinlogUnavailableException($refusal);
         }
         $this->tool->assertUsable();
         $version = MysqlToolVersion::oracleServer($this->server->version());

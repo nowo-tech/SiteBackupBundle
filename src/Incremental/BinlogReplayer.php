@@ -7,6 +7,7 @@ namespace Nowo\SiteBackupBundle\Incremental;
 use DateTimeImmutable;
 use InvalidArgumentException;
 use Nowo\SiteBackupBundle\Backup\PrivateTempDirectory;
+use Nowo\SiteBackupBundle\Database\AccountFallback;
 use Nowo\SiteBackupBundle\Database\DumpImporter;
 use Nowo\SiteBackupBundle\Database\MysqlDumpCommandFactory;
 use Nowo\SiteBackupBundle\Database\MysqlOptionFile;
@@ -88,6 +89,15 @@ final class BinlogReplayer
     public function createSchema(bool $replace): void
     {
         $this->server()->createSchema($this->databaseName(), $replace);
+    }
+
+    /**
+     * 1.39.1: the "account not configured" error when this client's account was refused at runtime (an empty
+     * backup.database.restore_url without the fallback flag), else null.
+     */
+    public function accountRefusal(): ?string
+    {
+        return AccountFallback::refusal($this->databaseUrl);
     }
 
     private function server(): MysqlClientBinlogServer
