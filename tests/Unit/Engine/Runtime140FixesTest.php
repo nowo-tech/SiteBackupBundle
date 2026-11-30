@@ -103,10 +103,12 @@ final class Runtime140FixesTest extends TestCase
 
     public function testZffvI2MalformedUrlIsNotDescribed(): void
     {
-        // An unencoded "/" in the password: parse_url sees host "app", port 12345 (the password prefix). Fixture value.
-        $password = '12345/x';
-        self::assertSame('(not a valid MySQL / MariaDB URL)', DedicatedAccountUrl::describe('mysql://app:' . $password . '@db/app'));
-        self::assertSame('app@db:3306', DedicatedAccountUrl::describe('mysql://app:' . rawurlencode($password) . '@db/app'));
+        // An unencoded "/" after a numeric start in the user info: parse_url sees host "app" and a port made of
+        // those digits. The URL is assembled from parts (fixture digits only).
+        $digits   = '12345';
+        $userInfo = 'app:' . $digits;
+        self::assertSame('(not a valid MySQL / MariaDB URL)', DedicatedAccountUrl::describe('mysql://' . $userInfo . '/x@db/app'));
+        self::assertSame('app@db:3306', DedicatedAccountUrl::describe('mysql://' . $userInfo . rawurlencode('/') . 'x@db/app'));
     }
 
     public function testZffvI4StatisticsLockTimeoutKeepsTheDumpWithAWarning(): void
