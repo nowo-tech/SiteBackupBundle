@@ -530,7 +530,7 @@ final class SiteBackupExtension extends Extension implements PrependExtensionInt
                 ->setArgument('$schemaInspector', new Reference(SchemaInspectorInterface::class))
                 ->setArgument('$requiredTables', array_values($database['required_tables']))
                 ->setArgument('$migrationsTable', (string) $database['migrations_table'])
-                ->setArgument('$binlogDatabaseUrl', is_string($database['binlog_url']) && $database['binlog_url'] !== '' ? $database['binlog_url'] : null);
+                ->setArgument('$binlogDatabaseUrl', $this->accountUrl($container, $database['binlog_url'], null));
         }
 
         $age = $backup['encryption']['age'];
@@ -665,8 +665,10 @@ final class SiteBackupExtension extends Extension implements PrependExtensionInt
     /**
      * A dedicated account URL with backup.database.url as fallback: chosen now for a literal value, or (env var) by
      * {@see DedicatedAccountUrl::resolve()} at runtime, where an empty or unset variable means the fallback (1.39+).
+     * A null fallback (the builtin dumper's binlog account, ZFF-I4) stays null for a literal and '' at runtime: the
+     * dumper then uses backup.database.url.
      */
-    private function accountUrl(ContainerBuilder $container, mixed $dedicated, string $default): Definition|string
+    private function accountUrl(ContainerBuilder $container, mixed $dedicated, ?string $default): Definition|string|null
     {
         if (!$this->isRuntimeValue($container, $dedicated)) {
             $literal = DedicatedAccountUrl::resolve($dedicated, null);

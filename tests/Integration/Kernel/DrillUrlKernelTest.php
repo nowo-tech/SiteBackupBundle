@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Nowo\SiteBackupBundle\Tests\Integration\Kernel;
 
 use Nowo\SiteBackupBundle\Command\BinlogCheckCommand;
+use Nowo\SiteBackupBundle\Database\BuiltinMysqlDumper;
 use Nowo\SiteBackupBundle\Database\DumpImporter;
 use Nowo\SiteBackupBundle\Database\TableStatsCollector;
 use Nowo\SiteBackupBundle\Drill\RestoreDrill;
@@ -90,6 +91,9 @@ final class DrillUrlKernelTest extends TestCase
             self::assertSame($expected, (new ReflectionProperty(BinlogCheckCommand::class, 'binlogAccountUrl'))->getValue($check));
             self::assertSame($expected, (new ReflectionProperty(BinlogCheckCommand::class, 'restoreAccountUrl'))->getValue($check));
             self::assertSame(DrillUrlEnvVarLoader::LIVE_URL, (new ReflectionProperty(BinlogCheckCommand::class, 'liveUrl'))->getValue($check));
+            $dumper = $container->get(BuiltinMysqlDumper::class);
+            $binlog = (new ReflectionProperty(BuiltinMysqlDumper::class, 'binlogDatabaseUrl'))->getValue($dumper);
+            self::assertSame($dedicated ? DrillUrlEnvVarLoader::DRILL_URL : '', (string) $binlog);
         } finally {
             $kernel->shutdown();
         }
