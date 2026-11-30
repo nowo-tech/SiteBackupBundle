@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Nowo\SiteBackupBundle\Tests\Integration\Kernel;
 
 use Nowo\SiteBackupBundle\NowoSiteBackupBundle;
+use Nowo\SiteBackupBundle\Tests\Unit\RecordingLogger;
 use Nowo\UiKitBundle\NowoUiKitBundle;
 use Symfony\Bundle\FrameworkBundle\FrameworkBundle;
 use Symfony\Bundle\FrameworkBundle\Kernel\MicroKernelTrait;
@@ -20,7 +21,10 @@ final class DrillUrlTestKernel extends Kernel
 {
     use MicroKernelTrait;
 
-    public function __construct(private readonly string $baseDir, private readonly ?string $accountUrl, private readonly string $liveUrl = DrillUrlEnvVarLoader::LIVE_URL)
+    /**
+     * @param array<string, mixed> $database extra backup.database settings (1.39.1: the fallback flags, binaries)
+     */
+    public function __construct(private readonly string $baseDir, private readonly ?string $accountUrl, private readonly string $liveUrl = DrillUrlEnvVarLoader::LIVE_URL, private readonly array $database = [])
     {
         parent::__construct('test', false);
     }
@@ -67,11 +71,13 @@ final class DrillUrlTestKernel extends Kernel
                     'url'         => $this->liveUrl,
                     'binlog_url'  => $this->accountUrl,
                     'restore_url' => $this->accountUrl,
-                ],
+                ] + $this->database,
                 'drill' => ['database_url' => $this->accountUrl],
             ],
         ]);
         $container->services()->set(DrillUrlEnvVarLoader::class)->tag('container.env_var_loader');
+        // 1.39.1: the fallback notices are asserted on this logger.
+        $container->services()->set('logger', RecordingLogger::class)->public();
     }
 
     protected function configureRoutes(RoutingConfigurator $routes): void

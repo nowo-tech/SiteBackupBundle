@@ -123,17 +123,17 @@ final class ZffAuditFixesTest extends TestCase
         self::assertSame(Command::SUCCESS, $tester->execute([]));
         $display = $tester->getDisplay();
         self::assertStringContainsString('account (captures)', $display);
-        self::assertStringContainsString('app@db:3306 (the account of backup.database.url', $display);
+        self::assertStringContainsString('fallback: app account (app@db:3306)', $display);
         self::assertStringContainsString('account (chain restores)', $display);
         self::assertStringContainsString('restore@db:3306 (backup.database.restore_url)', $display);
         self::assertStringNotContainsString('r3st0re', $display);
         self::assertStringNotContainsString(':pw@', $display);
 
-        // An empty resolved value is the live account too.
+        // A blank or null value given by a host that builds the command itself is the live account too (1.39.1: the
+        // container passes the refusal marker instead, see AccountFallbackTest).
         $tester = new CommandTester(new BinlogCheckCommand($checks, '', null, self::LIVE));
         $tester->execute([]);
-        self::assertStringContainsString('backup.database.binlog_url is empty, unset or the same account', $tester->getDisplay());
-        self::assertStringContainsString('backup.database.restore_url is empty, unset or the same account', $tester->getDisplay());
+        self::assertSame(2, substr_count($tester->getDisplay(), 'fallback: app account (app@db:3306)'));
 
         // Without the live URL (a host that builds the command itself): no account rows.
         $tester = new CommandTester(new BinlogCheckCommand($checks));

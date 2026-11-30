@@ -5,11 +5,9 @@ declare(strict_types=1);
 namespace Nowo\SiteBackupBundle\Tests\Integration\Kernel;
 
 use Nowo\SiteBackupBundle\Command\BinlogCheckCommand;
-use Nowo\SiteBackupBundle\Database\BuiltinMysqlDumper;
 use Nowo\SiteBackupBundle\Database\DumpImporter;
 use Nowo\SiteBackupBundle\Database\TableStatsCollector;
 use Nowo\SiteBackupBundle\Drill\RestoreDrill;
-use Nowo\SiteBackupBundle\Incremental\MysqlClientBinlogServer;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 use ReflectionProperty;
@@ -20,9 +18,9 @@ use function sys_get_temp_dir;
 use function uniqid;
 
 /**
- * 1.39+ (Beacon 2026-11-30): backup.drill.database_url, binlog_url and restore_url are resolved at runtime. An env
- * placeholder is non-empty at compile time; with the variable unset or empty the drill must keep the live clients and
- * stay unrestricted (imported archives refused), exactly as without the setting.
+ * 1.39+ (Beacon 2026-11-30): backup.drill.database_url is resolved at runtime. An env placeholder is non-empty at
+ * compile time; with the variable unset or empty the drill must keep the live clients and stay unrestricted (imported
+ * archives refused), exactly as without the setting. binlog_url / restore_url: see AccountFallbackKernelTest (1.39.1).
  */
 final class DrillUrlKernelTest extends TestCase
 {
@@ -46,7 +44,9 @@ final class DrillUrlKernelTest extends TestCase
         yield 'env unset' => ['%env(default::' . DrillUrlEnvVarLoader::UNSET . ')%', false];
         yield 'env set' => ['%env(default::' . DrillUrlEnvVarLoader::SET . ')%', true];
         yield 'env empty' => ['%env(default::' . DrillUrlEnvVarLoader::EMPTY . ')%', false];
+        yield 'env blank' => ['%env(default::' . DrillUrlEnvVarLoader::BLANK . ')%', false];
         yield 'literal empty' => ['', false];
+        yield 'literal blank' => ['  ', false];
         yield 'null' => [null, false];
         yield 'literal URL' => [DrillUrlEnvVarLoader::DRILL_URL, true];
     }
@@ -80,20 +80,9 @@ final class DrillUrlKernelTest extends TestCase
                 self::assertSame($container->get(TableStatsCollector::class), $stats);
             }
 
-            // binlog_url / restore_url: same rule (empty or unset = backup.database.url).
-            $binlog = $container->get(MysqlClientBinlogServer::class);
-            self::assertSame($expected, (new ReflectionProperty(MysqlClientBinlogServer::class, 'databaseUrl'))->getValue($binlog));
-            $chainImporter = $container->get('nowo_site_backup.chain.importer');
-            self::assertSame($expected, (new ReflectionProperty(DumpImporter::class, 'databaseUrl'))->getValue($chainImporter));
-
-            // ZFF-L2: binlog-check gets the effective accounts; ZFF-I4: the builtin dumper's binlog account too.
+            // binlog_url / restore_url: 1.39.1 fails closed instead (AccountFallbackKernelTest).
             $check = $container->get(BinlogCheckCommand::class);
-            self::assertSame($expected, (new ReflectionProperty(BinlogCheckCommand::class, 'binlogAccountUrl'))->getValue($check));
-            self::assertSame($expected, (new ReflectionProperty(BinlogCheckCommand::class, 'restoreAccountUrl'))->getValue($check));
             self::assertSame(DrillUrlEnvVarLoader::LIVE_URL, (new ReflectionProperty(BinlogCheckCommand::class, 'liveUrl'))->getValue($check));
-            $dumper = $container->get(BuiltinMysqlDumper::class);
-            $binlog = (new ReflectionProperty(BuiltinMysqlDumper::class, 'binlogDatabaseUrl'))->getValue($dumper);
-            self::assertSame($dedicated ? DrillUrlEnvVarLoader::DRILL_URL : '', (string) $binlog);
         } finally {
             $kernel->shutdown();
         }
