@@ -112,4 +112,32 @@ final class ZffAuditFixesTest extends TestCase
         self::assertSame('(not set)', DedicatedAccountUrl::describe(null));
         self::assertSame('(not a valid MySQL / MariaDB URL)', DedicatedAccountUrl::describe('nope'));
     }
+
+    public function testL2BinlogCheckShowsTheEffectiveAccounts(): void
+    {
+        $checks = $this->createMock(BinlogPrerequisitesInterface::class);
+        $checks->method('check')->willReturn([Check::ok('log_bin', 'on')]);
+
+        // binlog_url unset (resolved to the live URL), restore_url dedicated.
+        $tester = new CommandTester(new BinlogCheckCommand($checks, self::LIVE, 'mysql://restore:r3st0re@db/app', self::LIVE));
+        self::assertSame(Command::SUCCESS, $tester->execute([]));
+        $display = $tester->getDisplay();
+        self::assertStringContainsString('account (captures)', $display);
+        self::assertStringContainsString('app@db:3306 (the account of backup.database.url', $display);
+        self::assertStringContainsString('account (chain restores)', $display);
+        self::assertStringContainsString('restore@db:3306 (backup.database.restore_url)', $display);
+        self::assertStringNotContainsString('r3st0re', $display);
+        self::assertStringNotContainsString(':pw@', $display);
+
+        // An empty resolved value is the live account too.
+        $tester = new CommandTester(new BinlogCheckCommand($checks, '', null, self::LIVE));
+        $tester->execute([]);
+        self::assertStringContainsString('backup.database.binlog_url is empty, unset or the same account', $tester->getDisplay());
+        self::assertStringContainsString('backup.database.restore_url is empty, unset or the same account', $tester->getDisplay());
+
+        // Without the live URL (a host that builds the command itself): no account rows.
+        $tester = new CommandTester(new BinlogCheckCommand($checks));
+        $tester->execute([]);
+        self::assertStringNotContainsString('account (captures)', $tester->getDisplay());
+    }
 }

@@ -396,7 +396,10 @@ history row; only the masking policy definitions are missing, see [Accounts and 
 - Check it all with `bin/console nowo:site-backup:binlog-check` (exit 0 when nothing fails; warnings are allowed). It
   checks `backup.work_dir` (1.38.2+: created `0700` when missing; "missing / not writable" with the path otherwise),
   and also warns when the backup account holds `ALL` / `SUPER` / `SYSTEM_VARIABLES_ADMIN` on `*.*`, and reports other
-  application schemas on the server (a warning with `binlog_capture: raw`).
+  application schemas on the server (a warning with `binlog_capture: raw`). 1.39+: two INFO rows show the effective
+  account of captures (`binlog_url`) and of chain restores (`restore_url`) as `user@host:port`, never the password,
+  and say when it is the account of `backup.database.url` (an empty or unset `binlog_url` / `restore_url` falls back
+  to it; map the env var without `default::` to fail closed instead).
 
 Credentials: the binlog tools read them from an option file (`--defaults-file`, mode 0600, in a private directory
 under `backup.work_dir`, deleted in a `finally`), never from argv. The `--ssl-*` / `--tls-*` entries of

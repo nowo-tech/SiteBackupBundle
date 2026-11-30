@@ -7,6 +7,7 @@ namespace Nowo\SiteBackupBundle\DependencyInjection;
 use LogicException;
 use Nowo\SiteBackupBundle\Backup\BackupArchiver;
 use Nowo\SiteBackupBundle\Backup\SecretPathPolicy;
+use Nowo\SiteBackupBundle\Command\BinlogCheckCommand;
 use Nowo\SiteBackupBundle\Command\DatabaseDumpCommand;
 use Nowo\SiteBackupBundle\Command\DatabaseImportCommand;
 use Nowo\SiteBackupBundle\Command\SetupTokenCommand;
@@ -735,6 +736,14 @@ final class SiteBackupExtension extends Extension implements PrependExtensionInt
             ->setArgument('$captureMode', (string) $database['binlog_capture'])
             ->setArgument('$workDir', $workDir);
         $container->setAlias(BinlogPrerequisitesInterface::class, BinlogPrerequisites::class)->setPublic(false);
+
+        // ZFF-L2: binlog-check shows the effective capture / restore accounts (user@host only).
+        if ($container->hasDefinition(BinlogCheckCommand::class)) {
+            $container->getDefinition(BinlogCheckCommand::class)
+                ->setArgument('$binlogAccountUrl', $binlogUrl)
+                ->setArgument('$restoreAccountUrl', $restoreUrl)
+                ->setArgument('$liveUrl', $url);
+        }
 
         $container->register(BinlogReplayer::class, BinlogReplayer::class)
             ->setArgument('$databaseUrl', $restoreUrl)

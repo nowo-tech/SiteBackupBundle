@@ -159,6 +159,19 @@ archives. A URL with the same account as `backup.database.url` (same user, host,
 database or query parameters) also counts as the live account. `backup.database.binlog_url` and
 `backup.database.restore_url` follow the same rule (empty or unset = `backup.database.url`).
 
+**`binlog_url` / `restore_url` no longer fail closed on a missing env var.** Check this if you gave captures or chain
+restores their own account to keep `REPLICATION SLAVE` / `REPLICATION_APPLIER` off the app's account:
+
+- **1.38.x:** with `binlog_url` / `restore_url` mapped to `%env(default::X)%` and `X` empty or unset, every capture and
+  every chain restore failed ("DATABASE_URL is missing or invalid") before any client ran.
+- **1.39.0:** they fall back to `backup.database.url` and run on the app's account without a word. That account never
+  gets more rights than the bundle already uses for dumps and plain restores, but the account separation is gone, or
+  a chain restore fails later on a missing grant.
+- **To keep failing closed,** map them without `default::`: `binlog_url: '%env(BACKUP_BINLOG_DATABASE_URL)%'`. An
+  unset variable then stops the container with `EnvNotFoundException`. (An empty variable still means "not set".)
+- `nowo:site-backup:binlog-check` now shows the effective account of captures and chain restores (`user@host:port`,
+  never the password) and says when it is the one of `backup.database.url`.
+
 **Table statistics for CLI backups.** `nowo:site-backup:drill` needs backups created with table statistics. Add
 `--record-table-stats` to the cron line of `nowo:site-backup:create`, or set `backup.drill.record_table_stats: true` to
 make it the default of the create command and the panel (`--no-record-table-stats` then opts out). Scheduled plans of

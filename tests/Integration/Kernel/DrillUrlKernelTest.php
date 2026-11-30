@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Nowo\SiteBackupBundle\Tests\Integration\Kernel;
 
+use Nowo\SiteBackupBundle\Command\BinlogCheckCommand;
 use Nowo\SiteBackupBundle\Database\DumpImporter;
 use Nowo\SiteBackupBundle\Database\TableStatsCollector;
 use Nowo\SiteBackupBundle\Drill\RestoreDrill;
@@ -83,6 +84,12 @@ final class DrillUrlKernelTest extends TestCase
             self::assertSame($expected, (new ReflectionProperty(MysqlClientBinlogServer::class, 'databaseUrl'))->getValue($binlog));
             $chainImporter = $container->get('nowo_site_backup.chain.importer');
             self::assertSame($expected, (new ReflectionProperty(DumpImporter::class, 'databaseUrl'))->getValue($chainImporter));
+
+            // ZFF-L2: binlog-check gets the effective accounts; ZFF-I4: the builtin dumper's binlog account too.
+            $check = $container->get(BinlogCheckCommand::class);
+            self::assertSame($expected, (new ReflectionProperty(BinlogCheckCommand::class, 'binlogAccountUrl'))->getValue($check));
+            self::assertSame($expected, (new ReflectionProperty(BinlogCheckCommand::class, 'restoreAccountUrl'))->getValue($check));
+            self::assertSame(DrillUrlEnvVarLoader::LIVE_URL, (new ReflectionProperty(BinlogCheckCommand::class, 'liveUrl'))->getValue($check));
         } finally {
             $kernel->shutdown();
         }
