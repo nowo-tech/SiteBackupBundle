@@ -495,9 +495,6 @@ final class CoverageCompletionTest extends TestCase
         self::assertSame([], $journal->listCompletedStepIds());
 
         $cannotExecute = new class {
-            public function foo(): void
-            {
-            }
         };
         $journal2 = new DoctrineDbalSetupStepJournal($cannotExecute);
         $method   = new ReflectionMethod(DoctrineDbalSetupStepJournal::class, 'executeStatement');
