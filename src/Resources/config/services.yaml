@@ -38,6 +38,8 @@ services:
             - '../../Security/PanelRequestContextFactory.php'
             - '../../Setup/AdminUserData.php'
             - '../../Process/'
+            # 1.40: registered by the extension (the Instance Settings provider and section need an optional package).
+            - '../../Settings/'
             - '../../Log/'
             - '../../EventSubscriber/LongRequestTimeLimitSubscriber.php'
             - '../../EventSubscriber/ProductionSecretsGuardSubscriber.php'

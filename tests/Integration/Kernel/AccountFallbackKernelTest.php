@@ -164,9 +164,10 @@ final class AccountFallbackKernelTest extends TestCase
             $tester->execute([]);
             $display = $tester->getDisplay();
             $rows    = [
-                self::REFUSED   => ['refused: not configured (set backup.database.binlog_url', 'refused: not configured (set backup.database.restore_url'],
-                self::FALLBACK  => ['fallback: app account (app@db:3306)'],
-                self::LIVE      => ['fallback: app account (app@db:3306)'],
+                self::REFUSED => ['refused: not configured (set backup.database.binlog_url', 'refused: not configured (set backup.database.restore_url'],
+                // 1.40 (ZFJ-I2): the opt-in fallback and "no dedicated URL" have their own labels.
+                self::FALLBACK  => ['fallback: app account, backup.database.binlog_fallback_to_database_url is on (app@db:3306)', 'fallback: app account, backup.database.restore_fallback_to_database_url is on (app@db:3306)'],
+                self::LIVE      => ['app account, no dedicated URL: backup.database.binlog_url is not set (app@db:3306)', 'app account, no dedicated URL: backup.database.restore_url is not set (app@db:3306)'],
                 self::DEDICATED => ['drill@db:3306 (backup.database.binlog_url)', 'drill@db:3306 (backup.database.restore_url)'],
             ][$expected];
             foreach ($rows as $row) {

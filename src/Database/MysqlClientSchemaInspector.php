@@ -8,6 +8,7 @@ use InvalidArgumentException;
 use Nowo\SiteBackupBundle\Exception\DumpFailedException;
 use Nowo\SiteBackupBundle\Log\SecretRedactor;
 use Nowo\SiteBackupBundle\Process\ProcessDeadline;
+use Nowo\SiteBackupBundle\Settings\SiteBackupConfigProviderInterface;
 use Symfony\Component\Process\Exception\ProcessTimedOutException;
 use Symfony\Component\Process\Process;
 
@@ -37,6 +38,7 @@ final class MysqlClientSchemaInspector implements SchemaInspectorInterface
         private readonly string $clientBinary = 'mysql',
         private readonly bool $skipSslVerifyServerCert = false,
         private readonly int $timeoutSeconds = 120,
+        private readonly ?SiteBackupConfigProviderInterface $settings = null,
     ) {
     }
 
@@ -84,7 +86,7 @@ final class MysqlClientSchemaInspector implements SchemaInspectorInterface
         $process = new Process($spec['command'], null, $spec['env']);
 
         try {
-            ProcessDeadline::run($process, $this->timeoutSeconds);
+            ProcessDeadline::run($process, $this->timeout());
         } catch (ProcessTimedOutException) {
             throw new DumpFailedException('Schema inspection timed out.');
         }
@@ -104,5 +106,13 @@ final class MysqlClientSchemaInspector implements SchemaInspectorInterface
         }
 
         return $rows;
+    }
+
+    /**
+     * 1.40 (REQ-RUNTIME-004): the runtime `process_timeout` when the settings port is wired, else the constructor value.
+     */
+    private function timeout(): int
+    {
+        return $this->settings?->current()->processTimeout() ?? $this->timeoutSeconds;
     }
 }

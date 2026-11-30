@@ -10,6 +10,7 @@ use Nowo\SiteBackupBundle\Database\MysqlOptionFile;
 use Nowo\SiteBackupBundle\Exception\BinlogUnavailableException;
 use Nowo\SiteBackupBundle\Log\SecretRedactor;
 use Nowo\SiteBackupBundle\Process\ProcessDeadline;
+use Nowo\SiteBackupBundle\Settings\SiteBackupConfigProviderInterface;
 use SensitiveParameter;
 use Symfony\Component\Filesystem\Filesystem;
 use Symfony\Component\Process\Exception\ProcessTimedOutException;
@@ -48,6 +49,7 @@ final class MysqlClientBinlogServer implements BinlogServerInterface
         private readonly ?string $workDir = null,
         private readonly Filesystem $filesystem = new Filesystem(),
         private readonly array $tlsOptions = [],
+        private readonly ?SiteBackupConfigProviderInterface $settings = null,
     ) {
     }
 
@@ -229,9 +231,9 @@ final class MysqlClientBinlogServer implements BinlogServerInterface
 
             $process = new Process([$this->clientBinary, '--defaults-file=' . $optionFile, '--batch', '--skip-column-names', '--execute=' . $sql]);
             try {
-                ProcessDeadline::run($process, $this->timeoutSeconds);
+                ProcessDeadline::run($process, $this->timeout());
             } catch (ProcessTimedOutException) {
-                throw new BinlogUnavailableException(sprintf('The mysql client timed out after %d seconds.', $this->timeoutSeconds));
+                throw new BinlogUnavailableException(sprintf('The mysql client timed out after %d seconds.', $this->timeout()));
             }
             if (!$process->isSuccessful()) {
                 throw new BinlogUnavailableException(sprintf('"%s" failed: %s', $sql, mb_substr(SecretRedactor::redact(trim($process->getErrorOutput())), 0, 300)));
@@ -249,5 +251,13 @@ final class MysqlClientBinlogServer implements BinlogServerInterface
         } finally {
             $this->filesystem->remove($dir);
         }
+    }
+
+    /**
+     * 1.40 (REQ-RUNTIME-004): the runtime `process_timeout` when the settings port is wired, else the constructor value.
+     */
+    private function timeout(): int
+    {
+        return $this->settings?->current()->processTimeout() ?? $this->timeoutSeconds;
     }
 }

@@ -13,6 +13,7 @@ use Nowo\SiteBackupBundle\Incremental\DumpCoordinatesParser;
 use Nowo\SiteBackupBundle\Incremental\MysqlToolVersion;
 use Nowo\SiteBackupBundle\Log\SecretRedactor;
 use Nowo\SiteBackupBundle\Process\ProcessDeadline;
+use Nowo\SiteBackupBundle\Settings\SiteBackupConfigProviderInterface;
 use SensitiveParameter;
 use Symfony\Component\Filesystem\Filesystem;
 use Symfony\Component\Process\Exception\ProcessTimedOutException;
@@ -94,6 +95,7 @@ final class BuiltinMysqlDumper
         private readonly Filesystem $filesystem = new Filesystem(),
         #[SensitiveParameter]
         private readonly ?string $binlogDatabaseUrl = null,
+        private readonly ?SiteBackupConfigProviderInterface $settings = null,
     ) {
     }
 
@@ -277,7 +279,7 @@ final class BuiltinMysqlDumper
         $process = new Process([$this->binary, '--version']);
 
         try {
-            ProcessDeadline::run($process, min(30, $this->timeoutSeconds));
+            ProcessDeadline::run($process, min(30, $this->timeout()));
         } catch (ProcessTimedOutException) {
             throw new DumpFailedException('mysqldump --version timed out.');
         }
@@ -302,10 +304,10 @@ final class BuiltinMysqlDumper
         $process = new Process($command, null, $env);
 
         try {
-            ProcessDeadline::run($process, $this->timeoutSeconds, $tick);
+            ProcessDeadline::run($process, $this->timeout(), $tick);
         } catch (ProcessTimedOutException) {
             // Not chained: Symfony's message embeds the command line.
-            throw new DumpFailedException(sprintf('Database dump timed out after %d seconds (process_timeout).', $this->timeoutSeconds));
+            throw new DumpFailedException(sprintf('Database dump timed out after %d seconds (process_timeout).', $this->timeout()));
         }
         // PP-D2-H1: mysqldump reports some errors ("Error: Server has GTIDs disabled.") and still exits 0. The one about
         // column masking policies (Oracle mysqldump 9.7+, an account without SELECT on
@@ -383,5 +385,13 @@ final class BuiltinMysqlDumper
             fclose($in);
             fclose($out);
         }
+    }
+
+    /**
+     * 1.40 (REQ-RUNTIME-004): the runtime `process_timeout` when the settings port is wired, else the constructor value.
+     */
+    private function timeout(): int
+    {
+        return $this->settings?->current()->processTimeout() ?? $this->timeoutSeconds;
     }
 }

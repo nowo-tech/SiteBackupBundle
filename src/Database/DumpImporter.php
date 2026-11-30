@@ -10,6 +10,7 @@ use Nowo\SiteBackupBundle\Exception\DumpFailedException;
 use Nowo\SiteBackupBundle\Lock\BackupOperationLock;
 use Nowo\SiteBackupBundle\Lock\BackupOperationLockHandle;
 use Nowo\SiteBackupBundle\Process\ProcessDeadline;
+use Nowo\SiteBackupBundle\Settings\SiteBackupConfigProviderInterface;
 use Symfony\Component\Process\Exception\ProcessTimedOutException;
 use Symfony\Component\Process\Process;
 
@@ -54,6 +55,7 @@ final class DumpImporter
         private readonly bool $skipSslVerifyServerCert = false,
         private readonly int $timeoutSeconds = 600,
         private readonly ?BackupOperationLock $operationLock = null,
+        private readonly ?SiteBackupConfigProviderInterface $settings = null,
     ) {
     }
 
@@ -80,7 +82,7 @@ final class DumpImporter
     {
         $process = new Process([$this->clientBinary, '--version']);
         try {
-            ProcessDeadline::run($process, min(30, $this->timeoutSeconds));
+            ProcessDeadline::run($process, min(30, $this->timeout()));
         } catch (ProcessTimedOutException) {
             throw new DumpFailedException('mysql --version timed out.');
         }
@@ -199,7 +201,7 @@ final class DumpImporter
 
         try {
             $refreshed = hrtime(true);
-            ProcessDeadline::run($process, $this->timeoutSeconds, static function () use ($tick, $lock, &$refreshed): void {
+            ProcessDeadline::run($process, $this->timeout(), static function () use ($tick, $lock, &$refreshed): void {
                 if ($lock instanceof BackupOperationLockHandle && hrtime(true) - $refreshed > 5_000_000_000) {
                     $lock->refresh();
                     $refreshed = hrtime(true);
@@ -209,7 +211,7 @@ final class DumpImporter
                 }
             });
         } catch (ProcessTimedOutException) {
-            throw new DumpFailedException(sprintf('SQL import timed out after %d seconds (process_timeout).', $this->timeoutSeconds));
+            throw new DumpFailedException(sprintf('SQL import timed out after %d seconds (process_timeout).', $this->timeout()));
         }
         if (!$process->isSuccessful()) {
             throw new DumpFailedException('SQL import failed: ' . self::safeError($process->getErrorOutput()));
@@ -308,7 +310,7 @@ final class DumpImporter
 
         $process = new Process($spec['command'], null, $spec['env']);
         try {
-            ProcessDeadline::run($process, $this->timeoutSeconds);
+            ProcessDeadline::run($process, $this->timeout());
         } catch (ProcessTimedOutException) {
             throw new DumpFailedException('SQL statement timed out.');
         }
@@ -333,5 +335,13 @@ final class DumpImporter
         }
 
         return sprintf('mysql client error (%d bytes of output withheld)', strlen(trim($stderr)));
+    }
+
+    /**
+     * 1.40 (REQ-RUNTIME-004): the runtime `process_timeout` when the settings port is wired, else the constructor value.
+     */
+    private function timeout(): int
+    {
+        return $this->settings?->current()->processTimeout() ?? $this->timeoutSeconds;
     }
 }

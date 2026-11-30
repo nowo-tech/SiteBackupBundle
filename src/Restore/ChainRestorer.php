@@ -9,6 +9,7 @@ use DateTimeImmutable;
 use InvalidArgumentException;
 use JsonException;
 use Nowo\SiteBackupBundle\Backup\BackupArchiver;
+use Nowo\SiteBackupBundle\Database\AccountFallback;
 use Nowo\SiteBackupBundle\Database\DumpImporter;
 use Nowo\SiteBackupBundle\Exception\ChainBrokenException;
 use Nowo\SiteBackupBundle\Exception\ChainRestoreException;
@@ -28,6 +29,7 @@ use Nowo\SiteBackupBundle\Log\SecretRedactor;
 use Nowo\SiteBackupBundle\Model\ArchivePassword;
 use Nowo\SiteBackupBundle\Model\BackupArtifact;
 use Nowo\SiteBackupBundle\Worker\WorkerRestartSignal;
+use Psr\Log\LoggerInterface;
 use SensitiveParameter;
 use Symfony\Component\Filesystem\Filesystem;
 use Throwable;
@@ -92,6 +94,8 @@ final class ChainRestorer
         private readonly ?BinlogReplayer $replayer = null,
         private readonly Filesystem $filesystem = new Filesystem(),
         private readonly ?WorkerRestartSignal $workerRestartSignal = null,
+        private readonly ?string $accountSource = null,
+        private readonly ?LoggerInterface $logger = null,
     ) {
     }
 
@@ -123,6 +127,10 @@ final class ChainRestorer
             $refusal = $this->replayer?->accountRefusal() ?? $this->importer?->accountRefusal();
             if ($refusal !== null) {
                 throw new ChainBrokenException([$refusal]);
+            }
+            // 1.40 (ZFJ-I1): no restore_url set means the app account; say so once per process.
+            if ($this->accountSource === AccountFallback::SOURCE_UNSET) {
+                AccountFallback::noticeUnset(AccountFallback::RESTORE, $this->logger);
             }
         }
 

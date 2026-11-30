@@ -39,6 +39,7 @@ use Nowo\SiteBackupBundle\Model\BackupOptions;
 use Nowo\SiteBackupBundle\Model\BackupProgress;
 use Nowo\SiteBackupBundle\Model\ImportOptions;
 use Nowo\SiteBackupBundle\Process\ProcessDeadline;
+use Nowo\SiteBackupBundle\Settings\SiteBackupConfigProviderInterface;
 use Nowo\SiteBackupBundle\Signing\BackupSigner;
 use OutOfBoundsException;
 use Psr\Clock\ClockInterface;
@@ -222,6 +223,7 @@ final class BackupArchiver
         array $extractLimits = [],
         private readonly ?BinlogCaptureInterface $binlogCapture = null,
         private readonly ?BinlogServerInterface $binlogServer = null,
+        private readonly ?SiteBackupConfigProviderInterface $settings = null,
     ) {
         $this->extractLimits = [
             'max_bytes'   => (int) ($extractLimits['max_bytes'] ?? self::DEFAULT_EXTRACT_LIMITS['max_bytes']),
@@ -278,7 +280,7 @@ final class BackupArchiver
 
         $this->ensurePrivateDirectory($this->storageDir);
         $workRoot = $this->workRoot();
-        $this->removeStaleWorkDirectories(max(3600, 4 * $this->processTimeoutSeconds));
+        $this->removeStaleWorkDirectories(max(3600, 4 * $this->timeout()));
         $this->preflight($workRoot);
 
         $format   = $options->format;
@@ -375,7 +377,16 @@ final class BackupArchiver
                 default                                => 'files',
             };
             if ($hasDump && $options->recordTableStats && $this->statsCollector instanceof TableStatsCollector) {
-                $meta['table_stats'] = self::expectedTableStats($this->statsCollector->collect(), $options->tableRuleValues());
+                try {
+                    $meta['table_stats'] = self::expectedTableStats($this->statsCollector->collect(), $options->tableRuleValues());
+                } catch (DumpFailedException $e) {
+                    // 1.40 (ZFF-v-I4): a table held by a long transaction or a DDL keeps the dump; only the
+                    // statistics (needed by the drill) are dropped, with a warning. Any other failure still fails.
+                    if ($e->getCode() !== TableStatsCollector::LOCK_WAIT_TIMEOUT_CODE) {
+                        throw $e;
+                    }
+                    $warnings[] = $e->getMessage() . ' The backup was kept without table statistics (the restore drill cannot check it).';
+                }
             }
             if ($skipped > 0) {
                 $warnings[] = sprintf('%d secret path(s) skipped (secrets floor / backup.forbidden_paths).', $skipped);
@@ -925,7 +936,7 @@ final class BackupArchiver
         }
 
         $names = new Process([$this->tarBinary, '-tzf', $archive]);
-        ProcessDeadline::run($names, $this->processTimeoutSeconds);
+        ProcessDeadline::run($names, $this->timeout());
         foreach (explode("\n", trim($names->getOutput())) as $name) {
             $name = (string) preg_replace('#^(\./)+#', '', $name);
             if ($name === '' || $name === '.') {
@@ -1933,10 +1944,10 @@ final class BackupArchiver
 
         try {
             // @igor-ignore - Service coordinates I/O or request-scoped work; not unsafe worker singleton state.
-            ProcessDeadline::run($process, $this->processTimeoutSeconds, $tick);
+            ProcessDeadline::run($process, $this->timeout(), $tick);
         } catch (ProcessTimedOutException) {
             // Not chained: Symfony's message embeds the command line, which may carry credentials.
-            throw new DumpFailedException(sprintf('Database dump timed out after %d seconds (process_timeout).', $this->processTimeoutSeconds));
+            throw new DumpFailedException(sprintf('Database dump timed out after %d seconds (process_timeout).', $this->timeout()));
         }
         if (!$process->isSuccessful()) {
             throw new DumpFailedException('Database dump failed: ' . mb_substr(SecretRedactor::redact($process->getErrorOutput()), 0, 500));
@@ -1985,8 +1996,9 @@ final class BackupArchiver
         $this->filesystem->chmod($target, 0o600);
 
         $process = new Process([$this->tarBinary, '-cf', '-', '-C', $payloadDir, '.']);
-        $process->setTimeout((float) $this->processTimeoutSeconds);
-        $process->setIdleTimeout((float) $this->processTimeoutSeconds);
+        $timeout = (float) $this->timeout();
+        $process->setTimeout($timeout);
+        $process->setIdleTimeout($timeout);
         $deflate = $this->deflateContext($level);
 
         try {
@@ -2327,7 +2339,7 @@ final class BackupArchiver
         $this->assertSafeTar($archive, $heartbeat);
 
         $process = new Process([$this->tarBinary, '-xzf', $archive, '-C', $destination]);
-        ProcessDeadline::run($process, $this->processTimeoutSeconds, $heartbeat);
+        ProcessDeadline::run($process, $this->timeout(), $heartbeat);
         if (!$process->isSuccessful()) {
             throw new RuntimeException('tar extract failed: ' . $process->getErrorOutput());
         }
@@ -2398,7 +2410,7 @@ final class BackupArchiver
         $this->assertWithinLimits($this->decompressedSize($archive, $heartbeat), (int) @filesize($archive));
 
         $names = new Process([$this->tarBinary, '-tzf', $archive]);
-        ProcessDeadline::run($names, $this->processTimeoutSeconds, $heartbeat);
+        ProcessDeadline::run($names, $this->timeout(), $heartbeat);
         foreach (explode("\n", trim($names->getOutput())) as $name) {
             $name = rtrim((string) preg_replace('#^(\./)+#', '', $name), '/');
             if ($name === '' || $name === '.') {
@@ -2437,7 +2449,7 @@ final class BackupArchiver
         };
 
         try {
-            ProcessDeadline::run($process, $this->processTimeoutSeconds, static function () use ($process, $heartbeat, $drain): void {
+            ProcessDeadline::run($process, $this->timeout(), static function () use ($process, $heartbeat, $drain): void {
                 if ($heartbeat !== null) {
                     $heartbeat();
                 }
@@ -2510,5 +2522,13 @@ final class BackupArchiver
         } catch (OutOfBoundsException) {
             return 'unknown';
         }
+    }
+
+    /**
+     * 1.40 (REQ-RUNTIME-004): the runtime `process_timeout` when the settings port is wired, else the constructor value.
+     */
+    private function timeout(): int
+    {
+        return $this->settings?->current()->processTimeout() ?? $this->processTimeoutSeconds;
     }
 }

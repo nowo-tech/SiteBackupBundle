@@ -6,16 +6,25 @@ namespace Nowo\SiteBackupBundle\Database;
 
 use InvalidArgumentException;
 
+use function filter_var;
 use function in_array;
+use function inet_pton;
 use function is_string;
+use function parse_url;
 use function preg_match;
 use function rtrim;
 use function sprintf;
+use function str_contains;
 use function str_ends_with;
+use function str_repeat;
 use function str_starts_with;
 use function strtolower;
 use function substr;
 use function trim;
+
+use const FILTER_FLAG_IPV6;
+use const FILTER_VALIDATE_IP;
+use const PHP_URL_PATH;
 
 /**
  * Runtime choice between a dedicated account URL and the default one (1.39+).
@@ -29,6 +38,8 @@ use function trim;
  * whatever the database, query parameters, percent-encoding or default port. Loopback aliases (`localhost`,
  * `127.0.0.0/8`, `::1`) and a Unix socket are one local endpoint: a pair of them counts as the same server. Different
  * names of one remote server (a service name and its IP) cannot be told apart: give the dedicated account its own user.
+ * 1.40 (ZFF-v-I1): `0.0.0.0` and every IPv6 spelling of the loopback (`0::1`, `::ffff:127.0.0.1`, …, compared as
+ * binary addresses) are local too.
  *
  * Pure: no I/O, no state.
  */
@@ -81,6 +92,12 @@ final class DedicatedAccountUrl
         }
         if (AccountFallback::refusal($value) !== null) {
             return '(not configured)';
+        }
+        // ZFF-v-I2: an unencoded "/" in the password moves the rest of the user info into the path ("mysql://app:12345/x@db/app"
+        // parses as host "app", port 12345): never describe such a URL, the "port" would be part of the password.
+        $path = parse_url($value, PHP_URL_PATH);
+        if (is_string($path) && str_contains($path, '@')) {
+            return '(not a valid MySQL / MariaDB URL)';
         }
 
         try {
@@ -136,8 +153,24 @@ final class DedicatedAccountUrl
 
     private static function isLoopback(string $host): bool
     {
-        return in_array($host, ['localhost', '::1', '0:0:0:0:0:0:0:1'], true)
-            || preg_match('/^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/', $host) === 1;
+        if (in_array($host, ['localhost', '0.0.0.0'], true) || preg_match('/^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/', $host) === 1) {
+            return true;
+        }
+        if (filter_var($host, FILTER_VALIDATE_IP, FILTER_FLAG_IPV6) === false) {
+            return false;
+        }
+        $binary = (string) inet_pton($host);
+        // ::1, or an IPv4-mapped (::ffff:127.x.x.x) / IPv4-compatible (::127.x.x.x, ::0.0.0.0) local address.
+        if ($binary === (string) inet_pton('::1')) {
+            return true;
+        }
+        $prefix = substr($binary, 0, 12);
+        if ($prefix !== str_repeat("\0", 10) . "\xff\xff" && $prefix !== str_repeat("\0", 12)) {
+            return false;
+        }
+        $ipv4 = substr($binary, 12);
+
+        return $ipv4[0] === "\x7f" || $ipv4 === "\0\0\0\0";
     }
 
     private static function nonEmpty(mixed $value): ?string

@@ -70,6 +70,11 @@ use Nowo\SiteBackupBundle\Security\StaticActorResolver;
 use Nowo\SiteBackupBundle\Security\ThrottledSiteBackupAccessGate;
 use Nowo\SiteBackupBundle\Service\SiteBackupManager;
 use Nowo\SiteBackupBundle\Service\SiteBackupManagerInterface;
+use Nowo\SiteBackupBundle\Settings\ConfiguredSiteBackupConfigProvider;
+use Nowo\SiteBackupBundle\Settings\InstanceSettingsSiteBackupConfigProvider;
+use Nowo\SiteBackupBundle\Settings\SiteBackupConfig;
+use Nowo\SiteBackupBundle\Settings\SiteBackupConfigProviderInterface;
+use Nowo\SiteBackupBundle\Settings\SiteBackupSettingsSection;
 use Nowo\SiteBackupBundle\Setup\AdminAccountProvisionerInterface;
 use Nowo\SiteBackupBundle\Setup\AdminUserProvisionerInterface;
 use Nowo\SiteBackupBundle\Setup\ColdStart\MemoizedSchemaExistenceChecker;
@@ -110,6 +115,7 @@ use Nowo\SiteBackupBundle\View\SetupTokenGate;
 use Nowo\SiteBackupBundle\View\SiteBackupView;
 use Nowo\SiteBackupBundle\Worker\WorkerRestartSignal;
 use Psr\Clock\ClockInterface;
+use Psr\Log\LoggerInterface;
 use Symfony\Component\Config\Definition\Exception\InvalidConfigurationException;
 use Symfony\Component\Config\FileLocator;
 use Symfony\Component\DependencyInjection\Argument\TaggedIteratorArgument;
@@ -149,6 +155,9 @@ final class SiteBackupExtension extends Extension implements PrependExtensionInt
 
     /** 1.37+: the setup wizard lock (a {@see BackupOperationLock} on key {@see BackupOperationLock::SETUP_KEY}). */
     public const SETUP_LOCK_ID = 'nowo_site_backup.setup_lock';
+
+    /** 1.40 (ZFJ-I3): the `site_backup` channel logger of the account fallback notices. */
+    public const CHANNEL_LOGGER_ID = 'nowo_site_backup.channel_logger';
 
     /** kernel.request priority of the setup gate with setup.gate guests_and_admins: after the firewall (8), v1.31. */
     public const SETUP_GATE_AFTER_FIREWALL_PRIORITY = 7;
@@ -352,6 +361,12 @@ final class SiteBackupExtension extends Extension implements PrependExtensionInt
             throw new LogicException('NowoSiteBackupBundle panel requires symfony/security-bundle when security.allow_unauthenticated is false.');
         }
 
+        $this->registerConfigProvider($container, $config);
+        // ZFJ-I3: the account fallback notices go to the site_backup channel (MonologBundle swaps the tagged `logger`).
+        $container->register(self::CHANNEL_LOGGER_ID, LoggerInterface::class)
+            ->setFactory([AccountFallback::class, 'channelLogger'])
+            ->setArguments([new Reference('logger', ContainerBuilder::NULL_ON_INVALID_REFERENCE)])
+            ->addTag('monolog.logger', ['channel' => 'site_backup']);
         $this->configureStorage($container, $config);
         $this->configureBackupEngine($container, $config);
         $this->configureArchiver($container, $config);
@@ -380,6 +395,74 @@ final class SiteBackupExtension extends Extension implements PrependExtensionInt
     }
 
     /**
+     * 1.40 (REQ-RUNTIME-004): the runtime settings port. The default provider reads the bundle configuration (raw
+     * values, env placeholders resolved at runtime); with `runtime_settings.source: instance_settings` the Instance
+     * Settings provider and its `site_backup` section are registered on top of it. The alias is set here, so a host
+     * alias in its own services wins (rule 4).
+     *
+     * @param array<string, mixed> $config
+     *
+     * @throws InvalidConfigurationException when instance_settings is selected without NowoInstanceSettingsBundle
+     */
+    private function registerConfigProvider(ContainerBuilder $container, array $config): void
+    {
+        $backup = $config['backup'];
+        $container->setDefinition(ConfiguredSiteBackupConfigProvider::class, new Definition(ConfiguredSiteBackupConfigProvider::class, [
+            '$processTimeout'       => $config['process_timeout'],
+            '$retentionKeepLast'    => $backup['retention']['keep_last'],
+            '$retentionMaxAgeDays'  => $backup['retention']['max_age_days'],
+            '$recordTableStats'     => $backup['drill']['record_table_stats'],
+            '$statsLockWaitTimeout' => $backup['drill']['stats_lock_wait_timeout'],
+        ]));
+
+        $default = ConfiguredSiteBackupConfigProvider::class;
+        if (($config['runtime_settings']['source'] ?? 'config') === 'instance_settings') {
+            if (!$this->hasInstanceSettings($container)) {
+                throw new InvalidConfigurationException('nowo_site_backup.runtime_settings.source is "instance_settings", but NowoInstanceSettingsBundle is not registered. Install nowo-tech/instance-settings-bundle and enable it, or use source "config".');
+            }
+            $container->setDefinition(InstanceSettingsSiteBackupConfigProvider::class, (new Definition(InstanceSettingsSiteBackupConfigProvider::class, [
+                new Reference('Nowo\\InstanceSettingsBundle\\Settings\\InstanceSettingsInterface'),
+                new Reference(ConfiguredSiteBackupConfigProvider::class),
+                new Reference('logger', ContainerBuilder::NULL_ON_INVALID_REFERENCE),
+            ]))->addTag('monolog.logger', ['channel' => 'site_backup']));
+            $container->setDefinition(SiteBackupSettingsSection::class, (new Definition(SiteBackupSettingsSection::class))
+                ->addTag('nowo_instance_settings.section'));
+            $default = InstanceSettingsSiteBackupConfigProvider::class;
+        }
+
+        $container->setAlias(SiteBackupConfigProviderInterface::class, $default)->setPublic(true);
+    }
+
+    /**
+     * NowoInstanceSettingsBundle is registered (or its extension is loaded).
+     */
+    private function hasInstanceSettings(ContainerBuilder $container): bool
+    {
+        $bundles = $container->hasParameter('kernel.bundles') ? $container->getParameter('kernel.bundles') : [];
+
+        return (is_array($bundles) && isset($bundles['NowoInstanceSettingsBundle'])) || $container->hasExtension('nowo_instance_settings');
+    }
+
+    private function settingsReference(): Reference
+    {
+        return new Reference(SiteBackupConfigProviderInterface::class);
+    }
+
+    /**
+     * Operation / setup lock TTL: 4 × process_timeout + 300 s; an env placeholder is resolved at runtime (1.40).
+     */
+    private function lockTtl(ContainerBuilder $container, mixed $processTimeout): Definition|float
+    {
+        if (!$this->isRuntimeValue($container, $processTimeout)) {
+            return (float) (4 * (int) $processTimeout + 300);
+        }
+
+        return (new Definition('float'))
+            ->setFactory([SiteBackupConfig::class, 'lockTtl'])
+            ->setArguments([$processTimeout]);
+    }
+
+    /**
      * @param array<string, mixed> $config
      */
     private function configureTimeLimit(ContainerBuilder $container, array $config): void
@@ -405,11 +488,15 @@ final class SiteBackupExtension extends Extension implements PrependExtensionInt
 
         $seconds = $config['bump_time_limit_seconds'] ?? null;
 
-        $container->register(LongRequestTimeLimitSubscriber::class, LongRequestTimeLimitSubscriber::class)
+        $definition = $container->register(LongRequestTimeLimitSubscriber::class, LongRequestTimeLimitSubscriber::class)
             ->setArgument('$pathPrefixes', $prefixes)
             ->setArgument('$seconds', is_int($seconds) ? $seconds : (int) $config['process_timeout'])
             // REQ-SF-003: #[AsEventListener(kernel.request, priority 512)] on the class.
             ->setAutoconfigured(true);
+        if (!is_int($seconds)) {
+            // 1.40: without bump_time_limit_seconds the limit follows the runtime process_timeout (REQ-RUNTIME-004).
+            $definition->setArgument('$settings', $this->settingsReference());
+        }
     }
 
     /**
@@ -465,6 +552,7 @@ final class SiteBackupExtension extends Extension implements PrependExtensionInt
         $container->getDefinition(DatabaseDumpCommand::class)
             ->setArgument('$databaseUrl', '%env(default::DATABASE_URL)%')
             ->setArgument('$timeoutSeconds', (int) $config['process_timeout'])
+            ->setArgument('$settings', $this->settingsReference())
             ->setArgument('$requiredTables', array_values($database['required_tables']))
             ->setArgument('$migrationsTable', (string) $database['migrations_table'])
             ->setArgument('$clientBinary', (string) $database['client_binary']);
@@ -508,7 +596,8 @@ final class SiteBackupExtension extends Extension implements PrependExtensionInt
             ->setArgument('$databaseUrl', $url)
             ->setArgument('$clientBinary', (string) $database['client_binary'])
             ->setArgument('$skipSslVerifyServerCert', $skipSsl)
-            ->setArgument('$timeoutSeconds', $timeout);
+            ->setArgument('$timeoutSeconds', $timeout)
+            ->setArgument('$settings', $this->settingsReference());
         if (!$container->hasAlias(SchemaInspectorInterface::class) && !$container->hasDefinition(SchemaInspectorInterface::class)) {
             $container->setAlias(SchemaInspectorInterface::class, MysqlClientSchemaInspector::class)->setPublic(false);
         }
@@ -518,7 +607,8 @@ final class SiteBackupExtension extends Extension implements PrependExtensionInt
             ->setArgument('$clientBinary', (string) $database['client_binary'])
             ->setArgument('$skipSslVerifyServerCert', $skipSsl)
             ->setArgument('$timeoutSeconds', $timeout)
-            ->setArgument('$operationLock', new Reference(BackupOperationLock::class));
+            ->setArgument('$operationLock', new Reference(BackupOperationLock::class))
+            ->setArgument('$settings', $this->settingsReference());
 
         if ($database['dumper'] === 'builtin') {
             BuiltinMysqlDumper::assertExtraOptions(array_values($database['extra_options']));
@@ -531,7 +621,8 @@ final class SiteBackupExtension extends Extension implements PrependExtensionInt
                 ->setArgument('$schemaInspector', new Reference(SchemaInspectorInterface::class))
                 ->setArgument('$requiredTables', array_values($database['required_tables']))
                 ->setArgument('$migrationsTable', (string) $database['migrations_table'])
-                ->setArgument('$binlogDatabaseUrl', $this->accountUrl($container, $database, AccountFallback::BINLOG));
+                ->setArgument('$binlogDatabaseUrl', $this->accountUrl($container, $database, AccountFallback::BINLOG))
+                ->setArgument('$settings', $this->settingsReference());
         }
 
         $age = $backup['encryption']['age'];
@@ -542,6 +633,7 @@ final class SiteBackupExtension extends Extension implements PrependExtensionInt
             ->setArgument('$plugin', $age['plugin'])
             ->setArgument('$timeoutSeconds', $timeout)
             ->setArgument('$logger', new Reference('logger', ContainerBuilder::IGNORE_ON_INVALID_REFERENCE))
+            ->setArgument('$settings', $this->settingsReference())
             ->addTag('monolog.logger', ['channel' => 'site_backup']);
         $container->setAlias(ArchiveEncryptorInterface::class, AgeBinaryEncryptor::class)->setPublic(false);
 
@@ -558,17 +650,18 @@ final class SiteBackupExtension extends Extension implements PrependExtensionInt
             ->setArgument('$clientBinary', (string) $database['client_binary'])
             ->setArgument('$skipSslVerifyServerCert', $skipSsl)
             ->setArgument('$timeoutSeconds', $timeout)
-            ->setArgument('$lockWaitTimeoutSeconds', $statsLockWait);
+            ->setArgument('$lockWaitTimeoutSeconds', $statsLockWait)
+            ->setArgument('$settings', $this->settingsReference());
 
         // 1.39+: backup.drill.database_url is resolved at runtime (an env placeholder is non-empty at compile time):
         // empty or unset = the live clients and no restricted account, as without the setting.
         $drillUrl = $backup['drill']['database_url'];
         $container->register('nowo_site_backup.drill.importer', DumpImporter::class)
             ->setFactory([DrillAccount::class, 'importer'])
-            ->setArguments([$drillUrl, $url, new Reference(DumpImporter::class), (string) $database['client_binary'], $skipSsl, $timeout]);
+            ->setArguments([$drillUrl, $url, new Reference(DumpImporter::class), (string) $database['client_binary'], $skipSsl, $timeout, $this->settingsReference()]);
         $container->register('nowo_site_backup.drill.stats', TableStatsCollector::class)
             ->setFactory([DrillAccount::class, 'collector'])
-            ->setArguments([$drillUrl, $url, new Reference(TableStatsCollector::class), (string) $database['client_binary'], $skipSsl, $timeout, $statsLockWait]);
+            ->setArguments([$drillUrl, $url, new Reference(TableStatsCollector::class), (string) $database['client_binary'], $skipSsl, $timeout, $statsLockWait, $this->settingsReference()]);
 
         $container->register(RestoreDrill::class, RestoreDrill::class)
             ->setArgument('$archiver', new Reference(BackupArchiver::class))
@@ -599,7 +692,7 @@ final class SiteBackupExtension extends Extension implements PrependExtensionInt
             ->setArgument('$lockDirectory', $backup['storage_dir'])
             ->setArgument('$lockFactory', new Reference('lock.factory', ContainerBuilder::IGNORE_ON_INVALID_REFERENCE))
             ->setArgument('$key', (string) $backup['lock']['key'])
-            ->setArgument('$ttlSeconds', (float) (4 * $timeout + 300))
+            ->setArgument('$ttlSeconds', $this->lockTtl($container, $config['process_timeout']))
             ->setArgument('$logger', new Reference('logger', ContainerBuilder::IGNORE_ON_INVALID_REFERENCE))
             ->addTag('monolog.logger', ['channel' => 'site_backup']);
 
@@ -608,7 +701,7 @@ final class SiteBackupExtension extends Extension implements PrependExtensionInt
             ->setArgument('$lockDirectory', $backup['storage_dir'])
             ->setArgument('$lockFactory', new Reference('lock.factory', ContainerBuilder::IGNORE_ON_INVALID_REFERENCE))
             ->setArgument('$key', $backup['lock']['key'] . '.setup')
-            ->setArgument('$ttlSeconds', (float) (4 * $timeout + 300))
+            ->setArgument('$ttlSeconds', $this->lockTtl($container, $config['process_timeout']))
             ->setArgument('$fileName', '.setup.lock')
             ->setArgument('$logger', new Reference('logger', ContainerBuilder::IGNORE_ON_INVALID_REFERENCE))
             ->setArgument('$retryAfterSeconds', 30)
@@ -688,7 +781,30 @@ final class SiteBackupExtension extends Extension implements PrependExtensionInt
 
         return (new Definition('string'))
             ->setFactory([AccountFallback::class, 'resolve'])
-            ->setArguments([$dedicated, $url, $fallback, $account, new Reference('logger', ContainerBuilder::IGNORE_ON_INVALID_REFERENCE)]);
+            ->setArguments([$dedicated, $url, $fallback, $account, new Reference(self::CHANNEL_LOGGER_ID)]);
+    }
+
+    /**
+     * How the capture (binlog) or chain restore account is chosen (1.40, ZFJ-I1 / ZFJ-I2): AccountFallback::SOURCE_*,
+     * decided now for literals, at runtime (factory) for env placeholders.
+     *
+     * @param array<string, mixed> $database backup.database
+     * @param AccountFallback::BINLOG|AccountFallback::RESTORE $account
+     */
+    private function accountSource(ContainerBuilder $container, array $database, string $account): Definition|string
+    {
+        $dedicated = $database[$account . '_url'];
+        $fallback  = $database[$account . '_fallback_to_database_url'];
+        if ($dedicated === null || $dedicated === '') {
+            return AccountFallback::SOURCE_UNSET;
+        }
+        if (!$this->isRuntimeValue($container, $dedicated) && !$this->isRuntimeValue($container, $fallback)) {
+            return AccountFallback::source($dedicated, $fallback);
+        }
+
+        return (new Definition('string'))
+            ->setFactory([AccountFallback::class, 'source'])
+            ->setArguments([$dedicated, $fallback]);
     }
 
     public function getAlias(): string
@@ -721,12 +837,14 @@ final class SiteBackupExtension extends Extension implements PrependExtensionInt
             ->setArgument('$clientBinary', (string) $database['client_binary'])
             ->setArgument('$timeoutSeconds', $timeout)
             ->setArgument('$workDir', $workDir)
-            ->setArgument('$tlsOptions', $tls);
+            ->setArgument('$tlsOptions', $tls)
+            ->setArgument('$settings', $this->settingsReference());
         $container->setAlias(BinlogServerInterface::class, MysqlClientBinlogServer::class)->setPublic(false);
 
         $container->register(MysqlBinlogTool::class, MysqlBinlogTool::class)
             ->setArgument('$binary', (string) $database['mysqlbinlog_binary'])
-            ->setArgument('$timeoutSeconds', $timeout);
+            ->setArgument('$timeoutSeconds', $timeout)
+            ->setArgument('$settings', $this->settingsReference());
 
         $container->register(BinlogCapture::class, BinlogCapture::class)
             ->setArgument('$server', new Reference(BinlogServerInterface::class))
@@ -735,7 +853,10 @@ final class SiteBackupExtension extends Extension implements PrependExtensionInt
             ->setArgument('$workDir', $workDir)
             ->setArgument('$clock', new Reference(ClockInterface::class, ContainerBuilder::IGNORE_ON_INVALID_REFERENCE))
             ->setArgument('$mode', (string) $database['binlog_capture'])
-            ->setArgument('$tlsOptions', $tls);
+            ->setArgument('$tlsOptions', $tls)
+            ->setArgument('$accountSource', $this->accountSource($container, $database, AccountFallback::BINLOG))
+            ->setArgument('$logger', new Reference('logger', ContainerBuilder::IGNORE_ON_INVALID_REFERENCE))
+            ->addTag('monolog.logger', ['channel' => 'site_backup']);
         $container->setAlias(BinlogCaptureInterface::class, BinlogCapture::class)->setPublic(false);
 
         $container->register(BinlogPrerequisites::class, BinlogPrerequisites::class)
@@ -756,7 +877,10 @@ final class SiteBackupExtension extends Extension implements PrependExtensionInt
             $container->getDefinition(BinlogCheckCommand::class)
                 ->setArgument('$binlogAccountUrl', $binlogUrl)
                 ->setArgument('$restoreAccountUrl', $restoreUrl)
-                ->setArgument('$liveUrl', $url);
+                ->setArgument('$liveUrl', $url)
+                // ZFJ-I2: three distinct labels (not set / opt-in fallback / a URL naming the app account).
+                ->setArgument('$binlogAccountSource', $this->accountSource($container, $database, AccountFallback::BINLOG))
+                ->setArgument('$restoreAccountSource', $this->accountSource($container, $database, AccountFallback::RESTORE));
         }
 
         $container->register(BinlogReplayer::class, BinlogReplayer::class)
@@ -765,14 +889,16 @@ final class SiteBackupExtension extends Extension implements PrependExtensionInt
             ->setArgument('$tool', new Reference(MysqlBinlogTool::class))
             ->setArgument('$clientBinary', (string) $database['client_binary'])
             ->setArgument('$timeoutSeconds', $timeout)
-            ->setArgument('$workDir', $workDir);
+            ->setArgument('$workDir', $workDir)
+            ->setArgument('$settings', $this->settingsReference());
 
         // The chain restore holds the operation lock itself: its importer must not take it again.
         $container->register('nowo_site_backup.chain.importer', DumpImporter::class)
             ->setArgument('$databaseUrl', $restoreUrl)
             ->setArgument('$clientBinary', (string) $database['client_binary'])
             ->setArgument('$skipSslVerifyServerCert', (bool) $database['skip_ssl_verify_server_cert'])
-            ->setArgument('$timeoutSeconds', $timeout);
+            ->setArgument('$timeoutSeconds', $timeout)
+            ->setArgument('$settings', $this->settingsReference());
 
         $container->register(RestorePathGuard::class, RestorePathGuard::class)
             ->setFactory([RestorePathGuard::class, 'fromArchiver'])
@@ -784,7 +910,10 @@ final class SiteBackupExtension extends Extension implements PrependExtensionInt
             ->setArgument('$projectDir', '%kernel.project_dir%')
             ->setArgument('$importer', new Reference('nowo_site_backup.chain.importer'))
             ->setArgument('$replayer', new Reference(BinlogReplayer::class))
-            ->setArgument('$workerRestartSignal', new Reference(WorkerRestartSignal::class));
+            ->setArgument('$workerRestartSignal', new Reference(WorkerRestartSignal::class))
+            ->setArgument('$accountSource', $this->accountSource($container, $database, AccountFallback::RESTORE))
+            ->setArgument('$logger', new Reference('logger', ContainerBuilder::IGNORE_ON_INVALID_REFERENCE))
+            ->addTag('monolog.logger', ['channel' => 'site_backup']);
     }
 
     /**
@@ -834,7 +963,8 @@ final class SiteBackupExtension extends Extension implements PrependExtensionInt
             ->setArgument('$binlogCapture', $backup['database']['dumper'] === 'builtin' ? new Reference(BinlogCaptureInterface::class) : null)
             ->setArgument('$binlogServer', $backup['database']['dumper'] === 'builtin' ? new Reference(BinlogServerInterface::class) : null)
 
-            ->setArgument('$extractLimits', $backup['extract_limits']);
+            ->setArgument('$extractLimits', $backup['extract_limits'])
+            ->setArgument('$settings', $this->settingsReference());
     }
 
     /**
@@ -876,7 +1006,7 @@ final class SiteBackupExtension extends Extension implements PrependExtensionInt
             ->setArgument('$triggerSetupAfterRestore', (bool) ($setup['trigger_after_restore'] ?? true))
             ->setArgument('$postRestoreSetupProfile', (string) ($setup['post_restore_profile'] ?? 'post_restore'))
             ->setArgument('$workerRestartSignal', new Reference(WorkerRestartSignal::class))
-            ->setArgument('$staleAfterSeconds', $this->restoreStaleAfterSeconds($config))
+            ->setArgument('$staleAfterSeconds', $this->restoreStaleAfterSeconds($container, $config))
             // REQ-DI-001: framework `clock` service when available (union type: not autowired), else the system clock.
             ->setArgument('$clock', new Reference(ClockInterface::class, ContainerBuilder::IGNORE_ON_INVALID_REFERENCE));
     }
@@ -884,11 +1014,17 @@ final class SiteBackupExtension extends Extension implements PrependExtensionInt
     /**
      * @param array<string, mixed> $config
      */
-    private function restoreStaleAfterSeconds(array $config): int
+    private function restoreStaleAfterSeconds(ContainerBuilder $container, array $config): Definition|int
     {
         $configured = $config['restore']['stale_after_seconds'] ?? null;
         if (is_int($configured)) {
             return $configured;
+        }
+        // 1.40 (REQ-RUNTIME-004 rule 3): an env placeholder is resolved at runtime, not cast to 0 here.
+        if ($this->isRuntimeValue($container, $configured) || $this->isRuntimeValue($container, $config['process_timeout'])) {
+            return (new Definition('int'))
+                ->setFactory([SiteBackupConfig::class, 'staleAfterSeconds'])
+                ->setArguments([$configured, $config['process_timeout']]);
         }
 
         return 2 * (int) $config['process_timeout'];
@@ -1086,7 +1222,8 @@ final class SiteBackupExtension extends Extension implements PrependExtensionInt
             ->setArgument('$defaultFormat', ArchiveFormat::from((string) $backup['default_format']))
             ->setArgument('$defaultCompressionLevel', (int) $backup['compression_level'])
             ->setArgument('$chainRestorer', new Reference(ChainRestorer::class))
-            ->setArgument('$defaultRecordTableStats', (bool) $backup['drill']['record_table_stats']);
+            ->setArgument('$defaultRecordTableStats', (bool) $backup['drill']['record_table_stats'])
+            ->setArgument('$settings', $this->settingsReference());
         $container->setAlias(IncrementalBackupManagerInterface::class, SiteBackupManager::class)->setPublic(false);
     }
 
@@ -1329,7 +1466,8 @@ final class SiteBackupExtension extends Extension implements PrependExtensionInt
         $container->getDefinition(ConsoleProcessRunner::class)
             ->setArgument('$projectDir', '%kernel.project_dir%')
             ->setArgument('$phpBinary', $setup['php_binary'])
-            ->setArgument('$timeoutSeconds', (int) $config['process_timeout']);
+            ->setArgument('$timeoutSeconds', (int) $config['process_timeout'])
+            ->setArgument('$settings', $this->settingsReference());
 
         // The service may implement either port (1.35+: AdminAccountProvisionerInterface, or the deprecated one);
         // PortAliasValidityPass removes the alias of the port it does not implement (1.35.2+).

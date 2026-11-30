@@ -24,7 +24,9 @@ use function trim;
  * 1.39+ (ZFF-L2): also shows the effective account (user@host, never the password) of captures (binlog_url) and chain
  * restores (restore_url). 1.39.1: an env value that resolves empty, blank or unset is refused unless the matching
  * backup.database.*_fallback_to_database_url flag is on; the row says "refused: not configured" or
- * "fallback: app account (user@host:port)", so a lost env var does not go unnoticed.
+ * "fallback: app account (user@host:port)", so a lost env var does not go unnoticed. 1.40 (ZFJ-I2): with the account
+ * source, the app account is labelled by why it is used: no dedicated URL set, the opt-in fallback, or a dedicated URL
+ * that names the app account.
  */
 #[AsCommand(name: 'nowo:site-backup:binlog-check', description: 'Check the MySQL prerequisites of binary log incremental backups')]
 final class BinlogCheckCommand extends Command
@@ -35,12 +37,17 @@ final class BinlogCheckCommand extends Command
      * @param string|null $restoreAccountUrl resolved backup.database.restore_url (the fallback or the refusal included);
      *                                       null or blank = the account of $liveUrl
      * @param string|null $liveUrl backup.database.url; null = no account rows
+     * @param string|null $binlogAccountSource 1.40: how the capture account was chosen (AccountFallback::SOURCE_*);
+     *                                         null = the 1.39.1 labels
+     * @param string|null $restoreAccountSource 1.40: the same for the chain restore account
      */
     public function __construct(
         private readonly BinlogPrerequisitesInterface $prerequisites,
         private readonly ?string $binlogAccountUrl = null,
         private readonly ?string $restoreAccountUrl = null,
         private readonly ?string $liveUrl = null,
+        private readonly ?string $binlogAccountSource = null,
+        private readonly ?string $restoreAccountSource = null,
     ) {
         parent::__construct();
     }
@@ -54,8 +61,8 @@ final class BinlogCheckCommand extends Command
             $rows[] = [$check->name, strtoupper($check->status), $check->detail];
         }
         if ($this->liveUrl !== null) {
-            $rows[] = ['account (captures)', ...$this->account($this->binlogAccountUrl, AccountFallback::BINLOG)];
-            $rows[] = ['account (chain restores)', ...$this->account($this->restoreAccountUrl, AccountFallback::RESTORE)];
+            $rows[] = ['account (captures)', ...$this->account($this->binlogAccountUrl, AccountFallback::BINLOG, $this->binlogAccountSource)];
+            $rows[] = ['account (chain restores)', ...$this->account($this->restoreAccountUrl, AccountFallback::RESTORE, $this->restoreAccountSource)];
         }
         $io->table(['Check', 'Status', 'Detail'], $rows);
 
@@ -72,7 +79,7 @@ final class BinlogCheckCommand extends Command
     /**
      * @return array{string, string} status and detail
      */
-    private function account(?string $url, string $account): array
+    private function account(?string $url, string $account, ?string $source): array
     {
         if (AccountFallback::refusal($url) !== null) {
             return ['WARN', sprintf('refused: not configured (set backup.database.%1$s_url or enable backup.database.%1$s_fallback_to_database_url)', $account)];
@@ -82,6 +89,12 @@ final class BinlogCheckCommand extends Command
             return ['INFO', sprintf('%s (backup.database.%s_url)', DedicatedAccountUrl::describe($effective), $account)];
         }
 
-        return ['INFO', sprintf('fallback: app account (%s)', DedicatedAccountUrl::describe($effective))];
+        // ZFJ-I2: say why the app account is used (1.40); without the source, the 1.39.1 label.
+        return ['INFO', match ($source) {
+            AccountFallback::SOURCE_UNSET     => sprintf('app account, no dedicated URL: backup.database.%s_url is not set (%s)', $account, DedicatedAccountUrl::describe($effective)),
+            AccountFallback::SOURCE_FALLBACK  => sprintf('fallback: app account, backup.database.%s_fallback_to_database_url is on (%s)', $account, DedicatedAccountUrl::describe($effective)),
+            AccountFallback::SOURCE_DEDICATED => sprintf('same account as backup.database.url: backup.database.%s_url names the app account (%s)', $account, DedicatedAccountUrl::describe($effective)),
+            default                           => sprintf('fallback: app account (%s)', DedicatedAccountUrl::describe($effective)),
+        }];
     }
 }

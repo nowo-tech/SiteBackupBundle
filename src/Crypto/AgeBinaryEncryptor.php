@@ -9,6 +9,7 @@ use Nowo\SiteBackupBundle\Exception\FormatUnavailableException;
 use Nowo\SiteBackupBundle\Exception\WrongPasswordException;
 use Nowo\SiteBackupBundle\Log\SecretRedactor;
 use Nowo\SiteBackupBundle\Model\ArchivePassword;
+use Nowo\SiteBackupBundle\Settings\SiteBackupConfigProviderInterface;
 use Psr\Log\LoggerInterface;
 use SensitiveParameter;
 use Symfony\Component\Filesystem\Filesystem;
@@ -76,6 +77,7 @@ final class AgeBinaryEncryptor implements ArchiveEncryptorInterface
         private readonly Filesystem $filesystem = new Filesystem(),
         private readonly ?string $plugin = null,
         private readonly ?LoggerInterface $logger = null,
+        private readonly ?SiteBackupConfigProviderInterface $settings = null,
     ) {
         if ($workFactor < 10 || $workFactor > 22 || $maxWorkFactor < $workFactor || $maxWorkFactor > 22) {
             throw new FormatUnavailableException('age work factors must satisfy 10 <= work_factor <= max_work_factor <= 22.');
@@ -173,7 +175,7 @@ final class AgeBinaryEncryptor implements ArchiveEncryptorInterface
         stream_set_blocking($pipes[2], false);
 
         $stderr   = '';
-        $deadline = hrtime(true) + $this->timeoutSeconds * 1_000_000_000;
+        $deadline = hrtime(true) + $this->timeout() * 1_000_000_000;
         $exitCode = -1;
         while (true) {
             $stderr .= (string) stream_get_contents($pipes[2]);
@@ -188,7 +190,7 @@ final class AgeBinaryEncryptor implements ArchiveEncryptorInterface
                 proc_close($process);
                 $this->filesystem->remove($output);
 
-                throw new FormatUnavailableException(sprintf('age timed out after %d seconds (process_timeout).', $this->timeoutSeconds));
+                throw new FormatUnavailableException(sprintf('age timed out after %d seconds (process_timeout).', $this->timeout()));
             }
             if ($tick !== null) {
                 $tick();
@@ -272,5 +274,13 @@ final class AgeBinaryEncryptor implements ArchiveEncryptorInterface
         }
 
         return $beside;
+    }
+
+    /**
+     * 1.40 (REQ-RUNTIME-004): the runtime `process_timeout` when the settings port is wired, else the constructor value.
+     */
+    private function timeout(): int
+    {
+        return $this->settings?->current()->processTimeout() ?? $this->timeoutSeconds;
     }
 }

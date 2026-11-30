@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Nowo\SiteBackupBundle\Setup;
 
 use Nowo\SiteBackupBundle\Process\ProcessDeadline;
+use Nowo\SiteBackupBundle\Settings\SiteBackupConfigProviderInterface;
 use RuntimeException;
 use Symfony\Component\Process\Process;
 
@@ -21,6 +22,7 @@ final class ConsoleProcessRunner
         private readonly string $projectDir,
         private readonly string $phpBinary,
         private readonly int $timeoutSeconds,
+        private readonly ?SiteBackupConfigProviderInterface $settings = null,
     ) {
     }
 
@@ -34,7 +36,7 @@ final class ConsoleProcessRunner
         $command = array_merge([$this->phpBinary, 'bin/console'], $consoleArgs, ['--no-interaction']);
         $process = new Process($command, $this->projectDir);
         // Hard + idle timeout; on expiry the process tree is killed and ProcessTimedOutException is thrown.
-        ProcessDeadline::run($process, $this->timeoutSeconds);
+        ProcessDeadline::run($process, $this->timeout());
 
         return [
             'ok'     => $process->isSuccessful(),
@@ -54,5 +56,13 @@ final class ConsoleProcessRunner
         }
 
         return $result['output'];
+    }
+
+    /**
+     * 1.40 (REQ-RUNTIME-004): the runtime `process_timeout` when the settings port is wired, else the constructor value.
+     */
+    private function timeout(): int
+    {
+        return $this->settings?->current()->processTimeout() ?? $this->timeoutSeconds;
     }
 }

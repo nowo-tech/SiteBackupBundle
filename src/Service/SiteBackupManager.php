@@ -46,6 +46,7 @@ use Nowo\SiteBackupBundle\Restore\RestoreOrchestrator;
 use Nowo\SiteBackupBundle\Retention\RetentionItem;
 use Nowo\SiteBackupBundle\Retention\RetentionPlanner;
 use Nowo\SiteBackupBundle\Retention\RetentionPolicy;
+use Nowo\SiteBackupBundle\Settings\SiteBackupConfigProviderInterface;
 use Nowo\SiteBackupBundle\Storage\BackupHistoryStorageInterface;
 use Psr\Clock\ClockInterface;
 use Psr\EventDispatcher\EventDispatcherInterface;
@@ -89,6 +90,7 @@ final class SiteBackupManager implements SiteBackupManagerInterface, Incremental
         private readonly int $defaultCompressionLevel = 6,
         private readonly ?ChainRestorer $chainRestorer = null,
         private readonly bool $defaultRecordTableStats = false,
+        private readonly ?SiteBackupConfigProviderInterface $settings = null,
     ) {
     }
 
@@ -104,7 +106,7 @@ final class SiteBackupManager implements SiteBackupManagerInterface, Incremental
             compressionLevel: $this->defaultCompressionLevel,
             label: $label,
             createdBy: $createdBy,
-            recordTableStats: $this->defaultRecordTableStats,
+            recordTableStats: $this->settings?->current()->recordTableStats() ?? $this->defaultRecordTableStats,
         );
     }
 
@@ -199,7 +201,8 @@ final class SiteBackupManager implements SiteBackupManagerInterface, Incremental
      */
     private function applyLocalRetention(BackupArtifact $created, ?string $actor): void
     {
-        if (!$this->localRetention instanceof RetentionPolicy || $this->localRetention->isEmpty()) {
+        $policy = $this->retentionPolicy();
+        if (!$policy instanceof RetentionPolicy || $policy->isEmpty()) {
             return;
         }
 
@@ -208,7 +211,7 @@ final class SiteBackupManager implements SiteBackupManagerInterface, Incremental
             $items[] = RetentionItem::fromArtifact($artifact);
         }
 
-        $plan   = RetentionPlanner::plan($items, $this->localRetention, $created->getId(), $this->clock->now());
+        $plan   = RetentionPlanner::plan($items, $policy, $created->getId(), $this->clock->now());
         $chains = false;
         foreach ($items as $item) {
             $chains = $chains || $item->chainId !== null;
@@ -666,5 +669,25 @@ final class SiteBackupManager implements SiteBackupManagerInterface, Incremental
         }
 
         return $context;
+    }
+
+    /**
+     * 1.40 (REQ-RUNTIME-004): the retention of the settings port when it is wired (asked on every backup), else the
+     * constructor policy. An invalid value from the port turns the retention off for this run: nothing is deleted
+     * (fail closed) and a warning names the setting, never its value.
+     */
+    private function retentionPolicy(): ?RetentionPolicy
+    {
+        if (!$this->settings instanceof SiteBackupConfigProviderInterface) {
+            return $this->localRetention;
+        }
+        $config = $this->settings->current();
+        if ($config->retentionInvalid()) {
+            $this->logger->warning('SiteBackup: backup.retention is invalid (keep_last / max_age_days must be integers >= 0); nothing was deleted.');
+
+            return null;
+        }
+
+        return $config->retentionPolicy();
     }
 }

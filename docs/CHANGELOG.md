@@ -87,6 +87,52 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+Target 1.40.0 (minor, no BC break: without a change to your configuration the bundle behaves as 1.39.1).
+
+### Added
+
+- **Runtime settings port (REQ-RUNTIME-004, wave 1).** `Settings\SiteBackupConfigProviderInterface` serves
+  `process_timeout`, `backup.retention.keep_last` / `max_age_days`, `backup.drill.record_table_stats` and
+  `backup.drill.stats_lock_wait_timeout`. The bundle asks it on every use, so a changed value applies to the next
+  subprocess, backup or statistics query without a cache clear or a worker restart. Nothing is memoized across
+  requests.
+  - Default `ConfiguredSiteBackupConfigProvider`: the bundle configuration, as in 1.39.1.
+  - `runtime_settings.source: instance_settings` (new key, default `config`): the `site_backup` section of
+    `nowo-tech/instance-settings-bundle` (^1.25) over the configuration. An empty field keeps the configured value. A
+    store that cannot be read falls back to the configuration and logs a warning with the exception class only.
+  - A host can alias the port to its own provider.
+  - `Settings\SiteBackupConfig` validates every value: timeouts are clamped; an invalid retention fails closed (nothing
+    deleted, a warning names the key, never the value).
+  - `Settings\SiteBackupSettings::settings()` declares every env-style setting (type, default, secret, env-only),
+    matching the new table in [CONFIGURATION](CONFIGURATION.md#runtime-settings-req-runtime-004).
+  - Connection URLs, credentials, the signing key, the password hash, the setup token, security switches and
+    compile-time wiring are env-only: they are not on the port and never come from a database.
+- `nowo:site-backup:binlog-check` labels the app account by why it is used (ZFJ-I2): "app account, no dedicated URL",
+  "fallback: app account, …_fallback_to_database_url is on", or "same account as backup.database.url" (a dedicated URL
+  that names the app account).
+- A one-time `info` line on the `site_backup` channel when a chain restore or a binlog capture runs with the app account
+  because `restore_url` / `binlog_url` is not set (ZFJ-I1).
+
+### Changed
+
+- A table statistics lock timeout (MySQL error 1205) keeps the backup: the dump is kept, `table_stats` is left out and
+  the backup carries a warning (ZFF-v-I4). Before, the whole backup failed after the dump. Any other statistics failure
+  still fails the backup.
+- The `binlog_url` / `restore_url` fallback notice goes to the `site_backup` channel (ZFJ-I3), like the other logs of the
+  bundle.
+- `nowo-tech/instance-settings-bundle` is a dev dependency (with `conflict: <1.25`); this brings `doctrine/dbal` into the
+  bundle's own test suite. A host does not need it unless it opts in.
+
+### Fixed
+
+- `process_timeout`, `backup.drill.stats_lock_wait_timeout` and the retention given as `%env(int:…)%` are resolved at
+  runtime (G3). Before, a compile-time `(int)` cast turned the placeholder into 0, so the timeout was clamped to 30 s and
+  the stale-restore window and lock TTL were wrong.
+- `0.0.0.0` and every IPv6 spelling of the loopback (`0::1`, `::ffff:127.0.0.1`, `::127.0.0.1`) count as the same local
+  server when the drill / binlog / restore accounts are compared (ZFF-v-I1).
+- `DedicatedAccountUrl::describe()` no longer describes a malformed URL whose password holds an unencoded `/`: it could
+  print the numeric start of the password as the "port" (ZFF-v-I2).
+
 ## [1.39.1] - 2026-11-30
 
 ### Security
