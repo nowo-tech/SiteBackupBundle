@@ -24,7 +24,10 @@ use function explode;
 use function fclose;
 use function fgets;
 use function fopen;
+use function fseek;
+use function fstat;
 use function in_array;
+use function max;
 use function mb_substr;
 use function min;
 use function preg_match;
@@ -34,6 +37,7 @@ use function str_contains;
 use function str_replace;
 use function str_starts_with;
 use function stream_copy_to_stream;
+use function stream_get_contents;
 use function strlen;
 use function strtolower;
 use function trim;
@@ -56,6 +60,12 @@ final class BuiltinMysqlDumper
      * 1.39+: says what the dump still holds. Measured on MySQL 9.7.2: the dump is byte-identical with and without the
      * grant; only `CREATE MASKING POLICY` statements (MySQL Enterprise Dynamic Data Masking) can be missing.
      */
+    /**
+     * The permission error of the masking-policy step (ZFF-I1): mysqldump 9.7 without SELECT on
+     * performance_schema.column_masking_policy, in both spellings mysqldump prints.
+     */
+    public const MASKING_ERROR = "/^mysqldump:[ \\t]*Error:[ \\t]*'SELECT command denied to user '[^'\\r\\n]*'@'[^'\\r\\n]*' for table '(?:[A-Za-z0-9_$]+\\.)?column_masking_policy'' when trying to dump masking pol(?:icies|ciies)[ \\t]*\\r?$/mi";
+
     public const MASKING_WARNING = 'mysqldump could not read the column masking policies (MySQL 9.7+: no SELECT on performance_schema.column_masking_policy). The dump is still complete for the data: every table, row, view and trigger is in it. Only the masking policy definitions (CREATE MASKING POLICY, MySQL Enterprise) are left out, so after a restore masked columns are shown unmasked until the policies are re-created. Without the Enterprise masking component the server has no policies and nothing is lost. See USAGE "Accounts and MySQL grants".';
 
     public const FLAVOUR_MYSQL   = 'mysql';
@@ -152,6 +162,10 @@ final class BuiltinMysqlDumper
                     $this->filesystem->chmod($file, 0o600);
                 }
                 if ($this->run(MysqlDumpCommandFactory::withOptions($command, ['--result-file=' . $file]), $spec['env'], $tick)) {
+                    // ZFF-I1: an error turned into a warning needs the proof that mysqldump reached the end.
+                    if (!$this->hasDumpTrailer($file)) {
+                        throw new DumpFailedException('Database dump failed: mysqldump could not read the column masking policies and the dump has no "-- Dump completed" trailer, so it may be incomplete (backup.database.extra_options must not hold --skip-comments or --compact).');
+                    }
                     $warnings[] = self::MASKING_WARNING;
                 }
                 if ($index > 0) {
@@ -295,14 +309,36 @@ final class BuiltinMysqlDumper
         // PP-D2-H1: mysqldump reports some errors ("Error: Server has GTIDs disabled.") and still exits 0. The one about
         // column masking policies (Oracle mysqldump 9.7+, an account without SELECT on
         // performance_schema.column_masking_policy) leaves the data whole: it becomes a warning. 1.39+: mysqldump 9.7
-        // also prints it as "masking polciies" (sic) for the policy details step.
-        $masking = '/^mysqldump:\s*Error:.*when trying to dump masking pol(?:icies|ciies)\s*$/mi';
-        $stderr  = $process->getErrorOutput();
-        if (!$process->isSuccessful() || preg_match('/^(?:mysqldump:\s*)?(?:Error\b|\[ERROR\]|Got error\b)/mi', (string) preg_replace($masking, '', $stderr)) === 1) {
+        // also prints it as "masking polciies" (sic) for the policy details step. ZFF-I1: only the permission error
+        // counts (any other error in that step still fails), and the caller then requires the "Dump completed" trailer.
+        $stderr = $process->getErrorOutput();
+        $rest   = preg_replace(self::MASKING_ERROR, '', $stderr);
+        // ZFF-I2: a PCRE failure (null / false) must not hide the error lines: it fails the dump.
+        if (!$process->isSuccessful() || $rest === null || preg_match('/^(?:mysqldump:\s*)?(?:Error\b|\[ERROR\]|Got error\b)/mi', $rest) !== 0) {
             throw new DumpFailedException('Database dump failed: ' . mb_substr(SecretRedactor::redact(trim($stderr)), 0, 500));
         }
 
-        return preg_match($masking, $stderr) === 1;
+        return $rest !== $stderr;
+    }
+
+    /**
+     * Whether the last 8 KiB of a dump hold mysqldump's `-- Dump completed` trailer.
+     */
+    private function hasDumpTrailer(string $path): bool
+    {
+        $handle = @fopen($path, 'r');
+        if ($handle === false) {
+            return false;
+        }
+        try {
+            $size = (int) (fstat($handle)['size'] ?? 0);
+            fseek($handle, max(0, $size - 8192));
+            $tail = (string) stream_get_contents($handle);
+        } finally {
+            fclose($handle);
+        }
+
+        return preg_match('/^-- Dump completed/m', $tail) === 1;
     }
 
     /**

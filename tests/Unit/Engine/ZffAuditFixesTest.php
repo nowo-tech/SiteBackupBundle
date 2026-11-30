@@ -189,4 +189,86 @@ final class ZffAuditFixesTest extends TestCase
         $this->expectException(InvalidConfigurationException::class);
         $processor->processConfiguration(new Configuration(), [['backup' => ['drill' => ['stats_lock_wait_timeout' => 0]]]]);
     }
+
+    /**
+     * @return iterable<string, array{string, int, bool, string}>
+     */
+    public static function provideMaskingFailures(): iterable
+    {
+        $denied = "mysqldump: Error: 'SELECT command denied to user 'bk'@'h' for table 'column_masking_policy'' when trying to dump masking policies";
+
+        yield 'masking line with a non-zero exit' => [$denied, 2, true, 'Database dump failed'];
+        yield 'masking line plus another error' => [$denied . "\nmysqldump: Error: 'Lost connection to MySQL server during query' when trying to dump tablespaces", 0, true, 'Lost connection'];
+        yield 'other error in the masking step' => ["mysqldump: Error: 'Lost connection to MySQL server during query' when trying to dump masking policies", 0, true, 'Lost connection'];
+        yield 'other error in the masking details step (sic)' => ["mysqldump: Error: 'Out of memory' when trying to dump masking polciies", 0, true, 'Out of memory'];
+        yield 'masking line without the trailer' => [$denied, 0, false, 'no "-- Dump completed" trailer'];
+    }
+
+    #[DataProvider('provideMaskingFailures')]
+    public function testI1MaskingWarningOnlyForThePermissionErrorOnAWholeDump(string $stderr, int $exit, bool $trailer, string $message): void
+    {
+        $dump = $this->maskingDump($stderr, $exit, $trailer);
+
+        $this->expectException(DumpFailedException::class);
+        $this->expectExceptionMessage($message);
+        (new BuiltinMysqlDumper('mysql://bk@db/app', $dump))->dump($this->root . '/dump.sql');
+    }
+
+    public function testI1PermissionErrorWithASchemaPrefixIsAWarning(): void
+    {
+        $dump   = $this->maskingDump("mysqldump: Error: 'SELECT command denied to user 'bk'@'%' for table 'performance_schema.column_masking_policy'' when trying to dump masking polciies", 0, true);
+        $report = (new BuiltinMysqlDumper('mysql://bk@db/app', $dump))->dump($this->root . '/dump.sql');
+
+        self::assertSame([BuiltinMysqlDumper::MASKING_WARNING], $report->warnings);
+    }
+
+    /**
+     * @return iterable<string, array{string, bool}>
+     */
+    public static function providePcreFailures(): iterable
+    {
+        $lost = "mysqldump: Error: 'Lost connection to MySQL server during query' when trying to dump tablespaces";
+
+        // The masking filter itself fails (null): before ZFF-I2 it became '' and the scan saw nothing.
+        yield 'masking filter fails' => ["mysqldump: Error: 'SELECT command denied to user 'bk'@'h' for table 'column_masking_policy'' when trying to dump masking policies\n" . $lost, true];
+        // The filter works but the error scan fails (false): it counted as "no error line".
+        yield 'error scan fails' => [$lost, false];
+    }
+
+    #[DataProvider('providePcreFailures')]
+    public function testI2PcreFailureInTheErrorScanFailsTheDump(string $stderr, bool $filterFails): void
+    {
+        // A real error with exit 0, scanned with PCRE limits low enough to make the scan fail.
+        $dump = $this->maskingDump($stderr, 0, true);
+        $jit  = (string) ini_get('pcre.jit');
+        $max  = (string) ini_get('pcre.backtrack_limit');
+        ini_set('pcre.jit', '0');
+        ini_set('pcre.backtrack_limit', '1');
+
+        try {
+            self::assertSame($filterFails, @preg_replace(BuiltinMysqlDumper::MASKING_ERROR, '', $stderr) === null, 'precondition: the filter result');
+            (new BuiltinMysqlDumper('mysql://bk@db/app', $dump))->dump($this->root . '/dump.sql');
+            self::fail('a dump whose error output could not be scanned was accepted');
+        } catch (DumpFailedException $e) {
+            self::assertStringContainsString('Database dump failed', $e->getMessage());
+        } finally {
+            ini_set('pcre.jit', $jit);
+            ini_set('pcre.backtrack_limit', $max);
+        }
+    }
+
+    private function maskingDump(string $stderr, int $exit, bool $trailer): string
+    {
+        $errFile = $this->root . '/stderr.txt';
+        (new Filesystem())->dumpFile($errFile, $stderr . "\n");
+        $tail = $trailer ? '\\n-- Dump completed\\n' : '\\n';
+
+        return EngineFixtures::script($this->root, 'masking-dump', <<<SH
+            if [ "\$1" = "--version" ]; then echo "mysqldump  Ver 9.7.2 for Linux on x86_64 (MySQL Community Server - GPL)"; exit 0; fi
+            for a in "\$@"; do case "\$a" in --result-file=*) out="\${a#--result-file=}";; esac; done
+            cat "{$errFile}" >&2
+            printf -- "CREATE TABLE t (id INT);{$tail}" > "\$out"
+            exit {$exit}
+            SH);
+    }
 }

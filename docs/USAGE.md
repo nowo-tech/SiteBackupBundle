@@ -448,6 +448,11 @@ mysqldump still exits 0 and the bundle turns it into a warning:
   is byte-identical (apart from the `-- Dump completed` timestamp) with and without the grant.
 - **What is lost: the masking policies** (`CREATE MASKING POLICY` statements and the column assignments). A restore of
   such a dump shows masked columns unmasked until the policies are re-created.
+- **Only that error, and only on a whole dump (1.39+).** Only the "SELECT command denied … for table
+  'column_masking_policy'" line is a warning (in both spellings, "masking policies" and "masking polciies"); any other
+  error in the masking step still fails the dump. When it was turned into a warning, the dump must also end with
+  mysqldump's `-- Dump completed` trailer, else the backup fails: do not put `--skip-comments` or `--compact` in
+  `backup.database.extra_options` on such a server.
 - **Which servers.** Only Oracle mysqldump 9.7+ asks for them. MySQL 8.0 / 8.4 and MariaDB (`mariadb-dump`) have no
   masking policies and never print the error.
 - **The grant.** On MySQL Enterprise with the masking component installed (the table exists):
