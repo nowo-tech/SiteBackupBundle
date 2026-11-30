@@ -14,6 +14,7 @@ use function array_map;
 use function count;
 use function explode;
 use function implode;
+use function max;
 use function preg_match;
 use function rtrim;
 use function sprintf;
@@ -27,9 +28,17 @@ use function substr;
  * Recorded right after the dump (`BackupOptions::$recordTableStats`) and again on the drill's throwaway schema.
  * Both are full scans: on a busy database, rows written between the dump and the count show up as differences
  * (use the drill's row tolerance or run the drill against a quiet backup).
+ *
+ * `CHECKSUM TABLE` takes a read lock on each table while it reads it: writes to that table wait until it is done.
+ * ZFF-L3 (1.39+): every query runs with `SET SESSION lock_wait_timeout` (backup.drill.stats_lock_wait_timeout, 5 s by
+ * default), so a table held by a long transaction or a DDL makes the statistics fail fast instead of queueing every
+ * later write behind a lock request that waits up to the server default (one year).
  */
 final class TableStatsCollector
 {
+    /** Seconds a statistics query waits for a table lock (ZFF-L3). */
+    public const DEFAULT_LOCK_WAIT_TIMEOUT = 5;
+
     private const NAME = '/^[A-Za-z0-9_$]{1,64}$/';
 
     public function __construct(
@@ -37,6 +46,7 @@ final class TableStatsCollector
         private readonly string $clientBinary = 'mysql',
         private readonly bool $skipSslVerifyServerCert = false,
         private readonly int $timeoutSeconds = 600,
+        private readonly int $lockWaitTimeoutSeconds = self::DEFAULT_LOCK_WAIT_TIMEOUT,
     ) {
     }
 
@@ -88,7 +98,7 @@ final class TableStatsCollector
     private function query(string $sql, ?string $schema): array
     {
         try {
-            $spec = MysqlDumpCommandFactory::clientFromDatabaseUrl((string) $this->databaseUrl, $this->skipSslVerifyServerCert, $this->clientBinary, ['--batch', '--skip-column-names', '--execute=' . $sql], $schema);
+            $spec = MysqlDumpCommandFactory::clientFromDatabaseUrl((string) $this->databaseUrl, $this->skipSslVerifyServerCert, $this->clientBinary, ['--init-command=' . sprintf('SET SESSION lock_wait_timeout=%d', max(1, $this->lockWaitTimeoutSeconds)), '--batch', '--skip-column-names', '--execute=' . $sql], $schema);
         } catch (InvalidArgumentException $e) {
             throw new DumpFailedException('Table statistics: ' . $e->getMessage(), 0, $e);
         }
@@ -100,7 +110,11 @@ final class TableStatsCollector
             throw new DumpFailedException('Table statistics timed out.');
         }
         if (!$process->isSuccessful()) {
-            throw new DumpFailedException('Table statistics failed: ' . DumpImporter::safeError($process->getErrorOutput()));
+            $error = $process->getErrorOutput();
+            if (preg_match('/\bERROR 1205\b|Lock wait timeout exceeded/i', $error) === 1) {
+                throw new DumpFailedException(sprintf('Table statistics: a table stayed locked for more than %d seconds (a long transaction or a schema change on it). Retry later or raise backup.drill.stats_lock_wait_timeout.', max(1, $this->lockWaitTimeoutSeconds)));
+            }
+            throw new DumpFailedException('Table statistics failed: ' . DumpImporter::safeError($error));
         }
 
         $output = rtrim($process->getOutput(), "\n");

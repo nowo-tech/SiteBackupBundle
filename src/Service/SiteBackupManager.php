@@ -88,12 +88,13 @@ final class SiteBackupManager implements SiteBackupManagerInterface, Incremental
         private readonly ArchiveFormat $defaultFormat = ArchiveFormat::TarGz,
         private readonly int $defaultCompressionLevel = 6,
         private readonly ?ChainRestorer $chainRestorer = null,
+        private readonly bool $defaultRecordTableStats = false,
     ) {
     }
 
     /**
      * Options of a backup created without explicit options (panel, CLI, the 1.27 signature): configured paths and
-     * dump, `backup.default_format`, `backup.compression_level`.
+     * dump, `backup.default_format`, `backup.compression_level` and (1.39+) `backup.drill.record_table_stats`.
      */
     public function defaultOptions(?string $label = null, ?string $createdBy = null): BackupOptions
     {
@@ -103,6 +104,7 @@ final class SiteBackupManager implements SiteBackupManagerInterface, Incremental
             compressionLevel: $this->defaultCompressionLevel,
             label: $label,
             createdBy: $createdBy,
+            recordTableStats: $this->defaultRecordTableStats,
         );
     }
 

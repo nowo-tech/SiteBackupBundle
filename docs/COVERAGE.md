@@ -16,7 +16,7 @@
 
 Run `make test-coverage` and read the summary from `coverage-php.txt` / Clover `coverage.xml`.
 
-CI Code Coverage job (2026-11-30): **99.08%** Lines (10580/10678) with 1834 PHPUnit tests.
+CI Code Coverage job (2026-11-30): **99.09%** Lines (10667/10765) with 1901 PHPUnit tests.
 
 ## Justified residual branches
 

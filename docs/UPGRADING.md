@@ -3,6 +3,7 @@
 ## Table of contents
 
 - [Unreleased](#unreleased)
+  - [To 1.39.0](#to-1390)
 - [To 1.38.2](#to-1382)
 - [To 1.38.1](#to-1381)
 - [To 1.38.0](#to-1380)
@@ -136,6 +137,56 @@
   - [Breaking changes](#breaking-changes-1)
 
 ## Unreleased
+
+### To 1.39.0
+
+From **1.38.2**: `composer update nowo-tech/site-backup-bundle`. No configuration change is required; nothing changes
+for hosts that do not use the settings below.
+
+**`backup.drill.database_url` from an env var.** It is now resolved at runtime, so a host can map it to a variable
+that may be empty:
+
+```yaml
+nowo_site_backup:
+    backup:
+        drill:
+            database_url: '%env(default::BACKUP_DRILL_DATABASE_URL)%'   # empty / unset = the live account, as before
+```
+
+Before 1.39 such a placeholder always counted as set, and with the variable unset every drill failed ("DATABASE_URL is
+missing or invalid"). Now empty, blank or unset means "not set": the drill uses the live account and refuses imported
+archives. A URL with the same account as `backup.database.url` (same user, host, port and socket, whatever the
+database or query parameters) also counts as the live account. `backup.database.binlog_url` and
+`backup.database.restore_url` follow the same rule (empty or unset = `backup.database.url`).
+
+**`binlog_url` / `restore_url` no longer fail closed on a missing env var.** Check this if you gave captures or chain
+restores their own account to keep `REPLICATION SLAVE` / `REPLICATION_APPLIER` off the app's account:
+
+- **1.38.x:** with `binlog_url` / `restore_url` mapped to `%env(default::X)%` and `X` empty or unset, every capture and
+  every chain restore failed ("DATABASE_URL is missing or invalid") before any client ran.
+- **1.39.0:** they fall back to `backup.database.url` and run on the app's account without a word. That account never
+  gets more rights than the bundle already uses for dumps and plain restores, but the account separation is gone, or
+  a chain restore fails later on a missing grant.
+- **To keep failing closed,** map them without `default::`: `binlog_url: '%env(BACKUP_BINLOG_DATABASE_URL)%'`. An
+  unset variable then stops the container with `EnvNotFoundException`. (An empty variable still means "not set".)
+- `nowo:site-backup:binlog-check` now shows the effective account of captures and chain restores (`user@host:port`,
+  never the password) and says when it is the one of `backup.database.url`.
+
+**Table statistics for CLI backups.** `nowo:site-backup:drill` needs backups created with table statistics. Add
+`--record-table-stats` to the cron line of `nowo:site-backup:create`, or set `backup.drill.record_table_stats: true` to
+make it the default of the create command and the panel (`--no-record-table-stats` then opts out). Scheduled plans of
+the host pass `recordTableStats: true` in their `BackupOptions`. Recording reads every table in full after the dump
+(`COUNT(*)` + `CHECKSUM TABLE`, about a third of the dump time on MySQL 9.7), which is why it stays opt-in.
+`CHECKSUM TABLE` takes a read lock on each live table while it reads it: **writes to that table wait** until it is
+done. Each statistics query runs with `SET SESSION lock_wait_timeout` = `backup.drill.stats_lock_wait_timeout`
+(default 5 s): a table held by a long transaction or a schema change makes the statistics, and so the backup, fail
+after that wait, instead of queueing every later write behind a lock request that waits up to the server default (one
+year).
+
+**Masking-policy warning.** The text changed (it now says the data is complete and names
+`performance_schema.column_masking_policy`); match on "column masking policies" if you parse it. The grant documented
+before (`SELECT ON mysql.column_masking_policy`) fails with `ERROR 1146`: see
+[USAGE](USAGE.md#accounts-and-mysql-grants).
 
 ## To 1.38.2
 

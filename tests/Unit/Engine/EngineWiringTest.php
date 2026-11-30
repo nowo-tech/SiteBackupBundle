@@ -15,6 +15,7 @@ use Nowo\SiteBackupBundle\Database\SchemaInspectorInterface;
 use Nowo\SiteBackupBundle\Database\TableStatsCollector;
 use Nowo\SiteBackupBundle\DependencyInjection\Configuration;
 use Nowo\SiteBackupBundle\DependencyInjection\SiteBackupExtension;
+use Nowo\SiteBackupBundle\Drill\DrillAccount;
 use Nowo\SiteBackupBundle\Drill\RestoreDrill;
 use Nowo\SiteBackupBundle\Enum\ArchiveFormat;
 use Nowo\SiteBackupBundle\Exception\InvalidBackupOptionsException;
@@ -140,9 +141,17 @@ final class EngineWiringTest extends TestCase
     {
         $container = $this->load(['backup' => ['drill' => ['database_url' => 'mysql://drill:CANARY-drill-pass-0000@db/beacon_drill']]]);
 
-        self::assertSame('mysql://drill:CANARY-drill-pass-0000@db/beacon_drill', $container->getDefinition('nowo_site_backup.drill.importer')->getArgument('$databaseUrl'));
-        self::assertTrue($container->hasDefinition('nowo_site_backup.drill.stats'));
-        $drill = $container->getDefinition(RestoreDrill::class);
+        // 1.39+: runtime factories (an env placeholder is only known at runtime); the raw value is their first argument.
+        $importer = $container->getDefinition('nowo_site_backup.drill.importer');
+        self::assertSame([DrillAccount::class, 'importer'], $importer->getFactory());
+        self::assertSame('mysql://drill:CANARY-drill-pass-0000@db/beacon_drill', $importer->getArgument(0));
+        self::assertSame(DumpImporter::class, (string) $importer->getArgument(2));
+        self::assertSame([DrillAccount::class, 'collector'], $container->getDefinition('nowo_site_backup.drill.stats')->getFactory());
+        $drill      = $container->getDefinition(RestoreDrill::class);
+        $restricted = $drill->getArgument('$restrictedAccount');
+        self::assertInstanceOf(Definition::class, $restricted);
+        self::assertSame([DrillAccount::class, 'isRestricted'], $restricted->getFactory());
+        self::assertSame(['mysql://drill:CANARY-drill-pass-0000@db/beacon_drill', '%env(default::DATABASE_URL)%'], $restricted->getArguments());
         self::assertSame('nowo_site_backup.drill.importer', (string) $drill->getArgument('$importer'));
         self::assertSame('nowo_site_backup.drill.stats', (string) $drill->getArgument('$collector'));
         self::assertSame(DumpImporter::class, (string) $drill->getArgument('$liveImporter'));

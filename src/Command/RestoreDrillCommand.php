@@ -41,7 +41,7 @@ final class RestoreDrillCommand extends Command
     protected function configure(): void
     {
         $this
-            ->addArgument('id', InputArgument::REQUIRED, 'Backup id in storage_dir (created with recordTableStats)')
+            ->addArgument('id', InputArgument::REQUIRED, 'Backup id in storage_dir (created with --record-table-stats / recordTableStats)')
             ->addOption('schema', null, InputOption::VALUE_REQUIRED, 'Throwaway schema to create and drop', 'nowo_backup_drill')
             ->addOption('row-tolerance', null, InputOption::VALUE_REQUIRED, 'Accepted row difference per table', '0')
             ->addOption('json', null, InputOption::VALUE_NONE, 'Print the report as JSON');
