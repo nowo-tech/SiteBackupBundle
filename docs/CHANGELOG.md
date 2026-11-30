@@ -88,6 +88,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Demo: Symfony 8.2.
+
+
 ## [1.40.0] - 2026-11-30
 
 Target 1.40.0 (minor, no BC break: without a change to your configuration the bundle behaves as 1.39.1).
