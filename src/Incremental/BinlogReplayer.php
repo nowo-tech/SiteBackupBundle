@@ -13,6 +13,7 @@ use Nowo\SiteBackupBundle\Database\MysqlDumpCommandFactory;
 use Nowo\SiteBackupBundle\Database\MysqlOptionFile;
 use Nowo\SiteBackupBundle\Exception\BinlogUnavailableException;
 use Nowo\SiteBackupBundle\Process\ProcessDeadline;
+use Nowo\SiteBackupBundle\Settings\SiteBackupConfigProviderInterface;
 use SensitiveParameter;
 use Symfony\Component\Filesystem\Filesystem;
 use Symfony\Component\Process\Exception\ProcessTimedOutException;
@@ -48,6 +49,7 @@ final class BinlogReplayer
         private readonly ?string $workDir = null,
         private readonly Filesystem $filesystem = new Filesystem(),
         private readonly array $tlsOptions = [],
+        private readonly ?SiteBackupConfigProviderInterface $settings = null,
     ) {
     }
 
@@ -102,7 +104,7 @@ final class BinlogReplayer
 
     private function server(): MysqlClientBinlogServer
     {
-        return new MysqlClientBinlogServer($this->databaseUrl, $this->clientBinary, $this->timeoutSeconds, $this->workDir, $this->filesystem, $this->tlsOptions);
+        return new MysqlClientBinlogServer($this->databaseUrl, $this->clientBinary, $this->timeout(), $this->workDir, $this->filesystem, $this->tlsOptions);
     }
 
     /**
@@ -155,9 +157,9 @@ final class BinlogReplayer
             $process = new Process([$this->clientBinary, '--defaults-file=' . $optionFile, '--binary-mode', '--batch', '--', $database]);
             $process->setInput($input);
             try {
-                ProcessDeadline::run($process, $this->timeoutSeconds, $tick);
+                ProcessDeadline::run($process, $this->timeout(), $tick);
             } catch (ProcessTimedOutException) {
-                throw new BinlogUnavailableException(sprintf('The binary log replay timed out after %d seconds.', $this->timeoutSeconds));
+                throw new BinlogUnavailableException(sprintf('The binary log replay timed out after %d seconds.', $this->timeout()));
             }
             if (!$process->isSuccessful()) {
                 throw new BinlogUnavailableException('The binary log replay failed: ' . DumpImporter::safeError($process->getErrorOutput()));
@@ -168,5 +170,13 @@ final class BinlogReplayer
             }
             $this->filesystem->remove($dir);
         }
+    }
+
+    /**
+     * 1.40 (REQ-RUNTIME-004): the runtime `process_timeout` when the settings port is wired, else the constructor value.
+     */
+    private function timeout(): int
+    {
+        return $this->settings?->current()->processTimeout() ?? $this->timeoutSeconds;
     }
 }

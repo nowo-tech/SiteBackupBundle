@@ -746,6 +746,7 @@ implement only the framework-free ports; none of their signatures carries a Symf
 | `Setup\AdminAccountProvisionerInterface` (`setup.admin_provisioner`) | create your User aggregate from a typed `Setup\AdminUserData` (email, sensitive plain password, roles) |
 | `Setup\SetupStepInterface` + `#[AsSetupStep(type: …)]` | your own setup step types |
 | `setup.dbal_connection` | a separate connection for the bundle's setup tables and probes |
+| `Settings\SiteBackupConfigProviderInterface` (alias it; 1.40+) | serve the runtime settings (`process_timeout`, local retention, table statistics) from your own store; return a `Settings\SiteBackupConfig` |
 
 ```php
 use Nowo\SiteBackupBundle\Security\PanelAccessGateInterface;
@@ -818,6 +819,41 @@ final readonly class OpsVaultGate implements PanelAccessGateInterface
   `Remote\BackupRemoteTargetInterface` (or `backup.remote.flysystem_storage`), `Crypto\ArchiveEncryptorInterface`;
   `Setup\SetupNeedDetectorInterface` with `#[AsSetupNeedDetector]`, `Setup\SetupTabCheckerInterface` with
   `#[AsSetupTabChecker]`.
+- *Runtime settings from your own store (1.40+, REQ-RUNTIME-004)*: implement
+  `Settings\SiteBackupConfigProviderInterface` in your infrastructure layer and alias the port. The bundle asks it on
+  every use and validates what it returns (timeouts clamped, an invalid retention deletes nothing). Do not memoize across
+  requests. Connection URLs, keys, the password hash and security switches are env-only and not on the port. Or use the
+  built-in Instance Settings source (`runtime_settings.source: instance_settings`): see
+  [CONFIGURATION](CONFIGURATION.md#runtime-settings-req-runtime-004).
+
+  ```php
+  use Nowo\SiteBackupBundle\Settings\SiteBackupConfig;
+  use Nowo\SiteBackupBundle\Settings\SiteBackupConfigProviderInterface;
+
+  final readonly class OpsBackupSettings implements SiteBackupConfigProviderInterface
+  {
+      public function __construct(
+          private OpsSettingsRepository $settings, // your application port
+          private SiteBackupConfigProviderInterface $configured, // Nowo\...\ConfiguredSiteBackupConfigProvider
+      ) {}
+
+      public function current(): SiteBackupConfig
+      {
+          return $this->configured->current()->with(
+              processTimeout: $this->settings->int('backup.process_timeout'),
+              retentionKeepLast: $this->settings->int('backup.keep_last'),
+          );
+      }
+  }
+  ```
+
+  ```yaml
+  # config/services.yaml
+  App\Infrastructure\Backup\OpsBackupSettings:
+      arguments: { $configured: '@Nowo\SiteBackupBundle\Settings\ConfiguredSiteBackupConfigProvider' }
+  Nowo\SiteBackupBundle\Settings\SiteBackupConfigProviderInterface: '@App\Infrastructure\Backup\OpsBackupSettings'
+  ```
+
 - Mark controllers that must stay reachable during a restore with `#[ExcludeFromRestore]`.
 - Gates, resolvers, provisioners and steps must be stateless (FrankenPHP worker mode, kernel reset false): keep the
   authenticated flag in the session, never in a property.

@@ -10,6 +10,7 @@ Root key: `nowo_site_backup`.
 - [Secrets floor (1.28+)](#secrets-floor-128)
 - [Profiles (REQ-CFG-001)](#profiles-req-cfg-001)
 - [Timeouts (REQ-RUNTIME-001)](#timeouts-req-runtime-001)
+- [Runtime settings (REQ-RUNTIME-004)](#runtime-settings-req-runtime-004)
 - [FormKit profile (REQ-TWIG-005)](#formkit-profile-req-twig-005)
 - [Example](#example)
 
@@ -22,6 +23,9 @@ Root key: `nowo_site_backup`.
 | `status_code` | `503` | HTTP status while restore is active |
 | `subscriber_priority` | `31` | After router (exclusions / attributes) |
 | `process_timeout` | `600` | Hard **and** idle timeout (seconds, min 30) of every subprocess: `tar`, `database_dump_command`, `nowo:site-backup:db-dump` and console setup steps. On expiry the process tree is killed — see [Timeouts](#timeouts-req-runtime-001) |
+| `runtime_settings.source` | `config` | (1.40+, REQ-RUNTIME-004) Where the runtime settings come from: `config` (bundle configuration and env, the 1.39 behaviour) or `instance_settings` (the `site_backup` section of `nowo-tech/instance-settings-bundle` over the configuration). See [Runtime settings](#runtime-settings-req-runtime-004) |
+| `runtime_settings.max_process_timeout` | `null` | (1.40+, env-only) Highest `process_timeout` any provider may serve (a store, Instance Settings or a host alias): every value is capped at it. `null` = `process_timeout`, so a provider can only lower it. The operation / setup lock TTL and the stale-restore window are computed from it, so they always cover the timeout in use (see [Runtime settings](#runtime-settings-req-runtime-004)). 30–604800 |
+| `runtime_settings.allow_store_retention` | `false` | (1.40+, env-only) With no `backup.retention` rule configured (nothing is deleted), may a store enable a local retention? `false` = a stored retention is ignored. With a configured rule a store can only keep more, whatever this flag |
 | `bump_time_limit` | `false` | (v1.16+) `set_time_limit()` on main requests under `panel.path_prefix` and `setup.path_prefix` (incl. `/{locale}` variants) so a short prod `max_execution_time` / FrankenPHP worker timer does not kill dump, restore or migrate subprocesses mid-pipe. Other requests keep the host limit |
 | `bump_time_limit_seconds` | `null` | Value for `set_time_limit()` when `bump_time_limit` is on; `null` = `process_timeout`, `0` = unlimited |
 | `conflict_response.status` | `409` | (1.37+, REQ-RUNTIME-003) Status of the panel and setup wizard when another backup / restore / setup run holds the lock: `409`, or `503` for clients that only retry on 503. Always with `Retry-After` and `X-Conflict-Code: CONFLICT_001` (nothing was done). See [Concurrency](CONCURRENCY.md) |
@@ -58,7 +62,7 @@ Root key: `nowo_site_backup`.
 | `backup.remote.flysystem_storage` | `null` | (1.29+) Service id of a Flysystem `FilesystemOperator`: registers `FlysystemRemoteTarget` as `BackupRemoteTargetInterface` |
 | `backup.drill.database_url` | `null` | (1.29+) Connection of the restore drill: an account granted only on the drill schemas, whose URL database already exists. **Required to drill imported archives** (see [USAGE.md](USAGE.md#restore-drill-129)). 1.39+: resolved at runtime, so `'%env(default::BACKUP_DRILL_DATABASE_URL)%'` works: empty, blank or unset = the live account (imported archives refused); a value naming the same account as `backup.database.url` (same user, host, port and socket, whatever the database or query; `localhost`, `127.0.0.1` and a socket count as one host) is the live account too |
 | `backup.drill.record_table_stats` | `false` | (1.39+) Record table statistics (`COUNT(*)` + `CHECKSUM TABLE` per table, a full read after the dump) on the backups built from the defaults: `nowo:site-backup:create` (`--[no-]record-table-stats` overrides it) and the panel. Needed by `nowo:site-backup:drill`. Files-only backups never record them. `CHECKSUM TABLE` takes a read lock on each live table: writes to it wait while it is read |
-| `backup.drill.stats_lock_wait_timeout` | `5` | (1.39+) Seconds each table statistics query waits for a table lock (`SET SESSION lock_wait_timeout`). A table held by a long transaction or a DDL fails the statistics (and the backup) after this wait instead of queueing writes behind a lock request that waits up to the server default (one year). 1–31536000 |
+| `backup.drill.stats_lock_wait_timeout` | `5` | (1.39+) Seconds each table statistics query waits for a table lock (`SET SESSION lock_wait_timeout`). A table held by a long transaction or a DDL stops the statistics after this wait instead of queueing writes behind a lock request that waits up to the server default (one year). 1.40+: the backup is kept, without `table_stats` and with a warning (the restore drill refuses it). 1–31536000 |
 | `backup.database.dumper` | `command` | (1.28+) `command` = `database_dump_command`; `builtin` = `mysqldump` straight into the staging file (`--result-file`, no shell), needed for table rules; adds `--set-gtid-purged=OFF` with the Oracle client |
 | `backup.database.url` | `%env(default::DATABASE_URL)%` | (1.28+) Connection of the builtin dumper, the schema inspection and the `mysql` client importer. Password via `MYSQL_PWD`, never argv |
 | `backup.database.binary` / `backup.database.client_binary` | `mysqldump` / `mysql` | (1.28+) Dump and client binaries (`mariadb-dump` / `mariadb` work too) |
@@ -74,7 +78,7 @@ Root key: `nowo_site_backup`.
 | `backup.database.required_tables` / `backup.database.migrations_table` | `[]` / `doctrine_migration_versions` | (1.28+) Tables a table rule can never skip nor dump without rows |
 | `restore.progress_file` | `%kernel.project_dir%/var/site-backup/restore-progress.json` | Polled by the loading UI. v1.19+: excluded from archives and never overwritten by a restore, also outside `var/site-backup/` |
 | `restore.protected_paths` | `.env.local`, `var/site-backup` | Never overwritten on apply (in addition to `var/site-backup/` and, v1.19+, the configured `backup.storage_dir`, `restore.progress_file`, `storage.history_file` and `setup.progress_file`) |
-| `restore.stale_after_seconds` | `null` (= 2 × `process_timeout`) | (v1.19+) An *active* restore whose progress was not updated for this many seconds is treated as abandoned (worker killed / crashed mid-restore): the loading page (and its 503) stops being served, `progress.json` reports `active: false` and a new restore may start (its log records the abandoned one). `0` = never (pre-1.19: a dead worker kept the site in 503 until the progress file was edited). Since the next release a running restore writes heartbeats during archive hashing, extraction and file apply (at most every 5 s, or every third of this value when smaller), so this is the time since the last heartbeat, not the length of a single step |
+| `restore.stale_after_seconds` | `null` (= 2 × `process_timeout`) | (v1.19+) An *active* restore whose progress was not updated for this many seconds is treated as abandoned (worker killed / crashed mid-restore): the loading page (and its 503) stops being served, `progress.json` reports `active: false` and a new restore may start (its log records the abandoned one). `0` = never (pre-1.19: a dead worker kept the site in 503 until the progress file was edited). Since the next release a running restore writes heartbeats during archive hashing, extraction and file apply (at most every 5 s, or every third of this value when smaller), so this is the time since the last heartbeat, not the length of a single step. 1.40+: at least 2 × max(`process_timeout`, `runtime_settings.max_process_timeout`); a smaller explicit value is raised, `0` is kept |
 | `storage.history_file` | `%kernel.project_dir%/var/site-backup/history.jsonl` | Backup / restore / delete history (JSON lines) shown on the panel history page. v1.19+: excluded from archives and never overwritten by a restore |
 | `exclusions.paths` | `[]` | Exact request paths (`getPathInfo()`) that are never replaced by the loading page while a restore runs |
 | `exclusions.path_prefixes` | `[]` | Path prefixes never replaced by the loading page nor redirected by the setup gate. `web_ui.path_prefix`, `setup.path_prefix` and (1.21) `/_wdt/`, `/_profiler/` are always added |
@@ -289,6 +293,107 @@ Keep the deadlines layered, innermost first (raise them together):
 The nested `nowo:site-backup:db-dump` gets the same `process_timeout`; the outer dump shell's deadline kills it (and
 `mysqldump`) when it fires. Long restores are best run from the CLI (`nowo:site-backup:restore`), which no HTTP
 deadline bounds. FrankenPHP demo values: [DEMO-FRANKENPHP.md](DEMO-FRANKENPHP.md#timeout-hierarchy-req-runtime-001).
+
+## Runtime settings (REQ-RUNTIME-004)
+
+1.40+. Five settings can change while the application runs, from the environment **or** from a database, without a cache clear or a worker restart. The bundle reads them through one port, `Nowo\SiteBackupBundle\Settings\SiteBackupConfigProviderInterface`, and asks it on every use (each subprocess, each backup, each retention pass, each statistics query). Nothing is decided when the container is built, and nothing is memoized across requests (FrankenPHP worker).
+
+| Provider | When | Reads |
+| --- | --- | --- |
+| `ConfiguredSiteBackupConfigProvider` | default (`runtime_settings.source: config`) | The bundle configuration. An `%env()%` value is resolved at runtime: `process_timeout: '%env(int:SITE_BACKUP_PROCESS_TIMEOUT)%'` now gives its value (before 1.40 a compile-time cast gave 0, clamped to 30). The values are byte-for-byte the 1.39 ones. |
+| `InstanceSettingsSiteBackupConfigProvider` | `runtime_settings.source: instance_settings` (needs `nowo-tech/instance-settings-bundle` ^1.25, registered) | The `site_backup` Instance Settings section, field by field over the configuration: an empty field keeps the configured value. A store that cannot be read (no database yet, a restore replacing it) logs a warning with the exception class only, on the `site_backup` channel, and the configuration applies. |
+| your own service | alias the port in your `services.yaml` | Anything: `Nowo\SiteBackupBundle\Settings\SiteBackupConfigProviderInterface: '@App\Backup\MySettings'`. Return a `SiteBackupConfig`; do not memoize across requests, or reset with `kernel.reset`. |
+
+The bundle validates every value it receives, whatever the provider (a provider is never trusted):
+
+- `process_timeout` is clamped to 30–604800 and `stats_lock_wait_timeout` to 1–31536000. An unreadable value keeps the configured one. The rejected keys are logged; their values never are.
+- The retention deletes backups, so it **fails closed**. A negative or unreadable `keep_last` / `max_age_days` turns the whole retention off for that backup, nothing is deleted, and `SiteBackup: backup.retention is invalid …; nothing was deleted.` is logged.
+
+Values from a provider are bounded by the configuration (audits ZFL and ZFL-v). A bounded value is reported in the settings warning by its key:
+
+- **`process_timeout`, every provider.** The value is capped at the env-only `runtime_settings.max_process_timeout`, which defaults to the configured `process_timeout`. This applies to the configured provider, Instance Settings and a host alias alike (`BoundedSiteBackupConfigProvider` decorates the port). So by default a provider can only lower the timeout.
+- **Lock TTL.** The shared operation / setup lock TTL is computed at every acquire and refresh as max(4 × max(configured, ceiling) + 300 s, 4 × timeout in use + 300 s).
+- **Stale-restore window.** It is computed from the configuration only, never from a store, as max(`restore.stale_after_seconds`, 2 × max(configured timeout, ceiling)). The restore gate runs on every request while the database is being replaced, so it must not read a store. An explicit window smaller than that is raised; `0` (never stale) is kept. No subprocess outlives its lock or its window.
+- **`retention_keep_last` / `retention_max_age_days`, from a store.** These go through `SiteBackupConfig::with()`:
+  - With a configured rule, a stored rule is raised to at least that rule, and at least 1. A store can only keep more.
+  - With no configured rule (the default, which deletes nothing), a stored rule is ignored, unless the env-only `runtime_settings.allow_store_retention: true` is set. Only then can a store enable a retention, minimum 1, where 1 keeps only the newest backup.
+- **`drill_stats_lock_wait_timeout`, from a store.** It is capped at the configured value (default 5 s). A store can shorten the table lock wait of the statistics, never lengthen the write stall (ZFF-L3).
+
+**Env-only.** Every other setting is env-only and never comes from a database. This covers:
+
+- the connection URLs and their credentials;
+- the backup signing key;
+- the panel password hash and the setup token. The panel and the setup wizard must work while the database is missing or being restored;
+- every security switch: the password gate, the login throttle, the production guard and the extract limits;
+- compile-time wiring: the dumper, the storage and work directories, the remote target and the locales;
+- the setup-phase TTLs, which are needed before the database exists;
+- `restore.stale_after_seconds`. The restore loading page reads it while the database is being replaced, so a database read there could hang on a table lock. The window is computed from the configuration only (an env placeholder is resolved at runtime), and it covers the timeout ceiling.
+
+The Instance Settings section has no field for these settings, and the provider reads only the five runtime keys. A value stored under any other key is ignored.
+
+**Outbound endpoints (rule 8).** No URL or host the bundle connects to can come from a database. The MySQL / MariaDB URLs and the Flysystem remote target are env-only. The URLs you configure are trusted as before, and there is no database-sourced endpoint to guard. A future runtime endpoint would get an env-only allowlist first.
+
+**Secrets (rule 7).** No secret is served from a database. The secrets of the bundle (connection passwords, the signing key, the password hash, the setup token) stay in the environment. Archive passwords are per-operation input, never configuration. `SiteBackupConfig` holds no secret, so dumps, `json_encode()` and logs of it are safe.
+
+The declared list below is also `Nowo\SiteBackupBundle\Settings\SiteBackupSettings::settings()` (key, type, default, secret, env-only, configuration path, environment variable), so a host can build a settings screen or seed values. A test keeps this table and the code in sync. For runtime settings, the key is the Instance Settings field (`site_backup.<key>`); for env-only settings, it is the configuration path.
+
+| Key | Type | Default | Secret | Env-only | Config path | Env |
+| --- | --- | --- | --- | --- | --- | --- |
+| `process_timeout` | int | `600` | no | no | `process_timeout` | — |
+| `retention_keep_last` | int | `null` | no | no | `backup.retention.keep_last` | — |
+| `retention_max_age_days` | int | `null` | no | no | `backup.retention.max_age_days` | — |
+| `drill_record_table_stats` | bool | `false` | no | no | `backup.drill.record_table_stats` | — |
+| `drill_stats_lock_wait_timeout` | int | `5` | no | no | `backup.drill.stats_lock_wait_timeout` | — |
+| `runtime_settings.source` | string | `config` | no | yes | `runtime_settings.source` | — |
+| `runtime_settings.max_process_timeout` | int | `null` | no | yes | `runtime_settings.max_process_timeout` | — |
+| `runtime_settings.allow_store_retention` | bool | `false` | no | yes | `runtime_settings.allow_store_retention` | — |
+| `backup.database.url` | url | `%env(default::DATABASE_URL)%` | yes | yes | `backup.database.url` | `DATABASE_URL` |
+| `backup.database.binlog_url` | url | `null` | yes | yes | `backup.database.binlog_url` | — |
+| `backup.database.binlog_fallback_to_database_url` | bool | `false` | no | yes | `backup.database.binlog_fallback_to_database_url` | — |
+| `backup.database.restore_url` | url | `null` | yes | yes | `backup.database.restore_url` | — |
+| `backup.database.restore_fallback_to_database_url` | bool | `false` | no | yes | `backup.database.restore_fallback_to_database_url` | — |
+| `backup.drill.database_url` | url | `null` | yes | yes | `backup.drill.database_url` | — |
+| `setup.cold_start.mysql_host` | string | `null` | no | yes | `setup.cold_start.mysql_host` | `MYSQL_HOST` |
+| `setup.cold_start.mysql_port` | int | `3306` | no | yes | `setup.cold_start.mysql_port` | — |
+| `setup.cold_start.mysql_user` | string | `null` | no | yes | `setup.cold_start.mysql_user` | `MYSQL_USER` |
+| `setup.cold_start.mysql_password` | string | `null` | yes | yes | `setup.cold_start.mysql_password` | `MYSQL_PASSWORD` |
+| `setup.cold_start.mysql_database` | string | `null` | no | yes | `setup.cold_start.mysql_database` | `MYSQL_DATABASE` |
+| `backup.signing.secret_key` | string | `null` | yes | yes | `backup.signing.secret_key` | `SITE_BACKUP_SIGNING_KEY` |
+| `backup.signing.key_id` | string | `default` | no | yes | `backup.signing.key_id` | `SITE_BACKUP_SIGNING_KEY_ID` |
+| `backup.signing.public_keys` | map | `[]` | no | yes | `backup.signing.public_keys` | — |
+| `backup.signing.required` | bool | `null` | no | yes | `backup.signing.required` | — |
+| `security.password_hash` | string | `null` | yes | yes | `security.password_hash` | `SITE_BACKUP_PASSWORD_HASH` |
+| `setup.setup_token` | string | `null` | yes | yes | `setup.setup_token` | `SITE_SETUP_TOKEN` |
+| `security.password_protection` | bool | `true` | no | yes | `security.password_protection` | — |
+| `security.allow_unauthenticated` | bool | `false` | no | yes | `security.allow_unauthenticated` | — |
+| `security.login_throttle.enabled` | bool | `true` | no | yes | `security.login_throttle.enabled` | — |
+| `security.login_throttle.limit` | int | `5` | no | yes | `security.login_throttle.limit` | — |
+| `security.login_throttle.interval` | string | `15 minutes` | no | yes | `security.login_throttle.interval` | — |
+| `security_guard.enabled` | bool | `false` | no | yes | `security_guard.enabled` | — |
+| `security_guard.app_secret` | string | `null` | yes | yes | `security_guard.app_secret` | `APP_SECRET` |
+| `security_guard.app_secret_min_length` | int | `16` | no | yes | `security_guard.app_secret_min_length` | — |
+| `setup.allow_without_token` | bool | `false` | no | yes | `setup.allow_without_token` | — |
+| `backup.extract_limits.max_bytes` | int | `107374182400` | no | yes | `backup.extract_limits.max_bytes` | — |
+| `backup.extract_limits.max_entries` | int | `200000` | no | yes | `backup.extract_limits.max_entries` | — |
+| `backup.extract_limits.max_ratio` | int | `200` | no | yes | `backup.extract_limits.max_ratio` | — |
+| `restore.stale_after_seconds` | int | `null` | no | yes | `restore.stale_after_seconds` | — |
+| `setup.progress_cache_ttl` | int | `86400` | no | yes | `setup.progress_cache_ttl` | — |
+| `setup.worker_memo.schema_probe_ttl` | int | `60` | no | yes | `setup.worker_memo.schema_probe_ttl` | — |
+| `setup.worker_memo.progress_ddl_ttl` | int | `3600` | no | yes | `setup.worker_memo.progress_ddl_ttl` | — |
+| `bump_time_limit` | bool | `false` | no | yes | `bump_time_limit` | — |
+| `bump_time_limit_seconds` | int | `null` | no | yes | `bump_time_limit_seconds` | — |
+| `backup.database.dumper` | string | `command` | no | yes | `backup.database.dumper` | — |
+| `backup.storage_dir` | string | `%kernel.project_dir%/var/site-backup/archives` | no | yes | `backup.storage_dir` | — |
+| `backup.work_dir` | string | `%kernel.project_dir%/var/site-backup/work` | no | yes | `backup.work_dir` | — |
+| `backup.remote.flysystem_storage` | string | `null` | no | yes | `backup.remote.flysystem_storage` | — |
+| `setup.locale.enabled` | list | `["en"]` | no | yes | `setup.locale.enabled` | — |
+
+```yaml
+# Opt in to the database source (InstanceSettings bundle installed and registered):
+nowo_site_backup:
+    runtime_settings:
+        source: instance_settings
+```
 
 ## FormKit profile (REQ-TWIG-005)
 

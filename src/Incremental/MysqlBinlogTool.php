@@ -10,6 +10,7 @@ use Nowo\SiteBackupBundle\Exception\BinlogGapException;
 use Nowo\SiteBackupBundle\Exception\BinlogUnavailableException;
 use Nowo\SiteBackupBundle\Log\SecretRedactor;
 use Nowo\SiteBackupBundle\Process\ProcessDeadline;
+use Nowo\SiteBackupBundle\Settings\SiteBackupConfigProviderInterface;
 use Symfony\Component\Process\Exception\ProcessTimedOutException;
 use Symfony\Component\Process\Process;
 
@@ -30,6 +31,7 @@ final class MysqlBinlogTool
     public function __construct(
         private readonly string $binary = 'mysqlbinlog',
         private readonly int $timeoutSeconds = 600,
+        private readonly ?SiteBackupConfigProviderInterface $settings = null,
     ) {
     }
 
@@ -42,7 +44,7 @@ final class MysqlBinlogTool
     {
         $process = new Process([$this->binary, '--version']);
         try {
-            ProcessDeadline::run($process, min(30, $this->timeoutSeconds));
+            ProcessDeadline::run($process, min(30, $this->timeout()));
         } catch (ProcessTimedOutException) {
             throw new BinlogUnavailableException('mysqlbinlog --version timed out.');
         }
@@ -109,9 +111,9 @@ final class MysqlBinlogTool
     {
         $process = new Process($command, null, ['TZ' => 'UTC']);
         try {
-            ProcessDeadline::run($process, $this->timeoutSeconds, $tick);
+            ProcessDeadline::run($process, $this->timeout(), $tick);
         } catch (ProcessTimedOutException) {
-            throw new BinlogUnavailableException(sprintf('mysqlbinlog timed out after %d seconds (%s).', $this->timeoutSeconds, $what));
+            throw new BinlogUnavailableException(sprintf('mysqlbinlog timed out after %d seconds (%s).', $this->timeout(), $what));
         }
         if ($process->isSuccessful()) {
             return;
@@ -124,5 +126,13 @@ final class MysqlBinlogTool
         }
 
         throw new BinlogUnavailableException(sprintf('mysqlbinlog failed (%s): %s', $what, mb_substr(SecretRedactor::redact($error), 0, 300)));
+    }
+
+    /**
+     * 1.40 (REQ-RUNTIME-004): the runtime `process_timeout` when the settings port is wired, else the constructor value.
+     */
+    private function timeout(): int
+    {
+        return $this->settings?->current()->processTimeout() ?? $this->timeoutSeconds;
     }
 }

@@ -7,6 +7,7 @@ namespace Nowo\SiteBackupBundle\Database;
 use InvalidArgumentException;
 use Nowo\SiteBackupBundle\Exception\DumpFailedException;
 use Nowo\SiteBackupBundle\Process\ProcessDeadline;
+use Nowo\SiteBackupBundle\Settings\SiteBackupConfigProviderInterface;
 use Symfony\Component\Process\Exception\ProcessTimedOutException;
 use Symfony\Component\Process\Process;
 
@@ -39,6 +40,12 @@ final class TableStatsCollector
     /** Seconds a statistics query waits for a table lock (ZFF-L3). */
     public const DEFAULT_LOCK_WAIT_TIMEOUT = 5;
 
+    /**
+     * Code of the {@see DumpFailedException} thrown when a table stayed locked longer than the lock wait (MySQL error
+     * 1205): the archiver then keeps the dump and drops the statistics with a warning (1.40, ZFF-v-I4).
+     */
+    public const LOCK_WAIT_TIMEOUT_CODE = 1205;
+
     private const NAME = '/^[A-Za-z0-9_$]{1,64}$/';
 
     public function __construct(
@@ -47,6 +54,7 @@ final class TableStatsCollector
         private readonly bool $skipSslVerifyServerCert = false,
         private readonly int $timeoutSeconds = 600,
         private readonly int $lockWaitTimeoutSeconds = self::DEFAULT_LOCK_WAIT_TIMEOUT,
+        private readonly ?SiteBackupConfigProviderInterface $settings = null,
     ) {
     }
 
@@ -98,21 +106,21 @@ final class TableStatsCollector
     private function query(string $sql, ?string $schema): array
     {
         try {
-            $spec = MysqlDumpCommandFactory::clientFromDatabaseUrl((string) $this->databaseUrl, $this->skipSslVerifyServerCert, $this->clientBinary, ['--init-command=' . sprintf('SET SESSION lock_wait_timeout=%d', max(1, $this->lockWaitTimeoutSeconds)), '--batch', '--skip-column-names', '--execute=' . $sql], $schema);
+            $spec = MysqlDumpCommandFactory::clientFromDatabaseUrl((string) $this->databaseUrl, $this->skipSslVerifyServerCert, $this->clientBinary, ['--init-command=' . sprintf('SET SESSION lock_wait_timeout=%d', $this->lockWait()), '--batch', '--skip-column-names', '--execute=' . $sql], $schema);
         } catch (InvalidArgumentException $e) {
             throw new DumpFailedException('Table statistics: ' . $e->getMessage(), 0, $e);
         }
 
         $process = new Process($spec['command'], null, $spec['env']);
         try {
-            ProcessDeadline::run($process, $this->timeoutSeconds);
+            ProcessDeadline::run($process, $this->timeout());
         } catch (ProcessTimedOutException) {
             throw new DumpFailedException('Table statistics timed out.');
         }
         if (!$process->isSuccessful()) {
             $error = $process->getErrorOutput();
             if (preg_match('/\bERROR 1205\b|Lock wait timeout exceeded/i', $error) === 1) {
-                throw new DumpFailedException(sprintf('Table statistics: a table stayed locked for more than %d seconds (a long transaction or a schema change on it). Retry later or raise backup.drill.stats_lock_wait_timeout.', max(1, $this->lockWaitTimeoutSeconds)));
+                throw new DumpFailedException(sprintf('Table statistics: a table stayed locked for more than %d seconds (a long transaction or a schema change on it). Retry later or raise backup.drill.stats_lock_wait_timeout.', $this->lockWait()), self::LOCK_WAIT_TIMEOUT_CODE);
             }
             throw new DumpFailedException('Table statistics failed: ' . DumpImporter::safeError($error));
         }
@@ -120,5 +128,22 @@ final class TableStatsCollector
         $output = rtrim($process->getOutput(), "\n");
 
         return $output === '' ? [] : explode("\n", $output);
+    }
+
+    /**
+     * 1.40 (REQ-RUNTIME-004): the runtime `process_timeout` when the settings port is wired, else the constructor value.
+     */
+    private function timeout(): int
+    {
+        return $this->settings?->current()->processTimeout() ?? $this->timeoutSeconds;
+    }
+
+    /**
+     * 1.40: the runtime `backup.drill.stats_lock_wait_timeout` when the settings port is wired (clamped by
+     * SiteBackupConfig), else the constructor value (at least 1).
+     */
+    private function lockWait(): int
+    {
+        return $this->settings?->current()->statsLockWaitTimeout() ?? max(1, $this->lockWaitTimeoutSeconds);
     }
 }

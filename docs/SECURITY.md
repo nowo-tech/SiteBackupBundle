@@ -138,6 +138,25 @@ The site gate (`SetupRequestSubscriber`, the redirect to the wizard while setup 
 - **Brute force (v1.17+):** `security.login_throttle` (on by default) limits panel password attempts per client IP (5 per 15 minutes, `symfony/rate-limiter` on a cache pool). Over the limit the login page answers **HTTP 429** with `Retry-After` (never a 500). The limiter is reset on success. Behind a reverse proxy configure `framework.trusted_proxies` so `Request::getClientIp()` is the real client.
 - **Session fixation (v1.17+):** after a correct password the session id is rotated (`$session->migrate(true)`), for the default and for custom `access_gate` services.
 - Integrity uses SHA-256 (checksums, not secrecy)
+- **Runtime settings (1.40+, REQ-RUNTIME-004):** only `process_timeout`, the local retention and the table statistics
+  settings can come from a database (`runtime_settings.source: instance_settings` or a host provider). The rest stays
+  env-only and is never read from a database:
+  - the connection URLs and credentials;
+  - the signing key;
+  - the panel password hash and the setup token;
+  - every security switch: the password gate, the login throttle, the production guard and the extract limits.
+
+  So an admin who can edit settings cannot point a dump at another server, read a secret, or weaken a control. No
+  outbound endpoint comes from the database, so no allowlist is needed (rule 8). Every value from a provider is validated
+  by the bundle. A retention it cannot read deletes nothing (fail closed). Settings warnings name the key, never the
+  value; a store error logs only the exception class. Provider values are bounded by the configuration (audits ZFL,
+  ZFL-v):
+  - every provider's `process_timeout` is capped at the env-only `runtime_settings.max_process_timeout`, and the lock
+    TTL and the stale-restore window (computed from the configuration only, no store read on the restore gate) cover
+    it;
+  - a stored retention can only keep more than a configured rule, and cannot enable a retention where none is
+    configured unless the env-only `runtime_settings.allow_store_retention` is true;
+  - a stored statistics lock wait can only be shorter.
 - Never commit real `.env` with production dump credentials
 
 ## Production secrets guard (opt-in, v1.16+)

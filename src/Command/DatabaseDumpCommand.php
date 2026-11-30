@@ -15,6 +15,7 @@ use Nowo\SiteBackupBundle\Exception\InvalidBackupOptionsException;
 use Nowo\SiteBackupBundle\Exception\UnsafeTableRuleException;
 use Nowo\SiteBackupBundle\Log\SecretRedactor;
 use Nowo\SiteBackupBundle\Model\BackupOptions;
+use Nowo\SiteBackupBundle\Settings\SiteBackupConfigProviderInterface;
 use Symfony\Component\Console\Attribute\AsCommand;
 use Symfony\Component\Console\Command\Command;
 use Symfony\Component\Console\Input\InputInterface;
@@ -52,6 +53,7 @@ final class DatabaseDumpCommand extends Command
         private readonly array $requiredTables = [],
         private readonly string $migrationsTable = TableSafetyChecker::DEFAULT_MIGRATIONS_TABLE,
         private readonly string $clientBinary = 'mysql',
+        private readonly ?SiteBackupConfigProviderInterface $settings = null,
     ) {
         parent::__construct();
     }
@@ -93,7 +95,7 @@ final class DatabaseDumpCommand extends Command
         try {
             $rules = $this->tableRules($input);
             if ($rules !== []) {
-                $inspector = new MysqlClientSchemaInspector($url, $this->clientBinary, (bool) $input->getOption('skip-ssl-verify-server-cert'), $this->timeoutSeconds);
+                $inspector = new MysqlClientSchemaInspector($url, $this->clientBinary, (bool) $input->getOption('skip-ssl-verify-server-cert'), $this->timeout());
                 foreach (TableSafetyChecker::check($rules, $inspector->inspect(), $this->requiredTables, (bool) $input->getOption('allow-unsafe-table-rules'), $this->migrationsTable) as $warning) {
                     $stderr->writeln('nowo:site-backup:db-dump: warning: ' . $warning);
                 }
@@ -143,8 +145,9 @@ final class DatabaseDumpCommand extends Command
         // The password stays in MYSQL_PWD (env), never in argv nor in the messages below.
         // REQ-RUNTIME-001: hard + idle timeout. mysqldump spawns no children, so Process::stop() on expiry is enough;
         // run() keeps the blocking pipe reads a large streamed dump needs.
-        $process = new Process($command, null, $env, null, (float) $this->timeoutSeconds);
-        $process->setIdleTimeout((float) $this->timeoutSeconds);
+        $timeout = $this->timeout();
+        $process = new Process($command, null, $env, null, (float) $timeout);
+        $process->setIdleTimeout((float) $timeout);
 
         try {
             $process->run(static function (string $type, string $buffer) use ($output, $stderr): void {
@@ -156,7 +159,7 @@ final class DatabaseDumpCommand extends Command
                 $stderr->write($buffer, false, OutputInterface::OUTPUT_RAW);
             });
         } catch (ProcessTimedOutException) {
-            $stderr->writeln(sprintf('nowo:site-backup:db-dump: dump timed out after %d seconds (process_timeout).', $this->timeoutSeconds));
+            $stderr->writeln(sprintf('nowo:site-backup:db-dump: dump timed out after %d seconds (process_timeout).', $timeout));
 
             return Command::FAILURE;
         }
@@ -164,5 +167,13 @@ final class DatabaseDumpCommand extends Command
         $code = $process->getExitCode() ?? 1;
 
         return $code === 0 ? Command::SUCCESS : ($code > 0 && $code < 256 ? $code : Command::FAILURE);
+    }
+
+    /**
+     * 1.40 (REQ-RUNTIME-004): the runtime `process_timeout` when the settings port is wired, else the constructor value.
+     */
+    private function timeout(): int
+    {
+        return $this->settings?->current()->processTimeout() ?? $this->timeoutSeconds;
     }
 }

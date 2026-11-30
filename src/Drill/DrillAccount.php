@@ -7,6 +7,7 @@ namespace Nowo\SiteBackupBundle\Drill;
 use Nowo\SiteBackupBundle\Database\DedicatedAccountUrl;
 use Nowo\SiteBackupBundle\Database\DumpImporter;
 use Nowo\SiteBackupBundle\Database\TableStatsCollector;
+use Nowo\SiteBackupBundle\Settings\SiteBackupConfigProviderInterface;
 
 /**
  * Service factories of the restore drill's account (1.39+), resolved at runtime.
@@ -19,22 +20,22 @@ use Nowo\SiteBackupBundle\Database\TableStatsCollector;
  */
 final class DrillAccount
 {
-    public static function importer(mixed $drillUrl, mixed $liveUrl, DumpImporter $live, string $clientBinary, bool $skipSslVerifyServerCert, int $timeoutSeconds): DumpImporter
+    public static function importer(mixed $drillUrl, mixed $liveUrl, DumpImporter $live, string $clientBinary, bool $skipSslVerifyServerCert, int $timeoutSeconds, ?SiteBackupConfigProviderInterface $settings = null): DumpImporter
     {
         if (!DedicatedAccountUrl::isDedicated($drillUrl, $liveUrl)) {
             return $live;
         }
 
-        return new DumpImporter(DedicatedAccountUrl::resolve($drillUrl, $liveUrl), $clientBinary, $skipSslVerifyServerCert, $timeoutSeconds);
+        return new DumpImporter(DedicatedAccountUrl::resolve($drillUrl, $liveUrl), $clientBinary, $skipSslVerifyServerCert, $timeoutSeconds, settings: $settings);
     }
 
-    public static function collector(mixed $drillUrl, mixed $liveUrl, TableStatsCollector $live, string $clientBinary, bool $skipSslVerifyServerCert, int $timeoutSeconds, int $lockWaitTimeoutSeconds = TableStatsCollector::DEFAULT_LOCK_WAIT_TIMEOUT): TableStatsCollector
+    public static function collector(mixed $drillUrl, mixed $liveUrl, TableStatsCollector $live, string $clientBinary, bool $skipSslVerifyServerCert, int $timeoutSeconds, int $lockWaitTimeoutSeconds = TableStatsCollector::DEFAULT_LOCK_WAIT_TIMEOUT, ?SiteBackupConfigProviderInterface $settings = null): TableStatsCollector
     {
         if (!DedicatedAccountUrl::isDedicated($drillUrl, $liveUrl)) {
             return $live;
         }
 
-        return new TableStatsCollector(DedicatedAccountUrl::resolve($drillUrl, $liveUrl), $clientBinary, $skipSslVerifyServerCert, $timeoutSeconds, $lockWaitTimeoutSeconds);
+        return new TableStatsCollector(DedicatedAccountUrl::resolve($drillUrl, $liveUrl), $clientBinary, $skipSslVerifyServerCert, $timeoutSeconds, $lockWaitTimeoutSeconds, $settings);
     }
 
     /**

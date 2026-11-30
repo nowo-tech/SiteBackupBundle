@@ -3,6 +3,7 @@
 ## Table of contents
 
 - [Unreleased](#unreleased)
+  - [To 1.40.0](#to-1400)
 - [To 1.39.1](#to-1391)
   - [To 1.39.1](#to-1391-1)
 - [To 1.39.0](#to-1390)
@@ -141,6 +142,67 @@
 
 ## Unreleased
 
+### To 1.40.0
+
+From **1.39.1**:
+
+```bash
+composer require nowo-tech/site-backup-bundle:^1.40
+```
+
+Nothing to change: without a new key the bundle behaves as 1.39.1. What is new or different:
+
+- **Runtime settings (REQ-RUNTIME-004).** `process_timeout`, `backup.retention.keep_last` / `max_age_days`,
+  `backup.drill.record_table_stats` and `backup.drill.stats_lock_wait_timeout` are read through
+  `Nowo\SiteBackupBundle\Settings\SiteBackupConfigProviderInterface` on every use. To serve them from the database,
+  install `nowo-tech/instance-settings-bundle` ^1.25, register it, and set:
+
+  ```yaml
+  nowo_site_backup:
+      runtime_settings:
+          source: instance_settings   # default: config
+  ```
+
+  The `site_backup` section then appears in the Instance Settings screen. An empty field keeps the configured value.
+  Or alias the port to your own provider. Everything else is env-only (URLs, credentials, keys, hashes, tokens,
+  security switches): see [CONFIGURATION](CONFIGURATION.md#runtime-settings-req-runtime-004).
+- **`%env(int:…)%` values now work.** A `process_timeout` (or retention, or lock wait) given as `%env(int:X)%` was cast
+  to 0 when the container was compiled (the timeout became 30 s). It is now resolved at runtime. If you relied on the
+  30 s, set it explicitly.
+- **Invalid retention fails closed.** A retention value that is negative or not an integer at runtime (from an env var
+  or a provider) now deletes nothing for that backup and logs a warning. Before, `RetentionPolicy` threw when the
+  manager service was built.
+- **Table statistics lock timeout keeps the backup.** With `record_table_stats`, a table locked longer than
+  `stats_lock_wait_timeout` used to fail the whole backup. Now the backup is kept without `table_stats`, with a warning.
+  The restore drill refuses such a backup, as it does any backup without statistics. Retry later if you need to drill
+  it.
+- **binlog-check labels.** The "fallback: app account (…)" row is now one of three, so update any script that parses
+  them:
+  - "app account, no dedicated URL: backup.database.<x>_url is not set (…)";
+  - "fallback: app account, backup.database.<x>_fallback_to_database_url is on (…)";
+  - "same account as backup.database.url: backup.database.<x>_url names the app account (…)".
+- **Logs.** The fallback notice moved to the `site_backup` channel. A new one-time `info` line says when chain restores or
+  binlog captures use the app account because no dedicated URL is set.
+- **`process_timeout` is clamped to 30–604800 s** wherever it is used at runtime. A literal above 604800 (one week),
+  which 1.39 accepted, now runs subprocesses with 604800; the lock TTL derived from a literal is unchanged.
+- **Timeout ceiling, lock TTL and stale window.** Every provider (Instance Settings or a host alias) is capped at the
+  new env-only `runtime_settings.max_process_timeout`. It defaults to the configured `process_timeout`, so by default a
+  provider can only lower the timeout; raise the ceiling to let it go higher.
+  - The shared operation / setup lock TTL is computed at every acquire and refresh as
+    max(4 × max(configured, ceiling) + 300 s, 4 × timeout in use + 300 s).
+  - The stale-restore window comes from the configuration only:
+    max(`restore.stale_after_seconds`, 2 × max(`process_timeout`, ceiling)). **An explicit `stale_after_seconds` below
+    2 × `process_timeout` is now raised to it**, so an abandoned-restore check can no longer fire while a step may
+    still run (the safe direction). `0` (never stale) is kept.
+- **Store bounds.**
+  - A stored retention keeps at least the configured rule. With no configured rule it is ignored, unless the new
+    env-only `runtime_settings.allow_store_retention: true` is set.
+  - A stored statistics lock wait is capped at the configured one.
+- New optional constructor arguments (all last, all defaulting to the 1.39.1 behaviour):
+  - `$settings` on the classes that run subprocesses, on `SiteBackupManager` and on `LongRequestTimeLimitSubscriber`;
+  - `$accountSource` / `$logger` on `ChainRestorer` and `BinlogCapture`;
+  - `$binlogAccountSource` / `$restoreAccountSource` on `BinlogCheckCommand`.
+
 ## To 1.39.1
 
 From **1.39.0**:
@@ -241,7 +303,10 @@ year).
 **Masking-policy warning.** The text changed (it now says the data is complete and names
 `performance_schema.column_masking_policy`); match on "column masking policies" if you parse it. The grant documented
 before (`SELECT ON mysql.column_masking_policy`) fails with `ERROR 1146`: see
-[USAGE](USAGE.md#accounts-and-mysql-grants).
+[USAGE](USAGE.md#accounts-and-mysql-grants). When the masking warning is printed, the dump must end with
+`-- Dump completed`: with `--skip-comments` or `--compact` in `backup.database.extra_options` that trailer is missing
+and the dump now fails. Remove those options, or grant the account `SELECT` on
+`performance_schema.column_masking_policy` (ZFF-v-I3).
 
 ## To 1.38.2
 

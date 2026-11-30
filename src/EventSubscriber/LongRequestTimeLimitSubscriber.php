@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Nowo\SiteBackupBundle\EventSubscriber;
 
 use Closure;
+use Nowo\SiteBackupBundle\Settings\SiteBackupConfigProviderInterface;
 use Symfony\Component\EventDispatcher\Attribute\AsEventListener;
 use Symfony\Component\HttpKernel\Event\RequestEvent;
 use Symfony\Component\HttpKernel\KernelEvents;
@@ -24,7 +25,8 @@ use function str_starts_with;
  * mid-pipe (`MaxExecutionTimeError` in Symfony Process pipes). Every other request keeps the
  * host's normal limit.
  *
- * Stateless: configuration only.
+ * Stateless: configuration only. 1.40: without `bump_time_limit_seconds` the limit follows the runtime
+ * `process_timeout` of the settings port (asked on each matching request, REQ-RUNTIME-004).
  */
 // Before the router (32) and every SiteBackup gate. Registered only when bump_time_limit is true.
 #[AsEventListener(event: KernelEvents::REQUEST, method: 'onKernelRequest', priority: 512)]
@@ -39,11 +41,13 @@ final readonly class LongRequestTimeLimitSubscriber
     /**
      * @param list<string> $pathPrefixes setup / panel prefixes (incl. localized variants)
      * @param (Closure(int): mixed)|null $setTimeLimit test seam; default set_time_limit()
+     * @param SiteBackupConfigProviderInterface|null $settings when set, its process_timeout replaces $seconds
      */
     public function __construct(
         array $pathPrefixes,
         private int $seconds,
         ?Closure $setTimeLimit = null,
+        private ?SiteBackupConfigProviderInterface $settings = null,
     ) {
         $normalized = [];
         foreach ($pathPrefixes as $prefix) {
@@ -64,7 +68,7 @@ final readonly class LongRequestTimeLimitSubscriber
             return;
         }
 
-        ($this->setTimeLimit)(max(0, $this->seconds));
+        ($this->setTimeLimit)(max(0, $this->settings?->current()->processTimeout() ?? $this->seconds));
     }
 
     public function appliesTo(string $path): bool

@@ -12,6 +12,7 @@ use Nowo\SiteBackupBundle\Exception\BinlogFilterException;
 use Nowo\SiteBackupBundle\Exception\BinlogGapException;
 use Nowo\SiteBackupBundle\Exception\BinlogUnavailableException;
 use Psr\Clock\ClockInterface;
+use Psr\Log\LoggerInterface;
 use RuntimeException;
 use SensitiveParameter;
 use Symfony\Component\Clock\NativeClock;
@@ -60,6 +61,8 @@ final class BinlogCapture implements BinlogCaptureInterface
         private readonly Filesystem $filesystem = new Filesystem(),
         private readonly string $mode = IncrementalArtifact::FILTERED,
         private readonly array $tlsOptions = [],
+        private readonly ?string $accountSource = null,
+        private readonly ?LoggerInterface $logger = null,
     ) {
         if ($mode !== IncrementalArtifact::FILTERED && $mode !== IncrementalArtifact::RAW) {
             throw new InvalidArgumentException('backup.database.binlog_capture is filtered or raw.');
@@ -75,6 +78,10 @@ final class BinlogCapture implements BinlogCaptureInterface
         $refusal = AccountFallback::refusal($this->databaseUrl);
         if ($refusal !== null) {
             throw new BinlogUnavailableException($refusal);
+        }
+        // 1.40 (ZFJ-I1): no binlog_url set means the app account; say so once per process.
+        if ($this->accountSource === AccountFallback::SOURCE_UNSET) {
+            AccountFallback::noticeUnset(AccountFallback::BINLOG, $this->logger);
         }
         $this->tool->assertUsable();
         $version = MysqlToolVersion::oracleServer($this->server->version());

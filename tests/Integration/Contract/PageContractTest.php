@@ -36,7 +36,6 @@ use function array_filter;
 use function array_map;
 use function array_values;
 use function assert;
-use function class_exists;
 use function dirname;
 use function glob;
 use function password_hash;
@@ -310,7 +309,8 @@ final class PageContractTest extends PageContractTestCase
      */
     public function testSetupWizardRunsWithoutDatabase(): void
     {
-        self::assertFalse(class_exists('Doctrine\\DBAL\\Connection'), 'The bundle test suite runs without doctrine/dbal.');
+        // 1.40: doctrine/dbal is in the dev dependencies (through nowo-tech/instance-settings-bundle, REQ-RUNTIME-004);
+        // the flow below still gets no DBAL connection: file markers and file progress only.
 
         $this->initHarness();
         $setupDir = $this->harnessProjectDir . '/_setup';
