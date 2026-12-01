@@ -328,6 +328,22 @@ final class RemoteDrillTest extends TestCase
         self::assertSame([], $escrow->released);
         self::assertStringNotContainsString('DROP', (string) @file_get_contents($this->root . '/statements'), 'a schema it did not create is never dropped');
         self::assertSame([], glob($this->root . '/work/*') ?: []);
+
+        // ZGJ-L2: no DROP advice for a schema outside the drill prefix, nor for another failure than 1007.
+        foreach ([['other_schema', 'fail-create'], ['nowo_backup_drill', 'deny-create']] as [$schema, $marker]) {
+            @unlink($this->root . '/fail-create');
+            file_put_contents($this->root . '/' . $marker, '1');
+            try {
+                $this->remoteDrill(restricted: true, gate: $gate, escrow: $escrow)->drill(new RemoteDrillRequest('ops', backupId: $artifact->getId(), schema: $schema), approvalToken: 'tk-3');
+                self::fail('Expected InvalidArgumentException');
+            } catch (InvalidArgumentException $e) {
+                self::assertStringNotContainsString('DROP', $e->getMessage(), $schema . ' / ' . $marker);
+                self::assertStringContainsString('cannot be created on the drill account', $e->getMessage());
+                self::assertStringContainsString('No approval token was spent', $e->getMessage());
+            }
+            @unlink($this->root . '/' . $marker);
+        }
+        self::assertSame([], $gate->tokens);
     }
 
     public function testEscrowNeedsAValidApprovalAndIsWiped(): void
@@ -825,7 +841,7 @@ final class RemoteDrillTest extends TestCase
             db=""; sql=""
             for a in "\$@"; do case "\$a" in --execute=*) sql="\${a#--execute=}";; esac; db="\$a"; done
             case "\$sql" in
-              "CREATE DATABASE"*) if [ -f "{$root}/fail-create" ]; then echo "ERROR 1007 (HY000) at line 1: database exists" >&2; exit 1; fi; echo "\$sql" >> "{$root}/statements";;
+              "CREATE DATABASE"*) if [ -f "{$root}/fail-create" ]; then echo "ERROR 1007 (HY000) at line 1: database exists" >&2; exit 1; fi; if [ -f "{$root}/deny-create" ]; then echo "ERROR 1044 (42000) at line 1: access denied" >&2; exit 1; fi; echo "\$sql" >> "{$root}/statements";;
               "DROP DATABASE"*) echo "\$sql" >> "{$root}/statements";;
               *information_schema*) cat "{$root}/stats/\$db.names" 2>/dev/null;;
               *"UNION ALL"*|"SELECT '"*) sort "{$root}/stats/\$db.counts" 2>/dev/null;;

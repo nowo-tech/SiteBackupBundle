@@ -100,7 +100,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   free space fails) and a download deadline; checks size, SHA-256 and signature against the sidecar before
   decrypting; heartbeat during download, decryption, extraction and import (lock refreshed at most every 30 s);
   restores into the throwaway schema; removes the schema and the files on every exit path. The sidecar, the limits
-  and the schema are checked before an approval token is spent or the escrow read.
+  and the schema are checked before an approval token is spent or the escrow read. On this path a zip writes no more than it
+  declares (in total and per entry), and the `DROP DATABASE` advice is given only for an existing `nowo_backup_drill*`
+  schema (MySQL 1007).
 - Host ports with fail-closed defaults: `RemoteDrillSourceResolverInterface` (default: bundle backup ids under
   `backup.drill.remote.prefix`; no runs, no tenants), `DrillApprovalGateInterface` (default: refuses every token) and
   `ArchivePasswordEscrowInterface` (default: refuses). The escrowed password is read only after a single-use approval

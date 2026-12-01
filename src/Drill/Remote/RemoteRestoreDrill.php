@@ -61,6 +61,8 @@ use function mb_substr;
 use function preg_match;
 use function random_bytes;
 use function sprintf;
+use function str_contains;
+use function str_starts_with;
 use function stream_get_meta_data;
 use function stream_set_timeout;
 use function strlen;
@@ -297,14 +299,19 @@ final class RemoteRestoreDrill implements RemoteRestoreDrillInterface
     }
 
     /**
-     * Creates the throwaway schema before any token is spent (ZGF-L4), with a message that says what to do.
+     * Creates the throwaway schema before any token is spent (ZGF-L4). The `DROP DATABASE` advice is given only for
+     * MySQL error 1007 ("database exists") on a drill-named schema (ZGJ-L2): never for another schema or failure.
      */
     private function createSchema(string $schema): void
     {
         try {
             $this->drill->createSchema($schema);
         } catch (DumpFailedException $e) {
-            throw new InvalidArgumentException(sprintf('The drill schema "%s" cannot be created: another drill is using it, or a killed drill left it behind (drop it on the drill account: DROP DATABASE `%s`). No approval token was spent and the escrow was not read.', $schema, $schema), 0, $e);
+            if (str_contains($e->getMessage(), 'ERROR 1007 ') && str_starts_with($schema, RemoteDrillRequest::DEFAULT_SCHEMA)) {
+                throw new InvalidArgumentException(sprintf('The drill schema "%s" already exists: another drill is using it, or a killed drill left it behind (when no drill runs, drop it on the drill account: DROP DATABASE `%s`). No approval token was spent and the escrow was not read.', $schema, $schema), 0, $e);
+            }
+
+            throw new InvalidArgumentException(sprintf('The drill schema "%s" cannot be created on the drill account (check its grants and the schema name). No approval token was spent and the escrow was not read.', $schema), 0, $e);
         }
     }
 

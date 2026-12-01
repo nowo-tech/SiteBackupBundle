@@ -537,6 +537,37 @@ final class ZipDeclaredSizeTest extends TestCase
         return array_keys($files);
     }
 
+    /**
+     * ZGJ-L1: on the remote drill path (a free-space budget), the bytes written are held to the declared total and
+     * each entry to its declared size, so they never exceed what the budget approved.
+     */
+    public function testTheRemoteDrillPathWritesNoMoreThanTheZipDeclares(): void
+    {
+        $zip = $this->root . '/in/understated.zip';
+        $this->writeZip($zip, [
+            ['name' => 'MANIFEST.json', 'data' => '{"checksums":{}}'],
+            ['name' => 'database/dump.sql', 'data' => str_repeat('x', 50_000), 'declared' => 100],
+        ]);
+        $approved = [];
+        $work     = $this->root . '/drill';
+        mkdir($work, 0o700);
+        try {
+            $this->archiver()->unpackForDrill($zip, (string) hash_file('sha256', $zip), [], null, $work, null, static function (int $bytes) use (&$approved): void {
+                $approved[] = $bytes;
+            });
+            self::fail('Expected UnsafeArchiveException');
+        } catch (UnsafeArchiveException $e) {
+            self::assertStringContainsString('backup.extract_limits', $e->getMessage());
+        }
+        self::assertSame([strlen('{"checksums":{}}') + 100], $approved);
+        self::assertFileDoesNotExist($work . '/payload/database/dump.sql', 'the understated entry is removed');
+
+        // The same archive without a budget (import, verify) is still held only to backup.extract_limits.
+        $destination = $this->root . '/plain';
+        $this->archiver()->extractTo($this->artifact($zip), $destination);
+        self::assertSame(50_000, filesize($destination . '/database/dump.sql'));
+    }
+
     private function archiver(): BackupArchiver
     {
         return new BackupArchiver($this->root . '/project', $this->root . '/storage', [], [], null, 60, clock: new MockClock(), workDir: $this->root . '/work', extractLimits: ['max_bytes' => self::LIMIT]);

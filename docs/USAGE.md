@@ -376,6 +376,12 @@ or failed). The JSON report is the local one plus four fields: `drill_id`, `remo
 whether the archive is signed or not. A host that sets `backup.drill.remote.prefix`, or aliases one of the ports
 below, without a drill account fails at container build. An env placeholder is checked again at run time.
 
+**Throwaway schema.** The default is `nowo_backup_drill` (`RemoteDrillRequest::DEFAULT_SCHEMA`); `--schema` on the
+console, or `schema:` in the request, overrides it. Grant the drill account only that prefix, for example
+``GRANT ALL ON `nowo\_backup\_drill%`.* TO 'drill'@'%'``, so it can create and drop the drill schemas and touch
+nothing else. A second drill on the same schema fails cleanly before it spends a token. The `DROP DATABASE` advice in
+that error is given only for an existing schema (MySQL error 1007) whose name starts with `nowo_backup_drill`.
+
 ```bash
 # A bundle backup id under backup.drill.remote.prefix on the configured remote target:
 bin/console nowo:site-backup:drill 20261201-030000-1a2b3c4d --remote --json

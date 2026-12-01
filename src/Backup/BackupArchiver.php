@@ -2261,7 +2261,10 @@ final class BackupArchiver
             }
 
             // EO-I1: wrong passwords and tampered AES entries were told apart by ZipAesAuthenticator above.
-            $this->writeZipEntries($zip, $destination, $this->decompressedLimit((int) @filesize($archive)), $tick);
+            // ZGJ-L1: with a free-space budget (remote drill), no more than the declared total is written, and no entry
+            // more than it declares, so what reaches the disk never exceeds what the budget approved.
+            $limit = $this->decompressedLimit((int) @filesize($archive));
+            $this->writeZipEntries($zip, $destination, $budget instanceof Closure ? min($limit, $total) : $limit, $tick, $budget instanceof Closure);
         } finally {
             $zip->close();
         }
@@ -2275,8 +2278,9 @@ final class BackupArchiver
      */
     /**
      * @param (callable(): void)|null $tick 1.41+: called after each entry
+     * @param bool $declaredSizes 1.41+ (ZGJ-L1): hold each entry to the size it declares
      */
-    private function writeZipEntries(ZipArchive $zip, string $destination, int $limit, ?callable $tick = null): void
+    private function writeZipEntries(ZipArchive $zip, string $destination, int $limit, ?callable $tick = null, bool $declaredSizes = false): void
     {
         $written = 0;
         /** @var array<string, true> $created what this call created, parents first */
@@ -2299,7 +2303,8 @@ final class BackupArchiver
                     throw new RuntimeException('zip extract failed.');
                 }
                 $directory = $this->makeZipDirectories($destination, $segments, $created);
-                $written += $this->writeZipEntry($zip, $i, $stat, $directory . '/' . $file, $limit - $written, $created);
+                $room      = $declaredSizes ? min($limit - $written, (int) $stat['size']) : $limit - $written;
+                $written += $this->writeZipEntry($zip, $i, $stat, $directory . '/' . $file, $room, $created);
                 if ($tick !== null) {
                     $tick();
                 }

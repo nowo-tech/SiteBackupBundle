@@ -422,7 +422,7 @@ final class Configuration implements ConfigurationInterface
                                         ->thenInvalid('backup.drill.remote.prefix must be empty or a relative prefix ending with "/" (no "..").')
                                     ->end()
                                 ->end()
-                                ->integerNode('max_archive_bytes')->info('Largest remote archive the drill downloads (default 50 GiB). The work directory also needs 3 × the archive size free.')->defaultValue(RemoteRestoreDrill::DEFAULT_MAX_ARCHIVE_BYTES)->min(1)->end()
+                                ->integerNode('max_archive_bytes')->info('Largest remote archive the drill downloads (default 50 GiB). The work directory needs 2 × the archive size free before the download, and the decompressed size before extraction.')->defaultValue(RemoteRestoreDrill::DEFAULT_MAX_ARCHIVE_BYTES)->min(1)->end()
                                 ->integerNode('download_timeout')->info('Seconds the whole download may take (also the stream read timeout).')->defaultValue(RemoteRestoreDrill::DEFAULT_DOWNLOAD_TIMEOUT)->min(1)->max(86400)->end()
                                 ->integerNode('approval_max_ttl')->info('Longest lifetime (expires_at - issued_at) of a drill approval the bundle accepts before it reads the escrowed archive password.')->defaultValue(RemoteRestoreDrill::DEFAULT_APPROVAL_MAX_TTL)->min(30)->max(3600)->end()
                             ->end()
