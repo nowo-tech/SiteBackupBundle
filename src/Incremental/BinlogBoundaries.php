@@ -6,7 +6,6 @@ namespace Nowo\SiteBackupBundle\Incremental;
 
 use RuntimeException;
 
-use function array_search;
 use function count;
 use function fclose;
 use function fgets;
@@ -14,7 +13,6 @@ use function filesize;
 use function fopen;
 use function fread;
 use function fseek;
-use function in_array;
 use function is_array;
 use function is_int;
 use function preg_match;
@@ -37,7 +35,7 @@ use function unpack;
  * - {@see self::recorded()}: the boundary sequence recorded at capture time for the filtered events file
  *   (`events.idx`, covered by the archive checksums), one list per input file.
  *
- * One instance per filter run (stateful cursor, never shared).
+ * One instance per filter run (stateful cursor, never shared). Every `# at` line is checked in constant time (1.41.1).
  */
 final class BinlogBoundaries
 {
@@ -47,6 +45,14 @@ final class BinlogBoundaries
 
     /** @var list<list<array{0: int, 1: int}>> */
     private array $files = [];
+
+    /**
+     * Per raw log: event start => index of its first event, built once on first use (1.41.1: `rawAt()` was a scan of
+     * every event of the log on every `# at` line, quadratic in the events of a log).
+     *
+     * @var array<int, array<int, int>>
+     */
+    private array $starts = [];
 
     /** @var list<list<array{0: int, 1: ?int}>> */
     private array $sequences = [];
@@ -270,15 +276,11 @@ final class BinlogBoundaries
             $this->phase = 'fde'; // @igor-ignore - Per-run cursor: one instance per filter run, never a service.
             $events      = $this->files[$this->file];
         }
-        $starts = [];
-        foreach ($events as [$start]) {
-            $starts[] = $start;
-        }
 
         switch ($this->phase) {
             case 'fde':
                 // The format description is printed first, labelled with any event start of its log.
-                if ($events === [] || !in_array($position, $starts, true)) {
+                if ($events === [] || !isset($this->startsOf($events)[$position])) {
                     return sprintf('"# at %d" is not an event start of the log', $position);
                 }
                 $this->phase          = 'fde-header'; // @igor-ignore - Per-run cursor: one instance per filter run, never a service.
@@ -289,8 +291,8 @@ final class BinlogBoundaries
             case 'fde-header':
                 return 'the format description has no header';
             case 'seek':
-                $index = array_search($position, $starts, true);
-                if ($position !== $this->startPosition || !is_int($index)) {
+                $index = $this->startsOf($events)[$position] ?? null;
+                if ($position !== $this->startPosition || $index === null) {
                     return sprintf('"# at %d" is not the start position', $position);
                 }
                 $this->pointer = $index; // @igor-ignore - Per-run cursor: one instance per filter run, never a service.
@@ -307,5 +309,25 @@ final class BinlogBoundaries
         $this->awaitingHeader = true; // @igor-ignore - Per-run cursor: one instance per filter run, never a service.
 
         return null;
+    }
+
+    /**
+     * Event start => index of the first event starting there, for the current log (built once per log and run).
+     *
+     * @param list<array{0: int, 1: int}> $events the events of the current log
+     *
+     * @return array<int, int>
+     */
+    private function startsOf(array $events): array
+    {
+        if (!isset($this->starts[$this->file])) {
+            $starts = [];
+            foreach ($events as $index => [$start]) {
+                $starts[$start] ??= $index;
+            }
+            $this->starts[$this->file] = $starts; // @igor-ignore - Per-run cursor: one instance per filter run, never a service.
+        }
+
+        return $this->starts[$this->file];
     }
 }
