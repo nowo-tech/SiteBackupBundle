@@ -108,7 +108,9 @@ final class DddHostKernel extends Kernel
                 'access_gate'           => PortHostAccessGate::class,
                 'actor_resolver'        => PortHostActorResolver::class,
             ],
-            'setup' => [
+            // 1.41: remote drills always run on a dedicated drill account (no password: wiring only).
+            'backup' => ['drill' => ['database_url' => 'mysql://drill@127.0.0.1:3306/nowo_backup_drill_home']],
+            'setup'  => [
                 'enabled'           => true,
                 'admin_provisioner' => TypedHostProvisioner::class,
                 'dbal_connection'   => 'app.ops_connection',

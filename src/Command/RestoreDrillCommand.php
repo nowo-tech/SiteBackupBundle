@@ -132,7 +132,7 @@ final class RestoreDrillCommand extends Command
             $stdin = $input instanceof StreamableInputInterface ? $input->getStream() : null;
             $stdin ??= defined('STDIN') ? STDIN : null;
             $password = PasswordInput::read($input, $stdin);
-            $report   = $remote->drill($request, $password, $escrow ? $this->readToken($stdin) : null)->report;
+            $result   = $remote->drill($request, $password, $escrow ? $this->readToken($stdin) : null);
         } catch (Throwable $e) {
             $io->error(SecretRedactor::redact($e->getMessage()));
 
@@ -141,7 +141,7 @@ final class RestoreDrillCommand extends Command
             $password?->wipe();
         }
 
-        return $this->render($input, $output, $io, $report);
+        return $this->render($input, $output, $io, $result->report, $result->toArray());
     }
 
     /**
@@ -159,10 +159,13 @@ final class RestoreDrillCommand extends Command
         return rtrim($line, "\r\n");
     }
 
-    private function render(InputInterface $input, OutputInterface $output, SymfonyStyle $io, DrillReport $report): int
+    /**
+     * @param array<string, mixed>|null $json 1.41+: the remote drill's report (the local one plus remote fields)
+     */
+    private function render(InputInterface $input, OutputInterface $output, SymfonyStyle $io, DrillReport $report, ?array $json = null): int
     {
         if ((bool) $input->getOption('json')) {
-            $output->writeln((string) json_encode($report->toArray(), JSON_INVALID_UTF8_SUBSTITUTE));
+            $output->writeln((string) json_encode($json ?? $report->toArray(), JSON_INVALID_UTF8_SUBSTITUTE));
         } elseif ($report->passed) {
             $io->success(sprintf('Drill passed: %d tables match (%.1f s).', $report->tablesChecked, $report->durationSeconds));
         } else {

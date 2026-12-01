@@ -16,6 +16,7 @@ use Nowo\SiteBackupBundle\Event\RemoteDrillFinishedEvent;
 use Nowo\SiteBackupBundle\Event\RemoteDrillRequestedEvent;
 use Nowo\SiteBackupBundle\Event\RemoteDrillStartedEvent;
 use Nowo\SiteBackupBundle\Exception\CorruptArchiveException;
+use Nowo\SiteBackupBundle\Exception\DumpFailedException;
 use Nowo\SiteBackupBundle\Exception\InsufficientDiskException;
 use Nowo\SiteBackupBundle\Exception\RemoteDrillDeniedException;
 use Nowo\SiteBackupBundle\Exception\RemoteTargetException;
@@ -26,7 +27,6 @@ use Nowo\SiteBackupBundle\Model\ArchivePassword;
 use Nowo\SiteBackupBundle\Remote\BackupRemoteTargetInterface;
 use Nowo\SiteBackupBundle\Remote\RemoteBackupPublisher;
 use Nowo\SiteBackupBundle\Remote\RemoteObject;
-use Nowo\SiteBackupBundle\Signing\BackupSigner;
 use Psr\Clock\ClockInterface;
 use Psr\EventDispatcher\EventDispatcherInterface;
 use RuntimeException;
@@ -73,25 +73,27 @@ use const JSON_THROW_ON_ERROR;
  * stored on a remote target (see {@see RemoteRestoreDrillInterface}).
  *
  * Order, fail closed at every step:
- * 1. {@see RemoteDrillRequestedEvent}; the schema is checked, the host's {@see RemoteDrillSourceResolverInterface}
- *    authorises and locates the run, and the result must name the requested run / backup / tenant;
+ * 1. {@see RemoteDrillRequestedEvent}; the schema is checked; the drill account `backup.drill.database_url` is
+ *    required (owner decision 2026-12-01: never the live account); the host's
+ *    {@see RemoteDrillSourceResolverInterface} authorises and locates the run, and its answer must name the requested
+ *    run / backup / tenant;
  * 2. one drill per run: a {@see BackupOperationLock} on a key derived from {@see RemoteDrillRequest::subject()}
  *    (symfony/lock store when configured, else a `flock()` in storage_dir);
- * 3. with an approval token only: {@see DrillApprovalGateInterface::consume()} (single use, bound to the subject and
+ * 3. before any token is spent or escrow read (ZGF-I4 / L4): the sidecar must record the size and SHA-256 and match
+ *    the object; size limit; free space for the download and its decrypted copy; the throwaway schema is created
+ *    (a second drill on the same schema, or one left by a killed drill, fails here);
+ * 4. with an approval token only: {@see DrillApprovalGateInterface::consume()} (single use, bound to the subject and
  *    the operator, short lived; checked again here), {@see RemoteDrillApprovedEvent}, then the escrow is read;
- * 4. {@see RemoteDrillStartedEvent}; the sidecar must record the size and SHA-256 and match the object; size limit
- *    and free-space check; streamed download into a private (0700) directory, file 0600, with a deadline; size and
- *    SHA-256 compared before anything is decrypted; signature checked when required;
- * 5. decrypt and extract with the import guards, restore into the throwaway schema, compare, drop the schema;
- * 6. the temporary directory is removed and the escrowed password wiped in `finally`;
+ * 5. {@see RemoteDrillStartedEvent}; streamed download into a private (0700) directory, file 0600, with a deadline;
+ *    size and SHA-256 compared before anything is decrypted; signature checked when required;
+ * 6. decrypt and extract with the import guards and a free-space check on the decompressed size (ZGF-L2), with the
+ *    heartbeat (ZGF-L3); restore into the throwaway schema, compare;
+ * 7. in `finally`: the escrowed password is wiped, the schema dropped, the temporary directory removed;
  *    {@see RemoteDrillFinishedEvent} or {@see RemoteDrillFailedEvent} (redacted).
- *
- * A remote archive is foreign data (EO-R1): it is drilled with the restricted `backup.drill.database_url` account,
- * or with the live account only when its signature was verified with a configured key.
  *
  * Worker mode: no state is kept on the service between calls; the lock handle, the password and the temporary
  * directory belong to one call. A killed process leaves an owner-tagged directory that `nowo:site-backup:cleanup`
- * removes, and possibly the throwaway schema (the next drill on it refuses to reuse it).
+ * removes, and possibly the throwaway schema (the next drill on it fails before spending its token; drop it by hand).
  */
 final class RemoteRestoreDrill implements RemoteRestoreDrillInterface
 {
@@ -101,8 +103,13 @@ final class RemoteRestoreDrill implements RemoteRestoreDrillInterface
 
     public const DEFAULT_APPROVAL_MAX_TTL = 900;
 
-    /** Free space the work directory needs, in archive sizes: the download, its decrypted copy and the dump. */
-    public const DISK_FACTOR = 3;
+    /** Free space needed before the download, in archive sizes: the download and its decrypted copy. */
+    public const DISK_FACTOR = 2;
+
+    /** Shortest interval between two lock refreshes of the heartbeat (ZGF-I1). */
+    public const LOCK_REFRESH_SECONDS = 30;
+
+    public const ACCOUNT_REQUIRED = 'Remote restore drills always run on backup.drill.database_url (an account granted only on the drill schemas), never on the live account: configure it.';
 
     private const CHUNK_BYTES = 1024 * 1024;
 
@@ -132,7 +139,6 @@ final class RemoteRestoreDrill implements RemoteRestoreDrillInterface
         private readonly int $maxArchiveBytes = self::DEFAULT_MAX_ARCHIVE_BYTES,
         private readonly int $downloadTimeoutSeconds = self::DEFAULT_DOWNLOAD_TIMEOUT,
         private readonly int $approvalMaxTtlSeconds = self::DEFAULT_APPROVAL_MAX_TTL,
-        private readonly ?BackupSigner $signer = null,
         private readonly ?EventDispatcherInterface $eventDispatcher = null,
         private readonly ClockInterface $clock = new NativeClock(),
         private readonly Filesystem $filesystem = new Filesystem(),
@@ -142,8 +148,7 @@ final class RemoteRestoreDrill implements RemoteRestoreDrillInterface
 
     public function drill(RemoteDrillRequest $request, #[SensitiveParameter] ?ArchivePassword $password = null, #[SensitiveParameter] ?string $approvalToken = null, ?callable $tick = null): RemoteDrillReport
     {
-        $drillId  = bin2hex(random_bytes(8));
-        $escrowed = null;
+        $drillId = bin2hex(random_bytes(8));
         $this->eventDispatcher?->dispatch(new RemoteDrillRequestedEvent($drillId, $request));
 
         try {
@@ -154,21 +159,14 @@ final class RemoteRestoreDrill implements RemoteRestoreDrillInterface
                 throw new RemoteDrillDeniedException('The approval token is empty.');
             }
             $this->drill->assertSchema($request->schema);
-            if (!$this->drill->usesRestrictedAccount() && !($this->signer?->canVerify() ?? false)) {
-                throw new InvalidArgumentException($this->foreignRefusal());
+            if (!$this->drill->usesRestrictedAccount()) {
+                throw new InvalidArgumentException(self::ACCOUNT_REQUIRED);
             }
             $source = $this->resolve($request);
 
             $lock = $this->lock($request)->acquire();
             try {
-                if ($approvalToken !== null) {
-                    $approval = $this->approve($approvalToken, $request);
-                    $this->eventDispatcher?->dispatch(new RemoteDrillApprovedEvent($drillId, $request, $approval->approvedBy, $approval->expiresAt));
-                    $escrowed = $this->escrow->release($source, $approval);
-                    $password = $escrowed;
-                }
-                $this->eventDispatcher?->dispatch(new RemoteDrillStartedEvent($drillId, $request, $source->key, $escrowed instanceof ArchivePassword));
-                $result = $this->run($drillId, $request, $source, $password, $escrowed instanceof ArchivePassword, $this->beat($lock, $tick));
+                $result = $this->run($drillId, $request, $source, $password, $approvalToken, $this->beat($lock, $tick));
             } finally {
                 $lock->release();
             }
@@ -176,18 +174,11 @@ final class RemoteRestoreDrill implements RemoteRestoreDrillInterface
             $this->eventDispatcher?->dispatch(new RemoteDrillFailedEvent($drillId, $request, SecretRedactor::fromThrowable($e), $e::class));
 
             throw $e;
-        } finally {
-            $escrowed?->wipe();
         }
 
         $this->eventDispatcher?->dispatch(new RemoteDrillFinishedEvent($drillId, $request, $result->report));
 
         return $result;
-    }
-
-    private function foreignRefusal(): string
-    {
-        return 'Drilling a remote archive needs backup.drill.database_url (an account granted only on the drill schema), or a signature verified with backup.signing: with the live account a hostile dump could write to the live database.';
     }
 
     /**
@@ -241,14 +232,22 @@ final class RemoteRestoreDrill implements RemoteRestoreDrillInterface
     }
 
     /**
+     * Heartbeat: the host's tick every time, the lock refresh at most every {@see self::LOCK_REFRESH_SECONDS} (ZGF-I1).
+     *
      * @param (callable(): void)|null $tick
      *
      * @return Closure(): void
      */
     private function beat(BackupOperationLockHandle $lock, ?callable $tick): Closure
     {
-        return static function () use ($lock, $tick): void {
-            $lock->refresh();
+        $last = null;
+
+        return static function () use ($lock, $tick, &$last): void {
+            $now = hrtime(true);
+            if ($last === null || $now - $last >= self::LOCK_REFRESH_SECONDS * 1_000_000_000) {
+                $lock->refresh();
+                $last = $now;
+            }
             if ($tick !== null) {
                 $tick();
             }
@@ -258,35 +257,63 @@ final class RemoteRestoreDrill implements RemoteRestoreDrillInterface
     /**
      * @param Closure(): void $beat
      */
-    private function run(string $drillId, RemoteDrillRequest $request, RemoteDrillSource $source, #[SensitiveParameter] ?ArchivePassword $password, bool $escrowUsed, Closure $beat): RemoteDrillReport
+    private function run(string $drillId, RemoteDrillRequest $request, RemoteDrillSource $source, #[SensitiveParameter] ?ArchivePassword $password, #[SensitiveParameter] ?string $approvalToken, Closure $beat): RemoteDrillReport
     {
-        $started = hrtime(true);
-        $work    = PrivateTempDirectory::createOwned(self::WORK_PREFIX, $this->workDir);
+        $started  = hrtime(true);
+        $work     = PrivateTempDirectory::createOwned(self::WORK_PREFIX, $this->workDir);
+        $created  = false;
+        $escrowed = null;
 
         try {
-            [$archive, $sha256, $sidecar] = $this->fetch($source, $work, $beat);
-            $unpacked                     = $this->archiver->unpackForDrill($archive, $sha256, $sidecar, $password, $work);
-            $this->filesystem->remove($archive);
-            if (!$unpacked['signed'] && !$this->drill->usesRestrictedAccount()) {
-                throw new InvalidArgumentException($this->foreignRefusal());
+            [$sha256, $size, $sidecar] = $this->inspect($source, $work);
+            $this->createSchema($request->schema);
+            $created = true;
+
+            if ($approvalToken !== null) {
+                $approval = $this->approve($approvalToken, $request);
+                $this->eventDispatcher?->dispatch(new RemoteDrillApprovedEvent($drillId, $request, $approval->approvedBy, $approval->expiresAt));
+                $escrowed = $this->escrow->release($source, $approval);
+                $password = $escrowed;
             }
+            $this->eventDispatcher?->dispatch(new RemoteDrillStartedEvent($drillId, $request, $source->key, $escrowed instanceof ArchivePassword));
+
+            $archive  = $this->download($source, $work, $sha256, $size, $beat);
+            $unpacked = $this->archiver->unpackForDrill($archive, $sha256, $sidecar, $password, $work, $beat, $this->budget($work));
+            $this->filesystem->remove($archive);
             $expected = RestoreDrill::expectedStats($unpacked['meta']);
-            $report   = $this->drill->drillDump($unpacked['payload'] . '/database/dump.sql', $expected, $request->schema, $request->rowTolerance, $beat, $started);
+            $report   = $this->drill->importAndCompare($unpacked['payload'] . '/database/dump.sql', $expected, $request->schema, $request->rowTolerance, $beat, $started);
         } finally {
-            $this->filesystem->remove($work);
+            $escrowed?->wipe();
+            try {
+                if ($created) {
+                    $this->drill->dropSchema($request->schema);
+                }
+            } finally {
+                $this->filesystem->remove($work);
+            }
         }
 
-        return new RemoteDrillReport($drillId, $report, $source->key, $unpacked['signed'], $escrowUsed);
+        return new RemoteDrillReport($drillId, $report, $source->key, $unpacked['signed'], $escrowed instanceof ArchivePassword);
     }
 
     /**
-     * Downloads the archive into $work after checking it against its sidecar; verifies size and SHA-256.
-     *
-     * @param Closure(): void $beat
-     *
-     * @return array{0: string, 1: string, 2: array<string, mixed>} path, SHA-256, sidecar
+     * Creates the throwaway schema before any token is spent (ZGF-L4), with a message that says what to do.
      */
-    private function fetch(RemoteDrillSource $source, string $work, Closure $beat): array
+    private function createSchema(string $schema): void
+    {
+        try {
+            $this->drill->createSchema($schema);
+        } catch (DumpFailedException $e) {
+            throw new InvalidArgumentException(sprintf('The drill schema "%s" cannot be created: another drill is using it, or a killed drill left it behind (drop it on the drill account: DROP DATABASE `%s`). No approval token was spent and the escrow was not read.', $schema, $schema), 0, $e);
+        }
+    }
+
+    /**
+     * Checks the archive against its sidecar and the limits, without downloading it (before the escrow, ZGF-I4).
+     *
+     * @return array{0: string, 1: int, 2: array<string, mixed>} SHA-256, size, sidecar
+     */
+    private function inspect(RemoteDrillSource $source, string $work): array
     {
         $target = $source->target;
         $object = $this->remote('head', static fn (): ?RemoteObject => $target->head($source->key));
@@ -310,14 +337,44 @@ final class RemoteRestoreDrill implements RemoteRestoreDrillInterface
         if ($size > $this->maxArchiveBytes) {
             throw new RemoteTargetException(sprintf('The remote archive (%d bytes) is larger than backup.drill.remote.max_archive_bytes (%d bytes).', $size, $this->maxArchiveBytes));
         }
-        $needed = $size * self::DISK_FACTOR;
-        $free   = ($this->freeSpace ?? static fn (string $dir): float|false => @disk_free_space($dir))($work);
-        if ($free !== false && $free < $needed) {
-            throw new InsufficientDiskException('the drill work directory', $needed, (int) $free);
-        }
+        $this->assertFreeSpace($work, $size * self::DISK_FACTOR);
 
-        $path = $work . '/archive';
-        $out  = @fopen($path, 'x');
+        return [$sha, $size, $sidecar];
+    }
+
+    /**
+     * Free-space check of the work directory; an unknown free space fails too (ZGF-L2).
+     */
+    private function assertFreeSpace(string $work, int $needed): void
+    {
+        $free = ($this->freeSpace ?? static fn (string $dir): float|false => @disk_free_space($dir))($work);
+        if ($free === false || $free < $needed) {
+            throw new InsufficientDiskException('the drill work directory', $needed, $free === false ? 0 : (int) $free);
+        }
+    }
+
+    /**
+     * The archiver calls it with the decompressed size before it extracts anything (ZGF-L2).
+     *
+     * @return Closure(int): void
+     */
+    private function budget(string $work): Closure
+    {
+        return function (int $bytes) use ($work): void {
+            $this->assertFreeSpace($work, $bytes);
+        };
+    }
+
+    /**
+     * Streams the archive into $work and verifies size and SHA-256.
+     *
+     * @param Closure(): void $beat
+     */
+    private function download(RemoteDrillSource $source, string $work, string $sha, int $size, Closure $beat): string
+    {
+        $target = $source->target;
+        $path   = $work . '/archive';
+        $out    = @fopen($path, 'x');
         if ($out === false) {
             throw new RuntimeException('Unable to create the drill download file.');
         }
@@ -362,7 +419,7 @@ final class RemoteRestoreDrill implements RemoteRestoreDrillInterface
             throw new CorruptArchiveException('The downloaded archive does not match the size and SHA-256 recorded in its sidecar.', CorruptArchiveException::CHECKSUM);
         }
 
-        return [$path, $sha, $sidecar];
+        return $path;
     }
 
     /**
@@ -397,8 +454,8 @@ final class RemoteRestoreDrill implements RemoteRestoreDrillInterface
     }
 
     /**
-     * Runs a target call; a host exception becomes a redacted {@see RemoteTargetException}, never chained (its message
-     * or trace may hold signed URLs or headers).
+     * Runs a target call; a host exception becomes a redacted {@see RemoteTargetException} that is never chained
+     * (ZGF-L1: its message or trace may hold signed URLs or headers).
      *
      * @template T
      *
@@ -413,7 +470,12 @@ final class RemoteRestoreDrill implements RemoteRestoreDrillInterface
         } catch (RemoteTargetException $e) {
             throw $e;
         } catch (Throwable $e) {
-            throw new RemoteTargetException(sprintf('Remote %s failed (%s): %s', $operation, $e::class, mb_substr(SecretRedactor::redact($e->getMessage()), 0, 300)), $e->getCode(), $e);
+            throw $this->wrap($operation, $e);
         }
+    }
+
+    private function wrap(string $operation, Throwable $e): RemoteTargetException
+    {
+        return new RemoteTargetException(sprintf('Remote %s failed (%s): %s', $operation, $e::class, mb_substr(SecretRedactor::redact($e->getMessage()), 0, 300)));
     }
 }

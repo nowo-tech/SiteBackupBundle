@@ -300,6 +300,7 @@ These 121 `src/` files were added by releases after the last review. Each row ma
 | `Database/TableStatsCollector.php` | FR-CG-007 |
 | `DependencyInjection/Compiler/LegacyPortDeprecationPass.php` | FR-SEC-002 |
 | `DependencyInjection/Compiler/PortAliasValidityPass.php` | FR-SEC-002 |
+| `DependencyInjection/Compiler/RemoteDrillAccountPass.php` | 011 FR-008 |
 | `DependencyInjection/Compiler/SetupReopenDetectorsPass.php` | FR-SEC-002 |
 | `DependencyInjection/Compiler/SetupStepsPass.php` | FR-SEC-002 |
 | `Drill/DrillAccount.php` | FR-DRILL-001 (1.39, 009 FR-013) |

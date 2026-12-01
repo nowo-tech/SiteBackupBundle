@@ -50,7 +50,16 @@ An operator clicks "Drill this run". The owner approves it, and the host issues 
   - One drill per run. The lock `<backup.lock.key>.drill.<hash>` is taken before the token is consumed, and refreshed on each heartbeat.
   - No state is kept on services, so the drill is worker-mode safe.
 - **FR-007** (audit): The bundle dispatches the events `RemoteDrillRequested`, `RemoteDrillApproved`, `RemoteDrillStarted`, `RemoteDrillFinished` and `RemoteDrillFailed`. They carry ids only, and a failure carries a redacted message.
-- **FR-008** (EO-R1): A remote archive is drilled on `backup.drill.database_url`. It can be drilled on the live account only when a configured key verified its signature.
+- **FR-008** (EO-R1, owner decision 2026-12-01): A remote archive is always drilled on `backup.drill.database_url`, never on the live account, signed or not. This is checked at container build (`RemoteDrillAccountPass`) when the remote drill is set up, and at run time.
+- **FR-010** (owner decision 2026-12-01): The remote JSON report is the local one plus `drill_id`, `remote_key`, `signature_verified` and `escrow_used`. The local drill's JSON is unchanged.
+- **FR-011** (audit ZGF):
+  - M1: `signature_verified` is true only after a successful `BackupSigner::verify()`, and the signature is read where the check reads it.
+  - L1: host exceptions are never chained.
+  - L2: free space is checked twice. Before the download it must cover 2 × the archive. Before extraction it must cover the decompressed size. An unknown free space fails.
+  - L3: the heartbeat runs during decryption and extraction too.
+  - L4 / I4: the sidecar, the limits and the schema creation run before the token is consumed.
+  - I1: the lock is refreshed at most every 30 s.
+  - I2 / I3 / I5: documented in SECURITY and USAGE.
 - **FR-009** (REQ-RUNTIME-004): The new settings `backup.drill.remote.*` are env-only security limits, declared in `SiteBackupSettings` and in the CONFIGURATION table.
 
 ## Success Criteria

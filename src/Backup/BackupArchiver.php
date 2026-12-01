@@ -628,28 +628,25 @@ final class BackupArchiver
      *
      * @param string $sha256 SHA-256 of the file, already compared with the stored checksum by the caller
      * @param array<string, mixed> $sidecar the archive's remote `.backup.json`
+     * @param (callable(): void)|null $tick heartbeat while decrypting and extracting (ZGF-L3)
+     * @param (Closure(int): void)|null $budget called with the expected decompressed size before anything is
+     *                                          extracted; throws to stop (ZGF-L2 free-space check)
      *
      * @throws CorruptArchiveException|FormatUnavailableException|UnsafeArchiveException|WrongPasswordException
      *
-     * @return array{meta: array<string, mixed>, payload: string, signed: bool} MANIFEST meta, extracted tree, whether a
-     *                                                                          signature was verified
+     * @return array{meta: array<string, mixed>, payload: string, signed: bool} MANIFEST meta, extracted tree, and true
+     *                                                                          only when a signature verified (ZGF-M1)
      */
-    public function unpackForDrill(string $path, string $sha256, array $sidecar, #[SensitiveParameter] ?ArchivePassword $password, string $workDir): array
+    public function unpackForDrill(string $path, string $sha256, array $sidecar, #[SensitiveParameter] ?ArchivePassword $password, string $workDir, ?callable $tick = null, ?Closure $budget = null): array
     {
-        $signatureError = $this->signatureError($sidecar, $sha256, null);
+        [$signatureError, $verified] = $this->signatureCheck($sidecar, $sha256, null);
         if ($signatureError !== null) {
             throw new CorruptArchiveException($signatureError, CorruptArchiveException::SIGNATURE);
         }
-        $payload   = $workDir . '/payload';
-        $unpacked  = $this->unpack($path, $password, $workDir, $payload);
-        $signature = $sidecar['signature'] ?? null;
+        $payload  = $workDir . '/payload';
+        $unpacked = $this->unpack($path, $password, $workDir, $payload, false, $tick, $budget);
 
-        return [
-            'meta'    => $unpacked['original'],
-            'payload' => $payload,
-            // signatureError() returned null: a present signature was verified whenever a key can verify it.
-            'signed' => is_string($signature) && $signature !== '' && $this->signer instanceof BackupSigner && $this->signer->canVerify(),
-        ];
+        return ['meta' => $unpacked['original'], 'payload' => $payload, 'signed' => $verified];
     }
 
     /**
@@ -744,9 +741,12 @@ final class BackupArchiver
     /**
      * Decrypts (age), extracts with the slip / link guards, drops secret paths and verifies the MANIFEST.
      *
+     * @param (callable(): void)|null $tick 1.41+: heartbeat while decrypting and extracting
+     * @param (Closure(int): void)|null $budget 1.41+: called with the expected decompressed size before extracting
+     *
      * @return array{source: ArchiveFormat, encryption: ?string, dropped: list<string>, checksums: array<string, string>, original: array<string, mixed>}
      */
-    private function unpack(string $path, #[SensitiveParameter] ?ArchivePassword $password, string $workDir, string $payloadDir, bool $allowPlaintext = false): array
+    private function unpack(string $path, #[SensitiveParameter] ?ArchivePassword $password, string $workDir, string $payloadDir, bool $allowPlaintext = false, ?callable $tick = null, ?Closure $budget = null): array
     {
         $this->filesystem->mkdir($payloadDir, 0o700);
         $encryption = null;
@@ -756,7 +756,7 @@ final class BackupArchiver
                 throw new WrongPasswordException('This archive is encrypted: a password is needed.');
             }
             $plainPath = $workDir . '/decrypted';
-            $this->encryptor->decrypt($path, $plainPath, $password);
+            $this->encryptor->decrypt($path, $plainPath, $password, $tick);
             $encryption = $this->encryptor->name();
         }
 
@@ -771,10 +771,13 @@ final class BackupArchiver
         if ($password instanceof ArchivePassword && $encryption === null && !$allowPlaintext) {
             throw $this->plaintextWithPassword();
         }
+        if ($budget instanceof Closure && $source === ArchiveFormat::SqlGz) {
+            $budget($this->decompressedSize($plainPath, $tick));
+        }
         match ($source) {
-            ArchiveFormat::Zip   => $this->extractZip($plainPath, $payloadDir, $password, $allowPlaintext),
-            ArchiveFormat::TarGz => $this->extractTarGzSafely($plainPath, $payloadDir),
-            ArchiveFormat::SqlGz => $this->gunzipFile($plainPath, $payloadDir . '/database/dump.sql', null),
+            ArchiveFormat::Zip   => $this->extractZip($plainPath, $payloadDir, $password, $allowPlaintext, $tick, $budget),
+            ArchiveFormat::TarGz => $this->extractTarGzSafely($plainPath, $payloadDir, $tick, $budget),
+            ArchiveFormat::SqlGz => $this->gunzipFile($plainPath, $payloadDir . '/database/dump.sql', $tick),
         };
         if ($plainPath !== $path) {
             $this->filesystem->remove($plainPath);
@@ -829,23 +832,36 @@ final class BackupArchiver
      */
     private function signatureError(?array $sidecar, string $sha256, ?bool $require): ?string
     {
+        return $this->signatureCheck($sidecar, $sha256, $require)[0];
+    }
+
+    /**
+     * {@see self::signatureError()} plus whether a signature was really verified (1.41, ZGF-M1): true only after
+     * {@see BackupSigner::verify()} succeeded, the signature being read from the same place as for the check.
+     *
+     * @param array<string, mixed>|null $sidecar
+     *
+     * @return array{0: ?string, 1: bool} refusal or null, verified
+     */
+    private function signatureCheck(?array $sidecar, string $sha256, ?bool $require): array
+    {
         $signer    = $this->signer;
         $required  = $require ?? ($signer instanceof BackupSigner && $signer->isRequired());
         $signed    = is_array($sidecar['meta'] ?? null) ? $sidecar['meta'] : ($sidecar ?? []);
         $signature = $signed['signature'] ?? null;
 
         if (!is_string($signature) || $signature === '') {
-            return $required ? 'Signature missing: a signed sidecar is required (backup.signing.required).' : null;
+            return [$required ? 'Signature missing: a signed sidecar is required (backup.signing.required).' : null, false];
         }
         if (!$signer instanceof BackupSigner || !$signer->canVerify()) {
-            return $required ? 'Signature cannot be checked: no verification key is configured.' : null;
+            return [$required ? 'Signature cannot be checked: no verification key is configured.' : null, false];
         }
         $fields = BackupSigner::fieldsFromSidecar((array) $sidecar);
         if ($fields['sha256'] !== $sha256 || !$signer->verify($fields, $signature, (string) ($signed['signing_key_id'] ?? ''))) {
-            return 'Signature invalid or signing key unknown.';
+            return ['Signature invalid or signing key unknown.', false];
         }
 
-        return null;
+        return [null, true];
     }
 
     /**
@@ -957,11 +973,14 @@ final class BackupArchiver
 
     /**
      * Lists the tar first: refuses unsafe names, symlinks and hard links, then extracts.
+     *
+     * @param (callable(): void)|null $tick 1.41+: heartbeat
+     * @param (Closure(int): void)|null $budget 1.41+: free-space check with the decompressed size
      */
-    private function extractTarGzSafely(string $archive, string $destination): void
+    private function extractTarGzSafely(string $archive, string $destination, ?callable $tick = null, ?Closure $budget = null): void
     {
         $entries = 0;
-        $listed  = $this->scanTarListing($archive, null, function (string $line) use (&$entries): void {
+        $listed  = $this->scanTarListing($archive, $tick, function (string $line) use (&$entries): void {
             if ($line[0] === 'l' || $line[0] === 'h') {
                 throw new CorruptArchiveException('Links are not allowed in an imported archive.');
             }
@@ -972,7 +991,7 @@ final class BackupArchiver
         }
 
         $names = new Process([$this->tarBinary, '-tzf', $archive]);
-        ProcessDeadline::run($names, $this->timeout());
+        ProcessDeadline::run($names, $this->timeout(), $tick);
         foreach (explode("\n", trim($names->getOutput())) as $name) {
             $name = (string) preg_replace('#^(\./)+#', '', $name);
             if ($name === '' || $name === '.') {
@@ -985,7 +1004,7 @@ final class BackupArchiver
             }
         }
 
-        $this->extractTarGz($archive, $destination);
+        $this->extractTarGz($archive, $destination, $tick, $budget);
     }
 
     /**
@@ -2174,8 +2193,11 @@ final class BackupArchiver
      * The size check here only refuses early what the archive admits to: `statIndex()['size']` is what the archive
      * declares, and neither libzip nor the AES HMAC holds an entry to it. {@see self::writeZipEntries()} enforces
      * the limits on the bytes really written.
+     *
+     * @param (callable(): void)|null $tick 1.41+: called after each written entry
+     * @param (Closure(int): void)|null $budget 1.41+: free-space check with the declared size
      */
-    private function extractZip(string $archive, string $destination, #[SensitiveParameter] ?ArchivePassword $password = null, bool $allowPlaintext = false): void
+    private function extractZip(string $archive, string $destination, #[SensitiveParameter] ?ArchivePassword $password = null, bool $allowPlaintext = false, ?callable $tick = null, ?Closure $budget = null): void
     {
         if (!class_exists(ZipArchive::class)) {
             throw new FormatUnavailableException('The zip format needs ext-zip.');
@@ -2218,6 +2240,9 @@ final class BackupArchiver
             }
 
             $this->assertWithinLimits($total, (int) @filesize($archive));
+            if ($budget instanceof Closure) {
+                $budget($total);
+            }
             // EO-M1: AES entries next to plaintext ones are a planted downgrade, refused in every case.
             if ($encrypted && $plainEntries) {
                 throw new CorruptArchiveException('The zip mixes AES-256 and plaintext entries.', CorruptArchiveException::NOT_ENCRYPTED);
@@ -2236,7 +2261,7 @@ final class BackupArchiver
             }
 
             // EO-I1: wrong passwords and tampered AES entries were told apart by ZipAesAuthenticator above.
-            $this->writeZipEntries($zip, $destination, $this->decompressedLimit((int) @filesize($archive)));
+            $this->writeZipEntries($zip, $destination, $this->decompressedLimit((int) @filesize($archive)), $tick);
         } finally {
             $zip->close();
         }
@@ -2248,7 +2273,10 @@ final class BackupArchiver
      * entries declare. A path that already exists, or a link on the way to one, fails the extraction, and a failure
      * removes what this call created and nothing else.
      */
-    private function writeZipEntries(ZipArchive $zip, string $destination, int $limit): void
+    /**
+     * @param (callable(): void)|null $tick 1.41+: called after each entry
+     */
+    private function writeZipEntries(ZipArchive $zip, string $destination, int $limit, ?callable $tick = null): void
     {
         $written = 0;
         /** @var array<string, true> $created what this call created, parents first */
@@ -2272,6 +2300,9 @@ final class BackupArchiver
                 }
                 $directory = $this->makeZipDirectories($destination, $segments, $created);
                 $written += $this->writeZipEntry($zip, $i, $stat, $directory . '/' . $file, $limit - $written, $created);
+                if ($tick !== null) {
+                    $tick();
+                }
             }
         } catch (Throwable $e) {
             foreach (array_reverse(array_keys($created)) as $path) {
@@ -2369,10 +2400,11 @@ final class BackupArchiver
 
     /**
      * @param (callable(): void)|null $heartbeat called before start and on every poll while tar runs
+     * @param (Closure(int): void)|null $budget 1.41+: free-space check with the decompressed size
      */
-    private function extractTarGz(string $archive, string $destination, ?callable $heartbeat = null): void
+    private function extractTarGz(string $archive, string $destination, ?callable $heartbeat = null, ?Closure $budget = null): void
     {
-        $this->assertSafeTar($archive, $heartbeat);
+        $this->assertSafeTar($archive, $heartbeat, $budget);
 
         $process = new Process([$this->tarBinary, '-xzf', $archive, '-C', $destination]);
         ProcessDeadline::run($process, $this->timeout(), $heartbeat);
@@ -2428,8 +2460,9 @@ final class BackupArchiver
      * over the size / entry / ratio limits.
      *
      * @param (callable(): void)|null $heartbeat
+     * @param (Closure(int): void)|null $budget 1.41+: free-space check with the decompressed size
      */
-    private function assertSafeTar(string $archive, ?callable $heartbeat): void
+    private function assertSafeTar(string $archive, ?callable $heartbeat, ?Closure $budget = null): void
     {
         $entries = 0;
         $listed  = $this->scanTarListing($archive, $heartbeat, function (string $line) use (&$entries): void {
@@ -2443,7 +2476,11 @@ final class BackupArchiver
         }
         // EN-L7: the size is the decompressed tar stream itself, not the listing's size column (an owner name with
         // spaces shifted the columns). The stream bounds what tar writes; extracted bytes are counted again after.
-        $this->assertWithinLimits($this->decompressedSize($archive, $heartbeat), (int) @filesize($archive));
+        $decompressed = $this->decompressedSize($archive, $heartbeat);
+        $this->assertWithinLimits($decompressed, (int) @filesize($archive));
+        if ($budget instanceof Closure) {
+            $budget($decompressed);
+        }
 
         $names = new Process([$this->tarBinary, '-tzf', $archive]);
         ProcessDeadline::run($names, $this->timeout(), $heartbeat);

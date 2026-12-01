@@ -105,36 +105,69 @@ final class RestoreDrill
 
     /**
      * Loads an extracted dump into the throwaway schema, collects its statistics and always drops the schema it
-     * created (1.41+: shared by the local and the remote drill). The caller removes the dump.
+     * created (1.41+: public). The caller removes the dump.
      *
      * @param array<string, array{rows: int, checksum: ?string}> $expected {@see self::expectedStats()}
      * @param (callable(): void)|null $tick
-     * @param float|int $startedNs hrtime(true) when the drill started
+     * @param float|int|null $startedNs hrtime(true) when the drill started
      *
      * @throws InvalidArgumentException when there is no dump
      */
     public function drillDump(string $dump, array $expected, string $schema, int $rowTolerance = 0, ?callable $tick = null, int|float|null $startedNs = null): DrillReport
     {
-        $started = $startedNs ?? hrtime(true);
         if (!is_file($dump)) {
             throw new InvalidArgumentException('The backup holds no database dump.');
         }
 
         $created = false;
         try {
-            $this->importer->createSchema($schema);
+            $this->createSchema($schema);
             $created = true;
-            $this->importer->importInto($dump, $schema, $tick);
-            $actual = $this->collector->collect($schema);
+
+            return $this->importAndCompare($dump, $expected, $schema, $rowTolerance, $tick, $startedNs);
         } finally {
             if ($created) {
-                $this->importer->dropSchema($schema);
+                $this->dropSchema($schema);
             }
         }
+    }
 
-        $mismatches = self::compare($expected, $actual, $rowTolerance);
+    /**
+     * Imports a dump into a schema the caller created ({@see self::createSchema()}) and compares the statistics
+     * (1.41+: the remote drill creates the schema before it spends an approval token, ZGF-L4). The caller drops it.
+     *
+     * @param array<string, array{rows: int, checksum: ?string}> $expected
+     * @param (callable(): void)|null $tick
+     * @param float|int|null $startedNs hrtime(true) when the drill started
+     *
+     * @throws InvalidArgumentException when there is no dump
+     */
+    public function importAndCompare(string $dump, array $expected, string $schema, int $rowTolerance = 0, ?callable $tick = null, int|float|null $startedNs = null): DrillReport
+    {
+        $started = $startedNs ?? hrtime(true);
+        if (!is_file($dump)) {
+            throw new InvalidArgumentException('The backup holds no database dump.');
+        }
+        $this->importer->importInto($dump, $schema, $tick);
+        $mismatches = self::compare($expected, $this->collector->collect($schema), $rowTolerance);
 
         return new DrillReport($mismatches === [], count($expected), $mismatches, round((hrtime(true) - $started) / 1e9, 3));
+    }
+
+    /**
+     * Creates the throwaway schema on the drill account; it must not exist (1.41+).
+     */
+    public function createSchema(string $schema): void
+    {
+        $this->importer->createSchema($schema);
+    }
+
+    /**
+     * Drops the throwaway schema on the drill account (1.41+).
+     */
+    public function dropSchema(string $schema): void
+    {
+        $this->importer->dropSchema($schema);
     }
 
     /**

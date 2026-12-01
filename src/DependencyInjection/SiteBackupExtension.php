@@ -24,6 +24,7 @@ use Nowo\SiteBackupBundle\Database\MysqlClientSchemaInspector;
 use Nowo\SiteBackupBundle\Database\SchemaInspectorInterface;
 use Nowo\SiteBackupBundle\Database\TableStatsCollector;
 use Nowo\SiteBackupBundle\DependencyInjection\Compiler\LoginThrottleStoragePass;
+use Nowo\SiteBackupBundle\DependencyInjection\Compiler\RemoteDrillAccountPass;
 use Nowo\SiteBackupBundle\Drill\DrillAccount;
 use Nowo\SiteBackupBundle\Drill\Remote\ArchivePasswordEscrowInterface;
 use Nowo\SiteBackupBundle\Drill\Remote\ConfiguredRemoteDrillSourceResolver;
@@ -472,7 +473,7 @@ final class SiteBackupExtension extends Extension implements PrependExtensionInt
      */
     private function configureRemoteDrill(ContainerBuilder $container, array $config): void
     {
-        /** @var array{storage_dir: string, work_dir: string|null, lock: array{key: string}, drill: array{remote: array{prefix: string, max_archive_bytes: int, download_timeout: int, approval_max_ttl: int}}} $backup */
+        /** @var array{storage_dir: string, work_dir: string|null, lock: array{key: string}, drill: array{database_url: mixed, remote: array{prefix: string, max_archive_bytes: int, download_timeout: int, approval_max_ttl: int}}} $backup */
         $backup = $config['backup'];
         $remote = $backup['drill']['remote'];
 
@@ -499,9 +500,12 @@ final class SiteBackupExtension extends Extension implements PrependExtensionInt
             ->setArgument('$maxArchiveBytes', $remote['max_archive_bytes'])
             ->setArgument('$downloadTimeoutSeconds', $remote['download_timeout'])
             ->setArgument('$approvalMaxTtlSeconds', $remote['approval_max_ttl'])
-            ->setArgument('$signer', new Reference(BackupSigner::class))
             ->setArgument('$eventDispatcher', new Reference('event_dispatcher', ContainerBuilder::IGNORE_ON_INVALID_REFERENCE))
             ->setArgument('$clock', new Reference(ClockInterface::class, ContainerBuilder::IGNORE_ON_INVALID_REFERENCE));
+        // Owner decision 2026-12-01: remote drills always use backup.drill.database_url (RemoteDrillAccountPass).
+        $drillUrl = $backup['drill']['database_url'];
+        $container->setParameter(RemoteDrillAccountPass::ACCOUNT_PARAMETER, is_string($drillUrl) && trim($drillUrl) !== '');
+        $container->setParameter(RemoteDrillAccountPass::PREFIX_PARAMETER, $remote['prefix']);
         // Application API: public, so a host (or its tests) can fetch it; a host alias replaces it.
         $container->setAlias(RemoteRestoreDrillInterface::class, RemoteRestoreDrill::class)->setPublic(true);
     }
