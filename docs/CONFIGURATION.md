@@ -63,6 +63,10 @@ Root key: `nowo_site_backup`.
 | `backup.drill.database_url` | `null` | (1.29+) Connection of the restore drill: an account granted only on the drill schemas, whose URL database already exists. **Required to drill imported archives** (see [USAGE.md](USAGE.md#restore-drill-129)). 1.39+: resolved at runtime, so `'%env(default::BACKUP_DRILL_DATABASE_URL)%'` works: empty, blank or unset = the live account (imported archives refused); a value naming the same account as `backup.database.url` (same user, host, port and socket, whatever the database or query; `localhost`, `127.0.0.1` and a socket count as one host) is the live account too |
 | `backup.drill.record_table_stats` | `false` | (1.39+) Record table statistics (`COUNT(*)` + `CHECKSUM TABLE` per table, a full read after the dump) on the backups built from the defaults: `nowo:site-backup:create` (`--[no-]record-table-stats` overrides it) and the panel. Needed by `nowo:site-backup:drill`. Files-only backups never record them. `CHECKSUM TABLE` takes a read lock on each live table: writes to it wait while it is read |
 | `backup.drill.stats_lock_wait_timeout` | `5` | (1.39+) Seconds each table statistics query waits for a table lock (`SET SESSION lock_wait_timeout`). A table held by a long transaction or a DDL stops the statistics after this wait instead of queueing writes behind a lock request that waits up to the server default (one year). 1.40+: the backup is kept, without `table_stats` and with a warning (the restore drill refuses it). 1–31536000 |
+| `backup.drill.remote.prefix` | `''` | (1.41+) Where the built-in resolver of the remote drill looks for a backup id on `BackupRemoteTargetInterface` (`nowo:site-backup:drill <id> --remote`): `''` or a relative prefix ending with `/`. Hosts that drill plan runs alias `RemoteDrillSourceResolverInterface` instead (see [USAGE.md](USAGE.md#remote-restore-drill-141)). Env-only |
+| `backup.drill.remote.max_archive_bytes` | `53687091200` | (1.41+) Largest remote archive the drill downloads (50 GiB). Before the download, the work directory must also have 3 × the archive size free. Env-only |
+| `backup.drill.remote.download_timeout` | `3600` | (1.41+) Seconds the whole download may take; also the read timeout of the stream. 1–86400. Env-only |
+| `backup.drill.remote.approval_max_ttl` | `900` | (1.41+) Longest lifetime (`expiresAt − issuedAt`) of a drill approval accepted before the escrowed archive password is read. 30–3600. Env-only |
 | `backup.database.dumper` | `command` | (1.28+) `command` = `database_dump_command`; `builtin` = `mysqldump` straight into the staging file (`--result-file`, no shell), needed for table rules; adds `--set-gtid-purged=OFF` with the Oracle client |
 | `backup.database.url` | `%env(default::DATABASE_URL)%` | (1.28+) Connection of the builtin dumper, the schema inspection and the `mysql` client importer. Password via `MYSQL_PWD`, never argv |
 | `backup.database.binary` / `backup.database.client_binary` | `mysqldump` / `mysql` | (1.28+) Dump and client binaries (`mariadb-dump` / `mariadb` work too) |
@@ -353,6 +357,10 @@ The declared list below is also `Nowo\SiteBackupBundle\Settings\SiteBackupSettin
 | `backup.database.restore_url` | url | `null` | yes | yes | `backup.database.restore_url` | — |
 | `backup.database.restore_fallback_to_database_url` | bool | `false` | no | yes | `backup.database.restore_fallback_to_database_url` | — |
 | `backup.drill.database_url` | url | `null` | yes | yes | `backup.drill.database_url` | — |
+| `backup.drill.remote.prefix` | string | `` | no | yes | `backup.drill.remote.prefix` | — |
+| `backup.drill.remote.max_archive_bytes` | int | `53687091200` | no | yes | `backup.drill.remote.max_archive_bytes` | — |
+| `backup.drill.remote.download_timeout` | int | `3600` | no | yes | `backup.drill.remote.download_timeout` | — |
+| `backup.drill.remote.approval_max_ttl` | int | `900` | no | yes | `backup.drill.remote.approval_max_ttl` | — |
 | `setup.cold_start.mysql_host` | string | `null` | no | yes | `setup.cold_start.mysql_host` | `MYSQL_HOST` |
 | `setup.cold_start.mysql_port` | int | `3306` | no | yes | `setup.cold_start.mysql_port` | — |
 | `setup.cold_start.mysql_user` | string | `null` | no | yes | `setup.cold_start.mysql_user` | `MYSQL_USER` |

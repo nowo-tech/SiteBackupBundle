@@ -15,6 +15,7 @@ use Nowo\SiteBackupBundle\Crypto\ArchiveEncryptorInterface;
 use Nowo\SiteBackupBundle\Database\BuiltinMysqlDumper;
 use Nowo\SiteBackupBundle\Database\DumpReport;
 use Nowo\SiteBackupBundle\Database\TableStatsCollector;
+use Nowo\SiteBackupBundle\Drill\Remote\RemoteRestoreDrill;
 use Nowo\SiteBackupBundle\Enum\ArchiveFormat;
 use Nowo\SiteBackupBundle\Exception\CorruptArchiveException;
 use Nowo\SiteBackupBundle\Exception\DumpFailedException;
@@ -614,6 +615,41 @@ final class BackupArchiver
         }
 
         return ['id' => $id, 'meta' => $original];
+    }
+
+    /**
+     * Remote restore drill (1.41+): checks the signature of a downloaded archive against its remote sidecar (EO-M2,
+     * `backup.signing.required`), then decrypts and extracts it into `$workDir/payload` with the import guards (zip
+     * slip, links, secret paths, extraction limits, MANIFEST checksums). Stores nothing; the caller removes $workDir.
+     *
+     * With a password, an archive that is not fully encrypted is refused (EO-M1 downgrade).
+     *
+     * @internal for {@see RemoteRestoreDrill}
+     *
+     * @param string $sha256 SHA-256 of the file, already compared with the stored checksum by the caller
+     * @param array<string, mixed> $sidecar the archive's remote `.backup.json`
+     *
+     * @throws CorruptArchiveException|FormatUnavailableException|UnsafeArchiveException|WrongPasswordException
+     *
+     * @return array{meta: array<string, mixed>, payload: string, signed: bool} MANIFEST meta, extracted tree, whether a
+     *                                                                          signature was verified
+     */
+    public function unpackForDrill(string $path, string $sha256, array $sidecar, #[SensitiveParameter] ?ArchivePassword $password, string $workDir): array
+    {
+        $signatureError = $this->signatureError($sidecar, $sha256, null);
+        if ($signatureError !== null) {
+            throw new CorruptArchiveException($signatureError, CorruptArchiveException::SIGNATURE);
+        }
+        $payload   = $workDir . '/payload';
+        $unpacked  = $this->unpack($path, $password, $workDir, $payload);
+        $signature = $sidecar['signature'] ?? null;
+
+        return [
+            'meta'    => $unpacked['original'],
+            'payload' => $payload,
+            // signatureError() returned null: a present signature was verified whenever a key can verify it.
+            'signed' => is_string($signature) && $signature !== '' && $this->signer instanceof BackupSigner && $this->signer->canVerify(),
+        ];
     }
 
     /**

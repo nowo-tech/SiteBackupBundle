@@ -25,6 +25,14 @@ use Nowo\SiteBackupBundle\Database\SchemaInspectorInterface;
 use Nowo\SiteBackupBundle\Database\TableStatsCollector;
 use Nowo\SiteBackupBundle\DependencyInjection\Compiler\LoginThrottleStoragePass;
 use Nowo\SiteBackupBundle\Drill\DrillAccount;
+use Nowo\SiteBackupBundle\Drill\Remote\ArchivePasswordEscrowInterface;
+use Nowo\SiteBackupBundle\Drill\Remote\ConfiguredRemoteDrillSourceResolver;
+use Nowo\SiteBackupBundle\Drill\Remote\DenyAllDrillApprovalGate;
+use Nowo\SiteBackupBundle\Drill\Remote\DrillApprovalGateInterface;
+use Nowo\SiteBackupBundle\Drill\Remote\NoArchivePasswordEscrow;
+use Nowo\SiteBackupBundle\Drill\Remote\RemoteDrillSourceResolverInterface;
+use Nowo\SiteBackupBundle\Drill\Remote\RemoteRestoreDrill;
+use Nowo\SiteBackupBundle\Drill\Remote\RemoteRestoreDrillInterface;
 use Nowo\SiteBackupBundle\Drill\RestoreDrill;
 use Nowo\SiteBackupBundle\Enum\ArchiveFormat;
 use Nowo\SiteBackupBundle\EventSubscriber\ColdStartSchemaGateSubscriber;
@@ -457,6 +465,48 @@ final class SiteBackupExtension extends Extension implements PrependExtensionInt
     }
 
     /**
+     * 1.41+: remote restore drill — the service API, its three host ports (fail-closed defaults; a host alias wins)
+     * and the per-run lock.
+     *
+     * @param array<string, mixed> $config
+     */
+    private function configureRemoteDrill(ContainerBuilder $container, array $config): void
+    {
+        /** @var array{storage_dir: string, work_dir: string|null, lock: array{key: string}, drill: array{remote: array{prefix: string, max_archive_bytes: int, download_timeout: int, approval_max_ttl: int}}} $backup */
+        $backup = $config['backup'];
+        $remote = $backup['drill']['remote'];
+
+        $container->register(ConfiguredRemoteDrillSourceResolver::class, ConfiguredRemoteDrillSourceResolver::class)
+            ->setArgument('$target', new Reference(BackupRemoteTargetInterface::class, ContainerBuilder::IGNORE_ON_INVALID_REFERENCE))
+            ->setArgument('$prefix', $remote['prefix']);
+        $container->setAlias(RemoteDrillSourceResolverInterface::class, ConfiguredRemoteDrillSourceResolver::class)->setPublic(false);
+        $container->register(DenyAllDrillApprovalGate::class, DenyAllDrillApprovalGate::class);
+        $container->setAlias(DrillApprovalGateInterface::class, DenyAllDrillApprovalGate::class)->setPublic(false);
+        $container->register(NoArchivePasswordEscrow::class, NoArchivePasswordEscrow::class);
+        $container->setAlias(ArchivePasswordEscrowInterface::class, NoArchivePasswordEscrow::class)->setPublic(false);
+
+        $container->register(RemoteRestoreDrill::class, RemoteRestoreDrill::class)
+            ->setArgument('$drill', new Reference(RestoreDrill::class))
+            ->setArgument('$archiver', new Reference(BackupArchiver::class))
+            ->setArgument('$resolver', new Reference(RemoteDrillSourceResolverInterface::class))
+            ->setArgument('$approvals', new Reference(DrillApprovalGateInterface::class))
+            ->setArgument('$escrow', new Reference(ArchivePasswordEscrowInterface::class))
+            ->setArgument('$lockDirectory', $backup['storage_dir'])
+            ->setArgument('$lockFactory', new Reference('lock.factory', ContainerBuilder::IGNORE_ON_INVALID_REFERENCE))
+            ->setArgument('$lockKey', (string) $backup['lock']['key'])
+            ->setArgument('$lockTtlSeconds', $this->lockTtl($container, $config['process_timeout'], $config['runtime_settings']['max_process_timeout'] ?? null))
+            ->setArgument('$workDir', (string) $backup['work_dir'])
+            ->setArgument('$maxArchiveBytes', $remote['max_archive_bytes'])
+            ->setArgument('$downloadTimeoutSeconds', $remote['download_timeout'])
+            ->setArgument('$approvalMaxTtlSeconds', $remote['approval_max_ttl'])
+            ->setArgument('$signer', new Reference(BackupSigner::class))
+            ->setArgument('$eventDispatcher', new Reference('event_dispatcher', ContainerBuilder::IGNORE_ON_INVALID_REFERENCE))
+            ->setArgument('$clock', new Reference(ClockInterface::class, ContainerBuilder::IGNORE_ON_INVALID_REFERENCE));
+        // Application API: public, so a host (or its tests) can fetch it; a host alias replaces it.
+        $container->setAlias(RemoteRestoreDrillInterface::class, RemoteRestoreDrill::class)->setPublic(true);
+    }
+
+    /**
      * Operation / setup lock TTL: 4 × process_timeout + 300 s; an env placeholder is resolved at runtime (1.40).
      */
     private function lockTtl(ContainerBuilder $container, mixed $processTimeout, mixed $ceiling = null): Definition|float
@@ -680,6 +730,8 @@ final class SiteBackupExtension extends Extension implements PrependExtensionInt
             ->setArgument('$restrictedAccount', (new Definition('bool'))
                 ->setFactory([DrillAccount::class, 'isRestricted'])
                 ->setArguments([$drillUrl, $url]));
+
+        $this->configureRemoteDrill($container, $config);
 
         $storage = $backup['remote']['flysystem_storage'];
         if (is_string($storage) && $storage !== '') {

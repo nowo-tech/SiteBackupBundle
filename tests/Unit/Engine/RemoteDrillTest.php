@@ -1,0 +1,895 @@
+<?php
+
+declare(strict_types=1);
+
+namespace Nowo\SiteBackupBundle\Tests\Unit\Engine;
+
+use Closure;
+use DateTimeImmutable;
+use InvalidArgumentException;
+use LogicException;
+use Nowo\SiteBackupBundle\Backup\BackupArchiver;
+use Nowo\SiteBackupBundle\Command\RestoreDrillCommand;
+use Nowo\SiteBackupBundle\Database\DumpImporter;
+use Nowo\SiteBackupBundle\Database\TableStatsCollector;
+use Nowo\SiteBackupBundle\Drill\Remote\ArchivePasswordEscrowInterface;
+use Nowo\SiteBackupBundle\Drill\Remote\ConfiguredRemoteDrillSourceResolver;
+use Nowo\SiteBackupBundle\Drill\Remote\DenyAllDrillApprovalGate;
+use Nowo\SiteBackupBundle\Drill\Remote\DrillApproval;
+use Nowo\SiteBackupBundle\Drill\Remote\DrillApprovalGateInterface;
+use Nowo\SiteBackupBundle\Drill\Remote\NoArchivePasswordEscrow;
+use Nowo\SiteBackupBundle\Drill\Remote\RemoteDrillRequest;
+use Nowo\SiteBackupBundle\Drill\Remote\RemoteDrillSource;
+use Nowo\SiteBackupBundle\Drill\Remote\RemoteDrillSourceResolverInterface;
+use Nowo\SiteBackupBundle\Drill\Remote\RemoteRestoreDrill;
+use Nowo\SiteBackupBundle\Drill\Remote\RemoteRestoreDrillInterface;
+use Nowo\SiteBackupBundle\Drill\RestoreDrill;
+use Nowo\SiteBackupBundle\Enum\ArchiveFormat;
+use Nowo\SiteBackupBundle\Event\AbstractRemoteDrillEvent;
+use Nowo\SiteBackupBundle\Event\RemoteDrillApprovedEvent;
+use Nowo\SiteBackupBundle\Event\RemoteDrillFailedEvent;
+use Nowo\SiteBackupBundle\Event\RemoteDrillFinishedEvent;
+use Nowo\SiteBackupBundle\Event\RemoteDrillRequestedEvent;
+use Nowo\SiteBackupBundle\Event\RemoteDrillStartedEvent;
+use Nowo\SiteBackupBundle\Exception\BackupAlreadyRunningException;
+use Nowo\SiteBackupBundle\Exception\CorruptArchiveException;
+use Nowo\SiteBackupBundle\Exception\InsufficientDiskException;
+use Nowo\SiteBackupBundle\Exception\RemoteDrillDeniedException;
+use Nowo\SiteBackupBundle\Exception\RemoteTargetException;
+use Nowo\SiteBackupBundle\Exception\WrongPasswordException;
+use Nowo\SiteBackupBundle\Lock\BackupOperationLock;
+use Nowo\SiteBackupBundle\Model\ArchivePassword;
+use Nowo\SiteBackupBundle\Model\BackupArtifact;
+use Nowo\SiteBackupBundle\Model\BackupOptions;
+use Nowo\SiteBackupBundle\Remote\BackupRemoteTargetInterface;
+use Nowo\SiteBackupBundle\Remote\InMemoryRemoteTarget;
+use Nowo\SiteBackupBundle\Remote\RemoteBackupPublisher;
+use Nowo\SiteBackupBundle\Remote\RemoteObject;
+use Nowo\SiteBackupBundle\Restore\RestoreOrchestrator;
+use Nowo\SiteBackupBundle\Service\SiteBackupManager;
+use Nowo\SiteBackupBundle\Signing\BackupSigner;
+use PHPUnit\Framework\TestCase;
+use Psr\Clock\ClockInterface;
+use Psr\EventDispatcher\EventDispatcherInterface;
+use RuntimeException;
+use SensitiveParameter;
+use Symfony\Component\Clock\MockClock;
+use Symfony\Component\Console\Command\Command;
+use Symfony\Component\Console\Tester\CommandTester;
+use Symfony\Component\Filesystem\Filesystem;
+
+use function array_map;
+use function bin2hex;
+use function file_put_contents;
+use function fileperms;
+use function fopen;
+use function fwrite;
+use function glob;
+use function hash;
+use function in_array;
+use function is_string;
+use function json_decode;
+use function random_bytes;
+use function rewind;
+use function str_repeat;
+use function stream_get_wrappers;
+use function stream_wrapper_register;
+use function strlen;
+use function substr;
+
+/**
+ * 1.41+: remote restore drill (Beacon request 2026-12-01) — fetch, checks before decryption, approval + escrow,
+ * per-run lock, cleanup on every exit path, audit events, CLI.
+ */
+final class RemoteDrillTest extends TestCase
+{
+    private const URL = 'mysql://app:pw@db/beacon';
+
+    private string $root;
+
+    private string $bin;
+
+    private InMemoryRemoteTarget $target;
+
+    private CollectingDispatcher $dispatcher;
+
+    protected function setUp(): void
+    {
+        $this->root = EngineFixtures::tempDir('sbb-rdrill-');
+        $this->bin  = $this->root . '/bin';
+        (new Filesystem())->mkdir([$this->bin, $this->root . '/project/config', $this->root . '/stats', $this->root . '/work', $this->root . '/locks']);
+        file_put_contents($this->root . '/project/config/app.yaml', 'a: b');
+        $this->target     = new InMemoryRemoteTarget();
+        $this->dispatcher = new CollectingDispatcher();
+    }
+
+    protected function tearDown(): void
+    {
+        (new Filesystem())->remove($this->root);
+    }
+
+    public function testRequestValidationAndSubject(): void
+    {
+        $run = new RemoteDrillRequest('ops@example.test', runId: 'run-42', tenantId: 't1');
+        self::assertSame('t1|run:run-42', $run->subject());
+        self::assertSame('|backup:20261201-030000-abcdef01', (new RemoteDrillRequest('cli', backupId: '20261201-030000-abcdef01'))->subject());
+        self::assertSame(RemoteDrillRequest::DEFAULT_SCHEMA, $run->schema);
+
+        foreach ([
+            static fn (): RemoteDrillRequest => new RemoteDrillRequest('cli'),
+            static fn (): RemoteDrillRequest => new RemoteDrillRequest('cli', runId: 'a', backupId: 'b'),
+            static fn (): RemoteDrillRequest => new RemoteDrillRequest('cli', runId: '../x'),
+            static fn (): RemoteDrillRequest => new RemoteDrillRequest('cli', runId: 'a', tenantId: 'a b'),
+            static fn (): RemoteDrillRequest => new RemoteDrillRequest('two words', runId: 'a'),
+            static fn (): RemoteDrillRequest => new RemoteDrillRequest('', runId: 'a'),
+            static fn (): RemoteDrillRequest => new RemoteDrillRequest('cli', runId: 'a', rowTolerance: -1),
+        ] as $i => $make) {
+            try {
+                $make();
+                self::fail('Expected InvalidArgumentException #' . $i);
+            } catch (InvalidArgumentException) {
+                $this->addToAssertionCount(1);
+            }
+        }
+    }
+
+    public function testDefaultsFailClosed(): void
+    {
+        $request  = new RemoteDrillRequest('cli', runId: 'r1');
+        $source   = new RemoteDrillSource($this->target, 'k.zip');
+        $approval = new DrillApproval('|run:r1', 'cli', 'owner', new DateTimeImmutable(), new DateTimeImmutable('+5 minutes'));
+
+        foreach ([
+            static fn (): DrillApproval => (new DenyAllDrillApprovalGate())->consume('t0k', $request),
+            static fn (): ArchivePassword => (new NoArchivePasswordEscrow())->release($source, $approval),
+        ] as $call) {
+            try {
+                $call();
+                self::fail('Expected RemoteDrillDeniedException');
+            } catch (RemoteDrillDeniedException $e) {
+                self::assertStringNotContainsString('t0k', $e->getMessage());
+            }
+        }
+    }
+
+    public function testConfiguredResolver(): void
+    {
+        $artifact = $this->publishBackup();
+        $id       = $artifact->getId();
+        $resolver = new ConfiguredRemoteDrillSourceResolver($this->target, 'backups/');
+        $source   = $resolver->resolve(new RemoteDrillRequest('cli', backupId: $id));
+        self::assertSame('backups/' . $id . '.tar.gz', $source->key);
+        self::assertSame($id, $source->backupId);
+        self::assertSame('backups/', $source->prefix);
+        self::assertNull($source->tenantId);
+
+        $denied = [
+            [new ConfiguredRemoteDrillSourceResolver(), new RemoteDrillRequest('cli', backupId: $id), 'No remote target'],
+            [$resolver, new RemoteDrillRequest('cli', runId: 'run-1'), 'Plan runs are host data'],
+            [$resolver, new RemoteDrillRequest('cli', backupId: $id, tenantId: 't1'), 'tenant-scoped'],
+        ];
+        foreach ($denied as [$r, $request, $message]) {
+            try {
+                $r->resolve($request);
+                self::fail('Expected RemoteDrillDeniedException');
+            } catch (RemoteDrillDeniedException $e) {
+                self::assertStringContainsString($message, $e->getMessage());
+            }
+        }
+
+        $this->assertRemoteError(static fn (): RemoteDrillSource => (new ConfiguredRemoteDrillSourceResolver(new InMemoryRemoteTarget(), 'nope'))->resolve(new RemoteDrillRequest('cli', backupId: $id)), 'prefix');
+        $this->assertRemoteError(static fn (): RemoteDrillSource => $resolver->resolve(new RemoteDrillRequest('cli', backupId: '20991231-000000-00000000')), 'No remote archive');
+
+        // An archive without its sidecar is not a candidate; two candidates are ambiguous.
+        $this->target->upload(self::memory('x'), 'backups/' . $id . '-copy.tar.gz', 1, []);
+        self::assertSame('backups/' . $id . '.tar.gz', $resolver->resolve(new RemoteDrillRequest('cli', backupId: $id))->key);
+        $this->target->upload(self::memory('{}'), 'backups/' . $id . '-copy.tar.gz.backup.json', 2, []);
+        $this->assertRemoteError(static fn (): RemoteDrillSource => $resolver->resolve(new RemoteDrillRequest('cli', backupId: $id)), 'Several remote archives');
+
+        // Listing failures: a RemoteTargetException passes through, anything else is wrapped and redacted.
+        foreach ([new RemoteTargetException('listing broke'), new RuntimeException('listing boom')] as $error) {
+            $failing = new ScriptedRemoteTarget($this->target, list: static fn (): never => throw $error);
+            try {
+                (new ConfiguredRemoteDrillSourceResolver($failing))->resolve(new RemoteDrillRequest('cli', backupId: $id));
+                self::fail('Expected RemoteTargetException');
+            } catch (RemoteTargetException $e) {
+                self::assertStringContainsString('listing', $e->getMessage());
+            }
+        }
+    }
+
+    public function testRemoteDrillPassesFailsAndCleansUp(): void
+    {
+        $artifact = $this->publishBackup();
+        $drill    = $this->remoteDrill(restricted: true);
+
+        $this->stats('drill_ok', ['user' => [3, '111']]);
+        $result = $drill->drill(new RemoteDrillRequest('ops', backupId: $artifact->getId(), schema: 'drill_ok'), tick: static function (): void {});
+        self::assertTrue($result->report->passed);
+        self::assertSame(1, $result->report->tablesChecked);
+        self::assertFalse($result->signatureVerified);
+        self::assertFalse($result->escrowUsed);
+        self::assertSame('backups/' . $artifact->getId() . '.tar.gz', $result->remoteKey);
+        self::assertMatchesRegularExpression('/^[0-9a-f]{16}$/', $result->drillId);
+        self::assertSame(['passed', 'tables_checked', 'mismatches', 'duration_seconds'], array_keys($result->report->toArray()));
+        self::assertSame([RemoteDrillRequestedEvent::class, RemoteDrillStartedEvent::class, RemoteDrillFinishedEvent::class], $this->eventClasses());
+        self::assertStringContainsString('DROP DATABASE IF EXISTS `drill_ok`', (string) file_get_contents($this->root . '/statements'));
+        self::assertSame([], glob($this->root . '/work/*') ?: [], 'temporary files removed');
+
+        /** @var RemoteDrillStartedEvent $started */
+        $started = $this->eventAt(1);
+        self::assertSame('ops', $started->getOperator());
+        self::assertSame($artifact->getId(), $started->getBackupId());
+        self::assertNull($started->getRunId());
+        self::assertNull($started->getTenantId());
+        self::assertSame('drill_ok', $started->getSchema());
+        self::assertSame($result->drillId, $started->getDrillId());
+        self::assertSame($result->remoteKey, $started->getRemoteKey());
+        self::assertFalse($started->isEscrowUsed());
+        /** @var RemoteDrillFinishedEvent $finished */
+        $finished = $this->eventAt(2);
+        self::assertSame($result->report, $finished->getReport());
+
+        $this->dispatcher->events = [];
+        $this->stats('drill_bad', ['user' => [4, '112']]);
+        self::assertFalse($drill->drill(new RemoteDrillRequest('ops', backupId: $artifact->getId(), schema: 'drill_bad'))->report->passed);
+
+        // A failed import still drops the schema and the files.
+        file_put_contents($this->root . '/fail-import', '1');
+        $this->dispatcher->events = [];
+        try {
+            $drill->drill(new RemoteDrillRequest('ops', backupId: $artifact->getId(), schema: 'drill_imp'));
+            self::fail('Expected a failure');
+        } catch (RuntimeException) {
+        }
+        self::assertStringContainsString('DROP DATABASE IF EXISTS `drill_imp`', (string) file_get_contents($this->root . '/statements'));
+        self::assertSame([], glob($this->root . '/work/*') ?: []);
+        self::assertSame(RemoteDrillFailedEvent::class, $this->eventClasses()[2] ?? null);
+    }
+
+    public function testRefusalsBeforeAnyDownload(): void
+    {
+        $artifact = $this->publishBackup();
+        $id       = $artifact->getId();
+        $phrase   = ArchivePassword::fromString(bin2hex(random_bytes(12)));
+
+        $cases = [
+            'password and token' => [$this->remoteDrill(restricted: true), new RemoteDrillRequest('ops', backupId: $id), $phrase, 'tk-zq9', InvalidArgumentException::class],
+            'empty token'        => [$this->remoteDrill(restricted: true), new RemoteDrillRequest('ops', backupId: $id), null, '', RemoteDrillDeniedException::class],
+            'live schema'        => [$this->remoteDrill(restricted: true), new RemoteDrillRequest('ops', backupId: $id, schema: 'beacon'), null, null, InvalidArgumentException::class],
+            'live account'       => [$this->remoteDrill(restricted: false), new RemoteDrillRequest('ops', backupId: $id), null, null, InvalidArgumentException::class],
+            'other tenant'       => [$this->remoteDrill(restricted: true, resolver: new FixedResolver(new RemoteDrillSource($this->target, 'backups/' . $id . '.tar.gz', 'backups/', runId: 'r1', tenantId: 't2'))), new RemoteDrillRequest('ops', runId: 'r1', tenantId: 't1'), null, null, RemoteDrillDeniedException::class],
+            'other run'          => [$this->remoteDrill(restricted: true, resolver: new FixedResolver(new RemoteDrillSource($this->target, 'backups/' . $id . '.tar.gz', 'backups/', runId: 'r2'))), new RemoteDrillRequest('ops', runId: 'r1'), null, null, RemoteDrillDeniedException::class],
+            'other backup'       => [$this->remoteDrill(restricted: true, resolver: new FixedResolver(new RemoteDrillSource($this->target, 'backups/' . $id . '.tar.gz', 'backups/', backupId: 'zzz'))), new RemoteDrillRequest('ops', backupId: $id), null, null, RemoteDrillDeniedException::class],
+            'unsafe key'         => [$this->remoteDrill(restricted: true, resolver: new FixedResolver(new RemoteDrillSource($this->target, '../etc/passwd', '', backupId: $id))), new RemoteDrillRequest('ops', backupId: $id), null, null, RemoteTargetException::class],
+            'default gate'       => [$this->remoteDrill(restricted: true, gate: new DenyAllDrillApprovalGate()), new RemoteDrillRequest('ops', backupId: $id), null, 'tk-zq9', RemoteDrillDeniedException::class],
+        ];
+        foreach ($cases as $name => [$drill, $request, $password, $token, $expected]) {
+            $this->dispatcher->events = [];
+            try {
+                $drill->drill($request, $password, $token);
+                self::fail('Expected ' . $expected . ' for ' . $name);
+            } catch (InvalidArgumentException|RemoteDrillDeniedException|RemoteTargetException $e) {
+                self::assertSame($expected, $e::class, $name);
+                self::assertStringNotContainsString('tk-zq9', $e->getMessage(), $name);
+            }
+            self::assertSame([RemoteDrillRequestedEvent::class, RemoteDrillFailedEvent::class], $this->eventClasses(), $name);
+            /** @var RemoteDrillFailedEvent $failed */
+            $failed = $this->eventAt(1);
+            self::assertSame($expected, $failed->getExceptionClass(), $name);
+            self::assertNotSame('', $failed->getError());
+        }
+        self::assertFileDoesNotExist($this->root . '/statements', 'nothing was imported');
+        self::assertSame([], glob($this->root . '/work/*') ?: []);
+    }
+
+    public function testOneDrillPerRun(): void
+    {
+        $artifact = $this->publishBackup();
+        $request  = new RemoteDrillRequest('ops', backupId: $artifact->getId());
+        $hash     = substr(hash('sha256', $request->subject()), 0, 32);
+        $held     = (new BackupOperationLock($this->root . '/locks', key: BackupOperationLock::DEFAULT_KEY . '.drill.' . $hash, fileName: '.drill-' . $hash . '.lock'))->acquire();
+        try {
+            $this->remoteDrill(restricted: true)->drill($request);
+            self::fail('Expected BackupAlreadyRunningException');
+        } catch (BackupAlreadyRunningException $e) {
+            self::assertSame(60, $e->getRetryAfterSeconds());
+        } finally {
+            $held->release();
+        }
+
+        // Another run is not blocked by it, and the lock is free again afterwards.
+        $this->stats('drill_after', ['user' => [3, '111']]);
+        self::assertTrue($this->remoteDrill(restricted: true)->drill(new RemoteDrillRequest('ops', backupId: $artifact->getId(), schema: 'drill_after'))->report->passed);
+    }
+
+    public function testEscrowNeedsAValidApprovalAndIsWiped(): void
+    {
+        $phrase   = ArchivePassword::fromString(bin2hex(random_bytes(12)));
+        $artifact = $this->publishBackup((new BackupOptions(includeFiles: false, format: ArchiveFormat::Zip, recordTableStats: true))->withPassword($phrase, 'k-1'));
+        $request  = new RemoteDrillRequest('ops', backupId: $artifact->getId(), schema: 'drill_esc');
+        $clock    = new MockClock('2026-12-01 10:00:00');
+        $now      = $clock->now();
+        $escrow   = new RecordingEscrow($phrase->reveal());
+
+        $approval = static fn (string $subject = '|backup:', string $operator = 'ops', string $issued = '-1 minute', string $expires = '+5 minutes'): DrillApproval => new DrillApproval(
+            $subject === '|backup:' ? $request->subject() : $subject,
+            $operator,
+            'owner@example.test',
+            $now->modify($issued),
+            $now->modify($expires),
+        );
+
+        // Without a password the encrypted archive is refused; the default escrow refuses too.
+        try {
+            $this->remoteDrill(restricted: true)->drill($request);
+            self::fail('Expected WrongPasswordException');
+        } catch (WrongPasswordException) {
+        }
+        try {
+            $this->remoteDrill(restricted: true, gate: new FixedGate($approval()))->drill($request, approvalToken: 'tok');
+            self::fail('Expected RemoteDrillDeniedException');
+        } catch (RemoteDrillDeniedException $e) {
+            self::assertStringContainsString('escrow', $e->getMessage());
+        }
+
+        foreach ([
+            'other subject'  => $approval('t9|run:x'),
+            'other operator' => $approval(operator: 'mallory'),
+            'expired'        => $approval(expires: '-1 second'),
+            'future'         => $approval(issued: '+10 minutes', expires: '+12 minutes'),
+            'too long'       => $approval(expires: '+2 hours'),
+        ] as $name => $bad) {
+            try {
+                $this->remoteDrill(restricted: true, gate: new FixedGate($bad), escrow: $escrow, clock: $clock)->drill($request, approvalToken: 'tok');
+                self::fail('Expected RemoteDrillDeniedException: ' . $name);
+            } catch (RemoteDrillDeniedException) {
+                $this->addToAssertionCount(1);
+            }
+        }
+        self::assertSame([], $escrow->released, 'the escrow is never read without a valid approval');
+
+        $this->dispatcher->events = [];
+        $this->stats('drill_esc', ['user' => [3, '111']]);
+        $gate   = new FixedGate($approval());
+        $result = $this->remoteDrill(restricted: true, gate: $gate, escrow: $escrow, clock: $clock)->drill($request, approvalToken: 'tok');
+        self::assertTrue($result->report->passed);
+        self::assertTrue($result->escrowUsed);
+        self::assertSame(['tok'], $gate->tokens);
+        self::assertSame([RemoteDrillRequestedEvent::class, RemoteDrillApprovedEvent::class, RemoteDrillStartedEvent::class, RemoteDrillFinishedEvent::class], $this->eventClasses());
+        /** @var RemoteDrillApprovedEvent $approved */
+        $approved = $this->eventAt(1);
+        self::assertSame('owner@example.test', $approved->getApprovedBy());
+        self::assertEquals($now->modify('+5 minutes'), $approved->getExpiresAt());
+        $startedEvent = $this->eventAt(2);
+        self::assertTrue($startedEvent instanceof RemoteDrillStartedEvent && $startedEvent->isEscrowUsed());
+        self::assertCount(1, $escrow->released);
+        try {
+            $escrow->released[0]->reveal();
+            self::fail('The escrowed password must be wiped');
+        } catch (LogicException) {
+            $this->addToAssertionCount(1);
+        }
+
+        // The caller's own password works too (and is left to the caller).
+        $this->stats('drill_pw', ['user' => [3, '111']]);
+        self::assertTrue($this->remoteDrill(restricted: true)->drill(new RemoteDrillRequest('ops', backupId: $artifact->getId(), schema: 'drill_pw'), $phrase)->report->passed);
+        self::assertSame($escrow->value(), $phrase->reveal());
+
+        foreach ($this->dispatcher->events as $event) {
+            self::assertInstanceOf(AbstractRemoteDrillEvent::class, $event);
+        }
+    }
+
+    public function testSignedArchiveMayUseTheLiveAccount(): void
+    {
+        $keys     = BackupSigner::generateKeyPair();
+        $signer   = new BackupSigner($keys['secret_key']);
+        $artifact = $this->publishBackup(signer: $signer);
+
+        $this->stats('drill_sig', ['user' => [3, '111']]);
+        $result = $this->remoteDrill(restricted: false, signer: $signer)->drill(new RemoteDrillRequest('ops', backupId: $artifact->getId(), schema: 'drill_sig'));
+        self::assertTrue($result->report->passed);
+        self::assertTrue($result->signatureVerified);
+
+        // A verifying key but an unsigned archive: refused with the live account (and by a required signature).
+        $unsigned = $this->publishBackup();
+        $verifier = new BackupSigner(publicKeys: ['default' => $keys['public_key']], required: false);
+        try {
+            $this->remoteDrill(restricted: false, signer: $verifier)->drill(new RemoteDrillRequest('ops', backupId: $unsigned->getId(), schema: 'drill_us'));
+            self::fail('Expected InvalidArgumentException');
+        } catch (InvalidArgumentException $e) {
+            self::assertStringContainsString('backup.drill.database_url', $e->getMessage());
+        }
+        try {
+            $this->remoteDrill(restricted: true, signer: new BackupSigner(publicKeys: ['default' => $keys['public_key']]))->drill(new RemoteDrillRequest('ops', backupId: $unsigned->getId(), schema: 'drill_us'));
+            self::fail('Expected CorruptArchiveException');
+        } catch (CorruptArchiveException $e) {
+            self::assertSame(CorruptArchiveException::SIGNATURE, $e->getCode());
+        }
+        self::assertSame([], glob($this->root . '/work/*') ?: []);
+    }
+
+    public function testArchiveChecksBeforeDecryption(): void
+    {
+        $artifact = $this->publishBackup();
+        $id       = $artifact->getId();
+        $key      = 'backups/' . $id . '.tar.gz';
+        $sidecar  = (string) stream_get_contents($this->target->openRead($key . '.backup.json'));
+        $data     = json_decode($sidecar, true);
+        $bytes    = (string) file_get_contents($artifact->getAbsolutePath());
+        $size     = strlen($bytes);
+        $object   = $this->target->head($key);
+        self::assertInstanceOf(RemoteObject::class, $object);
+
+        $withSidecar = fn (mixed $json): ScriptedRemoteTarget => new ScriptedRemoteTarget($this->target, open: static fn (string $k) => $k === $key . '.backup.json' ? self::memory(is_string($json) ? $json : (string) json_encode($json)) : self::memory($bytes));
+        $cases       = [
+            'missing archive'    => [new ScriptedRemoteTarget($this->target, head: static fn (): null => null), RemoteTargetException::class, 'does not exist'],
+            'head error'         => [new ScriptedRemoteTarget($this->target, head: static fn (): never => throw new RuntimeException('head broke')), RemoteTargetException::class, 'Remote head failed'],
+            'no sidecar'         => [new ScriptedRemoteTarget($this->target, open: static fn (string $k) => $k === $key ? self::memory($bytes) : throw new RemoteTargetException('No such object.')), RemoteTargetException::class, 'No such object'],
+            'sidecar not json'   => [$withSidecar('{nope'), CorruptArchiveException::class, 'sidecar is unreadable'],
+            'sidecar too large'  => [$withSidecar('"' . str_repeat('a', 70000) . '"'), CorruptArchiveException::class, 'sidecar is unreadable'],
+            'sidecar no stream'  => [new ScriptedRemoteTarget($this->target, open: static fn (string $k) => $k === $key ? self::memory($bytes) : 'not a stream'), CorruptArchiveException::class, 'sidecar is unreadable'],
+            'no checksum'        => [$withSidecar(['sha256' => null] + $data), CorruptArchiveException::class, 'no valid size and SHA-256'],
+            'size differs'       => [$withSidecar(['size' => $size + 1] + $data), CorruptArchiveException::class, 'does not match its sidecar'],
+            'metadata sha'       => [new ScriptedRemoteTarget($this->target, head: static fn (): RemoteObject => new RemoteObject($key, $size, $object->lastModified, ['nowo-sha256' => str_repeat('0', 64)] + $object->metadata)), CorruptArchiveException::class, 'does not match its sidecar'],
+            'metadata id'        => [new ScriptedRemoteTarget($this->target, head: static fn (): RemoteObject => new RemoteObject($key, $size, $object->lastModified, ['nowo-backup-id' => 'other'] + $object->metadata)), CorruptArchiveException::class, 'does not match its sidecar'],
+            'sidecar id'         => [$withSidecar(['id' => '20000101-000000-00000000'] + $data), CorruptArchiveException::class, 'does not match its sidecar'],
+            'archive no stream'  => [new ScriptedRemoteTarget($this->target, open: fn (string $k) => $k === $key ? 'nope' : $this->target->openRead($k)), RemoteTargetException::class, 'no readable stream'],
+            'archive read error' => [new ScriptedRemoteTarget($this->target, open: fn (string $k) => $k === $key ? throw new RuntimeException('x') : $this->target->openRead($k)), RemoteTargetException::class, 'Remote read failed'],
+            'longer archive'     => [new ScriptedRemoteTarget($this->target, open: fn (string $k) => $k === $key ? self::memory($bytes . 'tail') : $this->target->openRead($k)), CorruptArchiveException::class, 'larger than its sidecar'],
+            'shorter archive'    => [new ScriptedRemoteTarget($this->target, open: fn (string $k) => $k === $key ? self::memory(substr($bytes, 1)) : $this->target->openRead($k)), CorruptArchiveException::class, 'does not match the size and SHA-256'],
+            'other bytes'        => [new ScriptedRemoteTarget($this->target, open: fn (string $k) => $k === $key ? self::memory(str_repeat('z', $size)) : $this->target->openRead($k)), CorruptArchiveException::class, 'does not match the size and SHA-256'],
+            'read failure'       => [new ScriptedRemoteTarget($this->target, open: fn (string $k) => $k === $key ? FailingReadStream::open() : $this->target->openRead($k)), RemoteTargetException::class, 'failed or timed out'],
+        ];
+        foreach ($cases as $name => [$target, $class, $message]) {
+            $drill = $this->remoteDrill(restricted: true, resolver: new FixedResolver(new RemoteDrillSource($target, $key, 'backups/', backupId: $id)));
+            try {
+                $drill->drill(new RemoteDrillRequest('ops', backupId: $id));
+                self::fail('Expected ' . $class . ': ' . $name);
+            } catch (CorruptArchiveException|RemoteTargetException $e) {
+                self::assertSame($class, $e::class, $name);
+                self::assertStringContainsString($message, $e->getMessage(), $name);
+                self::assertStringNotContainsString('secret', $e->getMessage(), $name);
+            }
+            self::assertSame([], glob($this->root . '/work/*') ?: [], $name . ': temporary files removed');
+        }
+        self::assertFileDoesNotExist($this->root . '/statements');
+    }
+
+    public function testLimitsDiskSpaceAndDeadline(): void
+    {
+        $artifact = $this->publishBackup();
+        $request  = new RemoteDrillRequest('ops', backupId: $artifact->getId());
+        $size     = $artifact->getSizeBytes();
+
+        try {
+            $this->remoteDrill(restricted: true, maxBytes: $size - 1)->drill($request);
+            self::fail('Expected RemoteTargetException');
+        } catch (RemoteTargetException $e) {
+            self::assertStringContainsString('max_archive_bytes', $e->getMessage());
+        }
+
+        $seenDir  = '';
+        $seenMode = 0;
+        try {
+            $this->remoteDrill(restricted: true, freeSpace: static function (string $dir) use (&$seenDir, &$seenMode, $size): float {
+                $seenDir  = $dir;
+                $seenMode = fileperms($dir) & 0o777;
+
+                return (float) ($size * RemoteRestoreDrill::DISK_FACTOR - 1);
+            })->drill($request);
+            self::fail('Expected InsufficientDiskException');
+        } catch (InsufficientDiskException) {
+            self::assertStringStartsWith($this->root . '/work/nowo-site-backup-drill-remote-', $seenDir);
+            self::assertSame(0o700, $seenMode);
+            self::assertDirectoryDoesNotExist($seenDir);
+        }
+
+        // The download file is created exclusively (a pre-planted path is refused).
+        try {
+            $this->remoteDrill(restricted: true, freeSpace: static function (string $dir): float {
+                file_put_contents($dir . '/archive', 'planted');
+
+                return 1e15;
+            })->drill($request);
+            self::fail('Expected RuntimeException');
+        } catch (RuntimeException $e) {
+            self::assertStringContainsString('download file', $e->getMessage());
+        }
+
+        $ticking = new TickingClock(new DateTimeImmutable('2026-12-01 10:00:00'), 7200);
+        try {
+            $this->remoteDrill(restricted: true, clock: $ticking)->drill($request);
+            self::fail('Expected RemoteTargetException');
+        } catch (RemoteTargetException $e) {
+            self::assertStringContainsString('download_timeout', $e->getMessage());
+        }
+
+        // The downloaded file is owner-only while it exists.
+        $modes = [];
+        $this->stats('drill_mode', ['user' => [3, '111']]);
+        $this->remoteDrill(restricted: true)->drill(new RemoteDrillRequest('ops', backupId: $artifact->getId(), schema: 'drill_mode'), tick: function () use (&$modes): void {
+            foreach (glob($this->root . '/work/*/archive') ?: [] as $file) {
+                $modes[] = fileperms($file) & 0o777;
+            }
+        });
+        self::assertContains(0o600, $modes);
+        self::assertSame([], glob($this->root . '/work/*') ?: []);
+    }
+
+    public function testNoTableStatsOrNoDump(): void
+    {
+        $artifact = $this->publishBackup(new BackupOptions(includeFiles: false));
+        try {
+            $this->remoteDrill(restricted: true)->drill(new RemoteDrillRequest('ops', backupId: $artifact->getId()));
+            self::fail('Expected InvalidArgumentException');
+        } catch (InvalidArgumentException $e) {
+            self::assertStringContainsString('no table statistics', $e->getMessage());
+        }
+
+        $drill = new RestoreDrill($this->archiver(), $this->importer(), $this->collector());
+        try {
+            $drill->drillDump($this->root . '/missing.sql', [], 'drill_nd');
+            self::fail('Expected InvalidArgumentException');
+        } catch (InvalidArgumentException $e) {
+            self::assertStringContainsString('no database dump', $e->getMessage());
+        }
+        file_put_contents($this->root . '/d.sql', "-- empty\n");
+        self::assertTrue($drill->drillDump($this->root . '/d.sql', [], 'drill_nd')->passed);
+    }
+
+    public function testCommand(): void
+    {
+        $artifact = $this->publishBackup();
+        $id       = $artifact->getId();
+        $archiver = $this->archiver();
+        $manager  = new SiteBackupManager($archiver, new RestoreOrchestrator($this->root . '/project', $archiver, new MemoryRestoreProgressStorage(), []), new MemoryHistoryStorage());
+        $local    = new RestoreDrill($archiver, $this->importer(), $this->collector());
+        $gate     = new FixedGate(null);
+        $tester   = new CommandTester(new RestoreDrillCommand($manager, $local, $this->remoteDrill(restricted: true, gate: $gate)));
+
+        $this->stats('drill_cli', ['user' => [3, '111']]);
+        self::assertSame(Command::SUCCESS, $tester->execute(['id' => $id, '--remote' => true, '--schema' => 'drill_cli', '--json' => true]));
+        self::assertSame(['passed', 'tables_checked', 'mismatches', 'duration_seconds'], array_keys((array) json_decode($tester->getDisplay(), true)));
+        self::assertSame(Command::SUCCESS, $tester->execute(['id' => $id, '--remote' => true, '--schema' => 'drill_cli']));
+        self::assertStringContainsString('Drill passed', $tester->getDisplay());
+        $this->stats('drill_cli2', ['user' => [9, '1']]);
+        self::assertSame(Command::FAILURE, $tester->execute(['id' => $id, '--remote' => true, '--schema' => 'drill_cli2']));
+
+        // --escrow reads the token from stdin; the default escrow refuses (exit 2), the token is never printed.
+        $tester->setInputs(['one-time-approval-x1']);
+        self::assertSame(2, $tester->execute(['id' => $id, '--remote' => true, '--escrow' => true, '--operator' => 'ops']));
+        self::assertSame(['one-time-approval-x1'], $gate->tokens);
+        self::assertStringNotContainsString('one-time-approval-x1', $tester->getDisplay());
+        $tester->setInputs(['']);
+        self::assertSame(2, $tester->execute(['id' => $id, '--remote' => true, '--escrow' => true]));
+        self::assertStringContainsString('approval token on the first line', $tester->getDisplay());
+
+        // --password-stdin: a plaintext archive with a password is a downgrade (refused).
+        $tester->setInputs([bin2hex(random_bytes(12))]);
+        self::assertSame(2, $tester->execute(['id' => $id, '--remote' => true, '--password-stdin' => true]));
+
+        // --run goes through the resolver (the default one refuses runs) with --tenant.
+        self::assertSame(2, $tester->execute(['id' => 'run-1', '--run' => true, '--tenant' => 't1']));
+        self::assertStringContainsString('Plan runs are host data', $tester->getDisplay());
+
+        foreach ([
+            ['--remote' => true, '--run' => true],
+            ['--remote' => true, '--password-env' => 'SOME_VAR'],
+            ['--remote' => true, '--escrow' => true, '--password-stdin' => true],
+            ['--remote' => true, '--row-tolerance' => '-1'],
+            ['--remote' => true, '--operator' => 'two words'],
+        ] as $options) {
+            self::assertSame(2, $tester->execute(['id' => $id] + $options));
+        }
+
+        $without = new CommandTester(new RestoreDrillCommand($manager, $local));
+        self::assertSame(2, $without->execute(['id' => $id, '--remote' => true]));
+        self::assertStringContainsString('not available', $without->getDisplay());
+    }
+
+    private function eventAt(int $index): ?object
+    {
+        return $this->dispatcher->events[$index] ?? null;
+    }
+
+    private function assertRemoteError(Closure $call, string $message): void
+    {
+        try {
+            $call();
+            self::fail('Expected RemoteTargetException');
+        } catch (RemoteTargetException $e) {
+            self::assertStringContainsString($message, $e->getMessage());
+        }
+    }
+
+    /**
+     * @return list<class-string>
+     */
+    private function eventClasses(): array
+    {
+        return array_map(static fn (object $e): string => $e::class, $this->dispatcher->events);
+    }
+
+    private function publishBackup(?BackupOptions $options = null, ?BackupSigner $signer = null): BackupArtifact
+    {
+        $this->stats('beacon', ['user' => [3, '111']]);
+        $archiver = new BackupArchiver($this->root . '/project', $this->root . '/storage', ['config'], [], 'echo "-- args: dump"', 60, workDir: $this->root . '/work', signer: $signer, statsCollector: $this->collector());
+        $artifact = $archiver->create($options ?? new BackupOptions(includeFiles: false, recordTableStats: true));
+        (new RemoteBackupPublisher(signer: $signer))->publish($artifact, $this->target, 'backups/', 'backups/' . $artifact->getId() . '.' . ($artifact->getFormat() === ArchiveFormat::Zip ? 'zip' : 'tar.gz'));
+
+        return $artifact;
+    }
+
+    private function remoteDrill(
+        bool $restricted,
+        ?RemoteDrillSourceResolverInterface $resolver = null,
+        ?DrillApprovalGateInterface $gate = null,
+        ?ArchivePasswordEscrowInterface $escrow = null,
+        ClockInterface $clock = new MockClock('2026-12-01 10:00:00'),
+        ?BackupSigner $signer = null,
+        int $maxBytes = RemoteRestoreDrill::DEFAULT_MAX_ARCHIVE_BYTES,
+        ?Closure $freeSpace = null,
+    ): RemoteRestoreDrillInterface {
+        return new RemoteRestoreDrill(
+            new RestoreDrill($this->archiver($signer), $this->importer(), $this->collector(), $this->root . '/work', restrictedAccount: $restricted),
+            $this->archiver($signer),
+            $resolver ?? new ConfiguredRemoteDrillSourceResolver($this->target, 'backups/'),
+            $gate ?? new FixedGate(null),
+            $escrow ?? new NoArchivePasswordEscrow(),
+            $this->root . '/locks',
+            workDir: $this->root . '/work',
+            maxArchiveBytes: $maxBytes,
+            signer: $signer,
+            eventDispatcher: $this->dispatcher,
+            clock: $clock,
+            freeSpace: $freeSpace,
+        );
+    }
+
+    private function archiver(?BackupSigner $signer = null): BackupArchiver
+    {
+        return new BackupArchiver($this->root . '/project', $this->root . '/drill-storage', ['config'], [], null, 60, workDir: $this->root . '/work', signer: $signer);
+    }
+
+    private function collector(): TableStatsCollector
+    {
+        return new TableStatsCollector(self::URL, $this->client());
+    }
+
+    private function importer(): DumpImporter
+    {
+        return new DumpImporter(self::URL, $this->client());
+    }
+
+    /**
+     * @return resource
+     */
+    public static function memory(string $data)
+    {
+        $stream = fopen('php://memory', 'r+');
+        self::assertIsResource($stream);
+        fwrite($stream, $data);
+        rewind($stream);
+
+        return $stream;
+    }
+
+    /**
+     * @param array<string, array{0: int, 1: string}> $tables
+     */
+    private function stats(string $schema, array $tables): void
+    {
+        $names = $counts = $checksums = '';
+        foreach ($tables as $table => [$rows, $checksum]) {
+            $names .= $table . "\n";
+            $counts .= $table . "\t" . $rows . "\n";
+            $checksums .= $schema . '.' . $table . "\t" . $checksum . "\n";
+        }
+        file_put_contents($this->root . '/stats/' . $schema . '.names', $names);
+        file_put_contents($this->root . '/stats/' . $schema . '.counts', $counts);
+        file_put_contents($this->root . '/stats/' . $schema . '.checksums', $checksums);
+    }
+
+    private function client(): string
+    {
+        $root = $this->root;
+
+        return EngineFixtures::client($this->bin, 'fake-mysql', <<<SH
+            db=""; sql=""
+            for a in "\$@"; do case "\$a" in --execute=*) sql="\${a#--execute=}";; esac; db="\$a"; done
+            case "\$sql" in
+              "CREATE DATABASE"*) echo "\$sql" >> "{$root}/statements";;
+              "DROP DATABASE"*) echo "\$sql" >> "{$root}/statements";;
+              *information_schema*) cat "{$root}/stats/\$db.names" 2>/dev/null;;
+              *"UNION ALL"*|"SELECT '"*) sort "{$root}/stats/\$db.counts" 2>/dev/null;;
+              "CHECKSUM TABLE"*) cat "{$root}/stats/\$db.checksums" 2>/dev/null;;
+              "") if [ -f "{$root}/fail-import" ]; then cat >/dev/null; echo "ERROR 1064 (42000) at line 1: x" >&2; exit 1; fi; cat > "{$root}/imported-\$db.sql";;
+            esac
+            exit 0
+            SH);
+    }
+}
+
+/**
+ * A host resolver stand-in that always returns the same source.
+ */
+final class FixedResolver implements RemoteDrillSourceResolverInterface
+{
+    public function __construct(private readonly RemoteDrillSource $source)
+    {
+    }
+
+    public function resolve(RemoteDrillRequest $request): RemoteDrillSource
+    {
+        return $this->source;
+    }
+}
+
+/**
+ * A host approval gate stand-in: records the tokens it consumed, returns a fixed approval or refuses.
+ */
+final class FixedGate implements DrillApprovalGateInterface
+{
+    /** @var list<string> */
+    public array $tokens = [];
+
+    public function __construct(private readonly ?DrillApproval $approval)
+    {
+    }
+
+    public function consume(string $token, RemoteDrillRequest $request): DrillApproval
+    {
+        $this->tokens[] = $token;
+
+        return $this->approval ?? new DrillApproval($request->subject(), $request->operator, 'owner', new DateTimeImmutable('-1 minute'), new DateTimeImmutable('+5 minutes'));
+    }
+}
+
+/**
+ * Wraps a target and replaces some calls.
+ */
+final class ScriptedRemoteTarget implements BackupRemoteTargetInterface
+{
+    public function __construct(
+        private readonly BackupRemoteTargetInterface $inner,
+        private readonly ?Closure $head = null,
+        private readonly ?Closure $open = null,
+        private readonly ?Closure $list = null,
+    ) {
+    }
+
+    public function upload($stream, string $key, int $sizeBytes, array $metadata): RemoteObject
+    {
+        return $this->inner->upload($stream, $key, $sizeBytes, $metadata);
+    }
+
+    public function head(string $key): ?RemoteObject
+    {
+        return $this->head instanceof Closure ? ($this->head)($key) : $this->inner->head($key);
+    }
+
+    public function list(string $prefix): iterable
+    {
+        return $this->list instanceof Closure ? ($this->list)($prefix) : $this->inner->list($prefix);
+    }
+
+    public function delete(string $key): void
+    {
+        $this->inner->delete($key);
+    }
+
+    public function openRead(string $key)
+    {
+        return $this->open instanceof Closure ? ($this->open)($key) : $this->inner->openRead($key);
+    }
+}
+
+/**
+ * A clock that moves forward by a fixed step on every read.
+ */
+final class TickingClock implements ClockInterface
+{
+    public function __construct(private DateTimeImmutable $now, private readonly int $stepSeconds)
+    {
+    }
+
+    public function now(): DateTimeImmutable
+    {
+        $now       = $this->now;
+        $this->now = $now->modify('+' . $this->stepSeconds . ' seconds');
+
+        return $now;
+    }
+}
+
+/**
+ * A stream whose reads fail (fread() returns false), like a dropped connection.
+ */
+final class FailingReadStream
+{
+    /** @var resource|null */
+    public $context;
+
+    /**
+     * @return resource
+     */
+    public static function open()
+    {
+        if (!in_array('sbbfail', stream_get_wrappers(), true)) {
+            stream_wrapper_register('sbbfail', self::class);
+        }
+        $stream = fopen('sbbfail://x', 'r');
+        TestCase::assertIsResource($stream);
+
+        return $stream;
+    }
+
+    public function stream_open(): bool
+    {
+        return true;
+    }
+
+    public function stream_read(): false
+    {
+        return false;
+    }
+
+    public function stream_eof(): bool
+    {
+        return false;
+    }
+
+    /**
+     * @return array<int|string, int>
+     */
+    public function stream_stat(): array
+    {
+        return [];
+    }
+
+    public function stream_set_option(): bool
+    {
+        return false;
+    }
+}
+
+/**
+ * Collects the dispatched events.
+ */
+final class CollectingDispatcher implements EventDispatcherInterface
+{
+    /** @var list<object> */
+    public array $events = [];
+
+    public function dispatch(object $event): object
+    {
+        $this->events[] = $event;
+
+        return $event;
+    }
+}
+
+/**
+ * A host key escrow stand-in: hands out a fresh password object per release and keeps them (to check the wipe).
+ */
+final class RecordingEscrow implements ArchivePasswordEscrowInterface
+{
+    /** @var list<ArchivePassword> */
+    public array $released = [];
+
+    public function __construct(#[SensitiveParameter] private readonly string $value)
+    {
+    }
+
+    public function value(): string
+    {
+        return $this->value;
+    }
+
+    public function release(RemoteDrillSource $source, DrillApproval $approval): ArchivePassword
+    {
+        return $this->released[] = ArchivePassword::fromString($this->value);
+    }
+}

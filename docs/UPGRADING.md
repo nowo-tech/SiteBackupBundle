@@ -143,6 +143,20 @@
 
 ## Unreleased
 
+No breaking change. The remote restore drill is new and off until used:
+
+- `nowo:site-backup:drill` keeps its arguments, exit codes and JSON; `--remote`, `--run`, `--tenant`, `--operator` and
+  `--escrow` are new. With `--remote` / `--run`, `--password-env` is refused: pipe the password with
+  `--password-stdin`, or use the escrow.
+- To drill plan runs, alias `RemoteDrillSourceResolverInterface` (authorise operator and tenant), and for encrypted
+  archives `DrillApprovalGateInterface` + `ArchivePasswordEscrowInterface` (see
+  [USAGE.md](USAGE.md#remote-restore-drill-141)). Without them, only bundle backup ids under
+  `backup.drill.remote.prefix` on `BackupRemoteTargetInterface` can be drilled, with a password from stdin.
+- A remote archive is drilled on `backup.drill.database_url`; with the live account only when its signature verifies
+  (`backup.signing`). Grant the drill account the schema you pass with `--schema` (default `nowo_backup_drill`).
+- `RestoreDrillCommand` takes an optional third constructor argument (`?RemoteRestoreDrillInterface`); a host that
+  builds the command by hand keeps working without it (remote options then answer exit 2).
+
 ## To 1.40.0
 
 From **1.39.1**:

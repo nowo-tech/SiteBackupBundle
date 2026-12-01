@@ -19,6 +19,7 @@
   - [Retention](#retention)
   - [Large databases](#large-databases)
   - [Restore drill (1.29+)](#restore-drill-129)
+  - [Remote restore drill (1.41+)](#remote-restore-drill-141)
 - [Incremental backups (1.36+)](#incremental-backups-136)
   - [Prerequisites](#prerequisites)
   - [Accounts and MySQL grants](#accounts-and-mysql-grants)
@@ -362,6 +363,74 @@ drops the schema. Exit 0 when the drill passes, 1 when tables differ, 2 on error
   schema, and a missing one fails with `ERROR 1049`. Point the URL at an existing database the account may use
   (`mysql://drill:…@db/nowo_backup_drill_home` above); the drill schema itself must not exist (it is created, never
   reused).
+
+### Remote restore drill (1.41+)
+
+Production plans usually keep their encrypted archives on a remote target, with the archive password in a key escrow.
+The remote drill fetches such an archive, checks it, restores it into the throwaway schema, compares the table
+statistics and removes everything again. Exit codes and the JSON report are those of the local drill (0 passed,
+1 tables differ, 2 refused or failed).
+
+```bash
+# A bundle backup id under backup.drill.remote.prefix on the configured remote target:
+bin/console nowo:site-backup:drill 20261201-030000-1a2b3c4d --remote --json
+# The archive password from stdin (never argv or env):
+printf '%s\n' "$ARCHIVE_PASSWORD_FROM_YOUR_VAULT" | bin/console nowo:site-backup:drill 20261201-030000-1a2b3c4d --remote --password-stdin
+# A host plan run, with the escrowed password once the host's approval token (first stdin line) is consumed:
+printf '%s\n' "$APPROVAL_TOKEN" | bin/console nowo:site-backup:drill run-8812 --run --tenant=acme --operator=ops@example.test --escrow
+```
+
+From PHP (the host's "Drill this run" action, a Messenger handler…), inject `Drill\Remote\RemoteRestoreDrillInterface`:
+
+```php
+$result = $drill->drill(
+    new RemoteDrillRequest(operator: $userId, runId: $runId, tenantId: $tenantId),
+    approvalToken: $token,          // or: $password (an ArchivePassword), never both
+);
+$result->report->toArray();         // same JSON as nowo:site-backup:drill --json
+$result->drillId;                   // correlates the audit events
+```
+
+**Ports.** The bundle keeps no plan, run, tenant or password. It asks three ports, each with a fail-closed default
+(alias the interface to your service to replace it):
+
+| Port | Default | Host obligations |
+|---|---|---|
+| `RemoteDrillSourceResolverInterface::resolve(RemoteDrillRequest): RemoteDrillSource` | `ConfiguredRemoteDrillSourceResolver`: bundle backup ids under `backup.drill.remote.prefix` on `BackupRemoteTargetInterface`; refuses run ids and tenants | authorise the operator for that run **and tenant** (throw `RemoteDrillDeniedException`), return the run's target, key and the same run / backup / tenant ids |
+| `DrillApprovalGateInterface::consume(string $token, RemoteDrillRequest): DrillApproval` | `DenyAllDrillApprovalGate`: refuses every token | validate **and** consume the token atomically (single use, also across workers), short lived, bound to `$request->subject()` and `$request->operator`; store a hash only |
+| `ArchivePasswordEscrowInterface::release(RemoteDrillSource, DrillApproval): ArchivePassword` | `NoArchivePasswordEscrow`: refuses | return the run's archive password; audit the read |
+
+**What the drill enforces, in this order:**
+
+1. `RemoteDrillRequestedEvent`; the schema is checked; with the live account the drill needs a signing key that can
+   verify (see below); the resolver authorises, and its answer must name the requested run, backup and tenant.
+2. One drill per run: a lock on `<backup.lock.key>.drill.<hash of tenant + run>` (the symfony/lock store when
+   installed, else `flock()` on `storage_dir/.drill-<hash>.lock`). A second drill of the same run gets
+   `BackupAlreadyRunningException` (retry after 60 s); other runs are not blocked.
+3. With a token only: the gate consumes it, the drill checks the approval again (same subject and operator, not
+   expired, not issued in the future, lifetime ≤ `backup.drill.remote.approval_max_ttl`), dispatches
+   `RemoteDrillApprovedEvent`, then reads the escrow. Without a valid approval the escrow is never called.
+4. `RemoteDrillStartedEvent`. The archive's `.backup.json` sidecar must record its size and SHA-256 and match the
+   object (size, `nowo-sha256`, `nowo-backup-id`, the requested backup id). The size must be ≤
+   `backup.drill.remote.max_archive_bytes` and the work directory must have 3 × that free. The download streams into
+   a fresh `0700` directory under `backup.work_dir`, into a `0600` file, within `backup.drill.remote.download_timeout`;
+   its size and SHA-256 are compared **before** anything is decrypted, then the signature (`backup.signing`).
+5. Decryption and extraction use the import guards (zip slip, links, secret paths, extraction limits, MANIFEST
+   checksums); the dump is restored into the throwaway schema, compared and the schema dropped.
+6. The directory is removed and an escrowed password wiped on every exit path; `RemoteDrillFinishedEvent` or
+   `RemoteDrillFailedEvent` (redacted message and exception class). Events carry ids only: never a password, a token,
+   an escrow reference or a DSN.
+
+**Which account.** A remote archive is foreign data (EO-R1): the drill runs on `backup.drill.database_url`. With the
+live account it is accepted only when its signature was verified with a configured key; otherwise it is refused.
+
+**Password handling.** There is no `--password` option, and `--password-env` is refused for remote drills: the
+password comes from `--password-stdin` (never echoed) or from the escrow. It is never written to argv, the
+environment, temporary files, exceptions, logs, events or the JSON report.
+
+**After a crash.** A killed process leaves its owner-tagged directory (`nowo-site-backup-drill-remote-*`), removed by
+the next `nowo:site-backup:cleanup`, and possibly the throwaway schema: the next drill refuses to reuse it, so drop it
+by hand (or use another `--schema`).
 
 ## Incremental backups (1.36+)
 
@@ -747,6 +816,7 @@ implement only the framework-free ports; none of their signatures carries a Symf
 | `Setup\SetupStepInterface` + `#[AsSetupStep(type: …)]` | your own setup step types |
 | `setup.dbal_connection` | a separate connection for the bundle's setup tables and probes |
 | `Settings\SiteBackupConfigProviderInterface` (alias it; 1.40+) | serve the runtime settings (`process_timeout`, local retention, table statistics) from your own store; return a `Settings\SiteBackupConfig` |
+| `Drill\Remote\RemoteDrillSourceResolverInterface`, `DrillApprovalGateInterface`, `ArchivePasswordEscrowInterface` (alias them; 1.41+) | the remote restore drill: locate and authorise a plan run per tenant, your owner approval step, your key escrow (see [Remote restore drill](#remote-restore-drill-141)) |
 
 ```php
 use Nowo\SiteBackupBundle\Security\PanelAccessGateInterface;

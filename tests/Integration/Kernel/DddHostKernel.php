@@ -4,7 +4,13 @@ declare(strict_types=1);
 
 namespace Nowo\SiteBackupBundle\Tests\Integration\Kernel;
 
+use Nowo\SiteBackupBundle\Drill\Remote\ArchivePasswordEscrowInterface;
+use Nowo\SiteBackupBundle\Drill\Remote\DrillApprovalGateInterface;
+use Nowo\SiteBackupBundle\Drill\Remote\RemoteDrillSourceResolverInterface;
 use Nowo\SiteBackupBundle\NowoSiteBackupBundle;
+use Nowo\SiteBackupBundle\Tests\Support\Ports\HostArchiveEscrow;
+use Nowo\SiteBackupBundle\Tests\Support\Ports\HostDrillApprovalGate;
+use Nowo\SiteBackupBundle\Tests\Support\Ports\HostDrillResolver;
 use Nowo\SiteBackupBundle\Tests\Support\Ports\HostSeedStep;
 use Nowo\SiteBackupBundle\Tests\Support\Ports\LegacyHostAccessGate;
 use Nowo\SiteBackupBundle\Tests\Support\Ports\OpsConnection;
@@ -89,6 +95,13 @@ final class DddHostKernel extends Kernel
         $services->set(TypedHostProvisioner::class)->public();
         $services->set(HostSeedStep::class);
         $services->set('app.ops_connection', OpsConnection::class)->public();
+        // 1.41: the remote drill ports (a host alias wins over the bundle's fail-closed defaults).
+        $services->set(HostDrillResolver::class);
+        $services->set(HostDrillApprovalGate::class);
+        $services->set(HostArchiveEscrow::class);
+        $services->alias(RemoteDrillSourceResolverInterface::class, HostDrillResolver::class);
+        $services->alias(DrillApprovalGateInterface::class, HostDrillApprovalGate::class);
+        $services->alias(ArchivePasswordEscrowInterface::class, HostArchiveEscrow::class);
         $container->extension('nowo_site_backup', [
             'security' => [
                 'allow_unauthenticated' => true,

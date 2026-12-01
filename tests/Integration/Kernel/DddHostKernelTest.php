@@ -5,6 +5,8 @@ declare(strict_types=1);
 namespace Nowo\SiteBackupBundle\Tests\Integration\Kernel;
 
 use Nowo\SiteBackupBundle\Controller\SiteBackupPanelController;
+use Nowo\SiteBackupBundle\Drill\Remote\RemoteRestoreDrill;
+use Nowo\SiteBackupBundle\Drill\Remote\RemoteRestoreDrillInterface;
 use Nowo\SiteBackupBundle\Security\PanelAccessGateInterface;
 use Nowo\SiteBackupBundle\Security\PanelRequestContextFactory;
 use Nowo\SiteBackupBundle\Security\SiteBackupAccessGateInterface;
@@ -14,6 +16,9 @@ use Nowo\SiteBackupBundle\Setup\InitialInstallOnlySteps;
 use Nowo\SiteBackupBundle\Setup\SetupContext;
 use Nowo\SiteBackupBundle\Setup\SetupStepFactory;
 use Nowo\SiteBackupBundle\Setup\SetupStepInput;
+use Nowo\SiteBackupBundle\Tests\Support\Ports\HostArchiveEscrow;
+use Nowo\SiteBackupBundle\Tests\Support\Ports\HostDrillApprovalGate;
+use Nowo\SiteBackupBundle\Tests\Support\Ports\HostDrillResolver;
 use Nowo\SiteBackupBundle\Tests\Support\Ports\TypedHostProvisioner;
 use PHPUnit\Framework\TestCase;
 use ReflectionMethod;
@@ -78,6 +83,13 @@ final class DddHostKernelTest extends TestCase
             self::assertTrue($gate->authenticate(PanelRequestContextFactory::fromRequest($request), $this->secret()));
             self::assertTrue($gate->isAuthenticated($request), 'Context login is visible to the Request entry point (same session).');
 
+            // 1.41: the remote drill uses the host's ports; a run of another tenant is refused before any download.
+            $drill = $container->get(RemoteRestoreDrillInterface::class);
+            self::assertInstanceOf(RemoteRestoreDrill::class, $drill);
+            self::assertInstanceOf(HostDrillResolver::class, (new ReflectionProperty(RemoteRestoreDrill::class, 'resolver'))->getValue($drill));
+            self::assertInstanceOf(HostDrillApprovalGate::class, (new ReflectionProperty(RemoteRestoreDrill::class, 'approvals'))->getValue($drill));
+            self::assertInstanceOf(HostArchiveEscrow::class, (new ReflectionProperty(RemoteRestoreDrill::class, 'escrow'))->getValue($drill));
+
             $controller = $container->get(SiteBackupPanelController::class);
             self::assertInstanceOf(SiteBackupPanelController::class, $controller);
             self::assertSame('ops:anonymous', (new ReflectionMethod($controller, 'actor'))->invoke($controller, $request));
@@ -106,7 +118,7 @@ final class DddHostKernelTest extends TestCase
 
     public function testHostAdaptersImportNoSymfonyType(): void
     {
-        foreach (['PortHostAccessGate', 'PortHostActorResolver', 'TypedHostProvisioner', 'HostSeedStep', 'RecordingPanelSession', 'OpsConnection'] as $adapter) {
+        foreach (['PortHostAccessGate', 'PortHostActorResolver', 'TypedHostProvisioner', 'HostSeedStep', 'RecordingPanelSession', 'OpsConnection', 'HostDrillResolver', 'HostDrillApprovalGate', 'HostArchiveEscrow'] as $adapter) {
             $file = __DIR__ . '/../../Support/Ports/' . $adapter . '.php';
             self::assertDoesNotMatchRegularExpression('/^use (Symfony|Doctrine)\\\\/m', (string) file_get_contents($file), $adapter);
         }
