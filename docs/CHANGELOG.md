@@ -88,6 +88,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+Target 1.40.1 (patch backport for the 1.40.x line, same fix as 1.41.1 on main; no BC break).
+
+### Fixed
+
+- **Performance: linear-time binlog boundary checks** (Beacon production). `Incremental\BinlogBoundaries` rebuilt
+  the list of every event start of the current log on each `# at` line of a decoded stream (even when only the next
+  event was checked), and `Incremental\BinlogSchemaFilter` rescanned the lines gathered for the current event on each
+  boundary: capture (`BinlogCapture`, decoded.sql → events.sql) and chain restores with raw logs were quadratic in the
+  events of a log, about 4 KB/s in production (45 MB of decoded binlog ≈ 3 hours of CPU in the `async_maintenance`
+  consumer). The event-start lookup is now built once per log and per run (constant-time `# at` checks, nothing
+  rebuilt in the strict phase) and the "event has a header" state is kept as lines arrive. Behaviour is unchanged:
+  same output byte for byte, same problems (checked against the 1.40.0 implementation, including duplicate starts, log
+  rollover, missing and repeated positions, `--start-position` seeks, `--until` cuts and recorded boundaries). Per-run
+  state only (one cursor per filter run, nothing static): safe in FrankenPHP worker mode without kernel reset.
+
 ## [1.40.0] - 2026-11-30
 
 Target 1.40.0 (minor, no BC break: without a change to your configuration the bundle behaves as 1.39.1).

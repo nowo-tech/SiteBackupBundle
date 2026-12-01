@@ -99,6 +99,7 @@ final class BinlogSchemaFilter
 
         $defaultDb = null;
         $event     = [];
+        $headed    = false; // whether $event holds an event header line (kept as lines arrive: 1.40.1, no rescan)
         $group     = null;
         $trailer   = false;
         $preamble  = true;
@@ -126,9 +127,10 @@ final class BinlogSchemaFilter
                     continue;
                 }
                 $preamble = false;
-                if (($isAt || $isEnd) && self::hasHeader($event)) {
+                if (($isAt || $isEnd) && $headed) {
                     self::event($event, $out, $schema, $mode, $stopAt, $state, $defaultDb, $group);
-                    $event = [];
+                    $event  = [];
+                    $headed = false;
                     if ($state['cut']) {
                         return;
                     }
@@ -139,12 +141,14 @@ final class BinlogSchemaFilter
                     }
                     $trailer = true;
                     fwrite($out, implode('', $event) . $line);
-                    $event = [];
+                    $event  = [];
+                    $headed = false;
                     continue;
                 }
                 $event[] = $line;
+                $headed  = $headed || preg_match(self::HEADER, $line) === 1;
             }
-            if (self::hasHeader($event)) {
+            if ($headed) {
                 self::event($event, $out, $schema, $mode, $stopAt, $state, $defaultDb, $group);
             }
             // A stream that stops early (or never reaches the last log) is not the whole capture.
@@ -176,20 +180,6 @@ final class BinlogSchemaFilter
         }
 
         return null;
-    }
-
-    /**
-     * @param list<string> $event
-     */
-    private static function hasHeader(array $event): bool
-    {
-        foreach ($event as $line) {
-            if (preg_match(self::HEADER, $line) === 1) {
-                return true;
-            }
-        }
-
-        return false;
     }
 
     /**
