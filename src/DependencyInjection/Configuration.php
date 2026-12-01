@@ -6,6 +6,7 @@ namespace Nowo\SiteBackupBundle\DependencyInjection;
 
 use DateTimeImmutable;
 use InvalidArgumentException;
+use Nowo\SiteBackupBundle\Drill\Remote\RemoteRestoreDrill;
 use Nowo\SiteBackupBundle\View\SetupTokenGate;
 use Nowo\SiteBackupBundle\View\SiteBackupView;
 use Symfony\Component\Config\Definition\Builder\ArrayNodeDefinition;
@@ -22,6 +23,9 @@ use function in_array;
 use function is_array;
 use function is_string;
 use function sprintf;
+use function str_contains;
+use function str_ends_with;
+use function str_starts_with;
 
 /**
  * Bundle configuration tree under alias `nowo_site_backup`.
@@ -406,6 +410,23 @@ final class Configuration implements ConfigurationInterface
                         ->scalarNode('database_url')->info('1.39+: resolved at runtime; an env var that is empty or unset (%env(default::BACKUP_DRILL_DATABASE_URL)%) means "not set": the drill uses the live account.')->defaultNull()->end()
                         ->booleanNode('record_table_stats')->info('1.39+: record table statistics (COUNT(*) + CHECKSUM TABLE per table, a full read of every table after the dump) on the backups built from the defaults: nowo:site-backup:create (--no-record-table-stats opts out) and the panel. Needed by nowo:site-backup:drill.')->defaultFalse()->end()
                         ->integerNode('stats_lock_wait_timeout')->info('1.39+ (ZFF-L3): seconds each table statistics query waits for a table lock (SET SESSION lock_wait_timeout). CHECKSUM TABLE blocks writes to the table it reads; a table held by a long transaction or a DDL makes the statistics fail after this wait instead of queueing writes behind it.')->defaultValue(5)->min(1)->max(31536000)->end()
+                        ->arrayNode('remote')
+                            ->info('1.41+: remote restore drill (nowo:site-backup:drill --remote|--run, RemoteRestoreDrillInterface). Env-only security limits.')
+                            ->addDefaultsIfNotSet()
+                            ->children()
+                                ->scalarNode('prefix')
+                                    ->info('Where the built-in resolver looks for a backup id on the remote target: \'\' or a prefix ending with "/". Hosts that drill plan runs alias RemoteDrillSourceResolverInterface instead.')
+                                    ->defaultValue('')
+                                    ->validate()
+                                        ->ifTrue(static fn (mixed $v): bool => !is_string($v) || ($v !== '' && !str_ends_with($v, '/')) || str_starts_with($v, '/') || str_contains('/' . $v, '/../'))
+                                        ->thenInvalid('backup.drill.remote.prefix must be empty or a relative prefix ending with "/" (no "..").')
+                                    ->end()
+                                ->end()
+                                ->integerNode('max_archive_bytes')->info('Largest remote archive the drill downloads (default 50 GiB). The work directory needs 2 × the archive size free before the download, and the decompressed size before extraction.')->defaultValue(RemoteRestoreDrill::DEFAULT_MAX_ARCHIVE_BYTES)->min(1)->end()
+                                ->integerNode('download_timeout')->info('Seconds the whole download may take (also the stream read timeout).')->defaultValue(RemoteRestoreDrill::DEFAULT_DOWNLOAD_TIMEOUT)->min(1)->max(86400)->end()
+                                ->integerNode('approval_max_ttl')->info('Longest lifetime (expires_at - issued_at) of a drill approval the bundle accepts before it reads the escrowed archive password.')->defaultValue(RemoteRestoreDrill::DEFAULT_APPROVAL_MAX_TTL)->min(30)->max(3600)->end()
+                            ->end()
+                        ->end()
                     ->end()
                 ->end()
                 ->arrayNode('remote')

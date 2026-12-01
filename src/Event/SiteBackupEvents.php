@@ -25,4 +25,9 @@ final class SiteBackupEvents
     public const SETUP_STEP_FAILED       = SetupStepFailedEvent::class;
     public const SETUP_COMPLETED         = SetupCompletedEvent::class;
     public const WORKER_RESTART_REQUIRED = WorkerRestartRequiredEvent::class;
+    public const REMOTE_DRILL_REQUESTED  = RemoteDrillRequestedEvent::class;
+    public const REMOTE_DRILL_APPROVED   = RemoteDrillApprovedEvent::class;
+    public const REMOTE_DRILL_STARTED    = RemoteDrillStartedEvent::class;
+    public const REMOTE_DRILL_FINISHED   = RemoteDrillFinishedEvent::class;
+    public const REMOTE_DRILL_FAILED     = RemoteDrillFailedEvent::class;
 }

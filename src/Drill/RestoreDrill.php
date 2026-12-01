@@ -63,40 +63,111 @@ final class RestoreDrill
      */
     public function run(BackupArtifact $artifact, string $schema, #[SensitiveParameter] ?ArchivePassword $password = null, int $rowTolerance = 0, ?callable $tick = null): DrillReport
     {
+        $this->assertSchema($schema);
+        if (!$this->restrictedAccount && isset($artifact->getMeta()['imported_from'])) {
+            throw new InvalidArgumentException('Drilling an imported archive needs backup.drill.database_url (an account granted only on the drill schema): with the live account a hostile dump could write to the live database.');
+        }
+        $expected = self::expectedStats($artifact->getMeta());
+
+        $started = hrtime(true);
+        $work    = PrivateTempDirectory::create('nowo-site-backup-drill-', $this->workDir);
+
+        try {
+            $this->archiver->extractTo($artifact, $work, $tick, $password);
+
+            return $this->drillDump($work . '/database/dump.sql', $expected, $schema, $rowTolerance, $tick, $started);
+        } finally {
+            $this->filesystem->remove($work);
+        }
+    }
+
+    /**
+     * Refuses an unsafe drill schema name, or the live database (1.41+: also used by the remote drill before it
+     * downloads anything).
+     *
+     * @throws InvalidArgumentException
+     */
+    public function assertSchema(string $schema): void
+    {
         $live = ($this->liveImporter ?? $this->importer)->databaseName();
         if (preg_match('/^[A-Za-z0-9_]{1,64}$/', $schema) !== 1 || strtolower($schema) === strtolower($live)) {
             throw new InvalidArgumentException('The drill schema must match [A-Za-z0-9_]{1,64} and differ from the live database.');
         }
-        if (!$this->restrictedAccount && isset($artifact->getMeta()['imported_from'])) {
-            throw new InvalidArgumentException('Drilling an imported archive needs backup.drill.database_url (an account granted only on the drill schema): with the live account a hostile dump could write to the live database.');
+    }
+
+    /**
+     * Whether the drill runs on the dedicated `backup.drill.database_url` account (1.41+).
+     */
+    public function usesRestrictedAccount(): bool
+    {
+        return $this->restrictedAccount;
+    }
+
+    /**
+     * Loads an extracted dump into the throwaway schema, collects its statistics and always drops the schema it
+     * created (1.41+: public). The caller removes the dump.
+     *
+     * @param array<string, array{rows: int, checksum: ?string}> $expected {@see self::expectedStats()}
+     * @param (callable(): void)|null $tick
+     * @param float|int|null $startedNs hrtime(true) when the drill started
+     *
+     * @throws InvalidArgumentException when there is no dump
+     */
+    public function drillDump(string $dump, array $expected, string $schema, int $rowTolerance = 0, ?callable $tick = null, int|float|null $startedNs = null): DrillReport
+    {
+        if (!is_file($dump)) {
+            throw new InvalidArgumentException('The backup holds no database dump.');
         }
-        $expected = $this->expected($artifact);
 
-        $started = hrtime(true);
-        $work    = PrivateTempDirectory::create('nowo-site-backup-drill-', $this->workDir);
         $created = false;
-
         try {
-            $this->archiver->extractTo($artifact, $work, $tick, $password);
-            $dump = $work . '/database/dump.sql';
-            if (!is_file($dump)) {
-                throw new InvalidArgumentException('The backup holds no database dump.');
-            }
-
-            $this->importer->createSchema($schema);
+            $this->createSchema($schema);
             $created = true;
-            $this->importer->importInto($dump, $schema, $tick);
-            $actual = $this->collector->collect($schema);
+
+            return $this->importAndCompare($dump, $expected, $schema, $rowTolerance, $tick, $startedNs);
         } finally {
             if ($created) {
-                $this->importer->dropSchema($schema);
+                $this->dropSchema($schema);
             }
-            $this->filesystem->remove($work);
         }
+    }
 
-        $mismatches = self::compare($expected, $actual, $rowTolerance);
+    /**
+     * Imports a dump into a schema the caller created ({@see self::createSchema()}) and compares the statistics
+     * (1.41+: the remote drill creates the schema before it spends an approval token, ZGF-L4). The caller drops it.
+     *
+     * @param array<string, array{rows: int, checksum: ?string}> $expected
+     * @param (callable(): void)|null $tick
+     * @param float|int|null $startedNs hrtime(true) when the drill started
+     *
+     * @throws InvalidArgumentException when there is no dump
+     */
+    public function importAndCompare(string $dump, array $expected, string $schema, int $rowTolerance = 0, ?callable $tick = null, int|float|null $startedNs = null): DrillReport
+    {
+        $started = $startedNs ?? hrtime(true);
+        if (!is_file($dump)) {
+            throw new InvalidArgumentException('The backup holds no database dump.');
+        }
+        $this->importer->importInto($dump, $schema, $tick);
+        $mismatches = self::compare($expected, $this->collector->collect($schema), $rowTolerance);
 
         return new DrillReport($mismatches === [], count($expected), $mismatches, round((hrtime(true) - $started) / 1e9, 3));
+    }
+
+    /**
+     * Creates the throwaway schema on the drill account; it must not exist (1.41+).
+     */
+    public function createSchema(string $schema): void
+    {
+        $this->importer->createSchema($schema);
+    }
+
+    /**
+     * Drops the throwaway schema on the drill account (1.41+).
+     */
+    public function dropSchema(string $schema): void
+    {
+        $this->importer->dropSchema($schema);
     }
 
     /**
@@ -131,11 +202,17 @@ final class RestoreDrill
     }
 
     /**
+     * The table statistics recorded at backup time, from an archive's metadata (1.41+: public, for the remote drill).
+     *
+     * @param array<string, mixed> $meta
+     *
+     * @throws InvalidArgumentException when there are none ({@see self::NO_TABLE_STATS})
+     *
      * @return array<string, array{rows: int, checksum: ?string}>
      */
-    private function expected(BackupArtifact $artifact): array
+    public static function expectedStats(array $meta): array
     {
-        $raw = $artifact->getMeta()['table_stats'] ?? null;
+        $raw = $meta['table_stats'] ?? null;
         if (!is_array($raw) || $raw === []) {
             throw new InvalidArgumentException(self::NO_TABLE_STATS);
         }

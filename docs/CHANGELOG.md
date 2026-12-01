@@ -88,6 +88,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Remote restore drill** (Beacon request 2026-12-01): drill the archive of a plan run or a bundle backup id stored on
+  a remote target. `Drill\Remote\RemoteRestoreDrillInterface::drill()` (public service, the host's "Drill this run")
+  and `nowo:site-backup:drill <id> --remote|--run [--tenant] [--operator] [--escrow|--password-stdin]`: same exit
+  codes as the local drill; the JSON report is the local one plus `drill_id`, `remote_key`, `signature_verified` and
+  `escrow_used` (no secrets). Remote drills always run on `backup.drill.database_url`, never on the live account:
+  refused at container build when the remote drill is set up without it, and at run time. Fetches into a private `0700` work directory (`0600` file) with a size
+  limit, free-space checks (2 × the archive before the download, the decompressed size before extraction; an unknown
+  free space fails) and a download deadline; checks size, SHA-256 and signature against the sidecar before
+  decrypting; heartbeat during download, decryption, extraction and import (lock refreshed at most every 30 s);
+  restores into the throwaway schema; removes the schema and the files on every exit path. The sidecar, the limits
+  and the schema are checked before an approval token is spent or the escrow read. On this path a zip writes no more than it
+  declares (in total and per entry), and the `DROP DATABASE` advice is given only for an existing `nowo_backup_drill*`
+  schema (MySQL 1007).
+- Host ports with fail-closed defaults: `RemoteDrillSourceResolverInterface` (default: bundle backup ids under
+  `backup.drill.remote.prefix`; no runs, no tenants), `DrillApprovalGateInterface` (default: refuses every token) and
+  `ArchivePasswordEscrowInterface` (default: refuses). The escrowed password is read only after a single-use approval
+  bound to the run and the operator; it is wiped after use.
+- One remote drill per run (lock `<backup.lock.key>.drill.<hash>`), worker-safe.
+- Audit events `RemoteDrillRequestedEvent`, `RemoteDrillApprovedEvent`, `RemoteDrillStartedEvent`,
+  `RemoteDrillFinishedEvent`, `RemoteDrillFailedEvent` (ids only, redacted errors; constants in `SiteBackupEvents`).
+- Configuration `backup.drill.remote.prefix`, `max_archive_bytes` (50 GiB), `download_timeout` (3600 s),
+  `approval_max_ttl` (900 s), all env-only (listed in `SiteBackupSettings`).
+- `RestoreDrill::assertSchema()`, `usesRestrictedAccount()`, `drillDump()`, `importAndCompare()`, `createSchema()`,
+  `dropSchema()` and `expectedStats()` (shared by both drills); `BackupArchiver::unpackForDrill()` (internal; reports
+  a signature as verified only after a successful verification, ZGF-M1); compiler pass `RemoteDrillAccountPass`.
+
 ### Changed
 
 - Demo: Symfony 8.2.

@@ -2,7 +2,7 @@
 
 **Baseline spec**: [`spec.md`](spec.md)  
 **Package**: `nowo-tech/site-backup-bundle`  
-**Last audited**: 2026-11-20 (v1.37.0; earlier: 2026-11-16 sweep: 2026-11-01 baseline + later sources) (v1.26.0 + unreleased REQ-SEC-004 CG fix; features 002–007 included; feature IDs are prefixed with their spec number, e.g. `004 FR-PERF-001` → [`specs/004-worker-perf-dump-hardening/`](../004-worker-perf-dump-hardening/spec.md))
+**Last audited**: 2026-12-01 (1.41.0 remote drill, spec 011); 2026-11-20 (v1.37.0; earlier: 2026-11-16 sweep: 2026-11-01 baseline + later sources) (v1.26.0 + unreleased REQ-SEC-004 CG fix; features 002–007 included; feature IDs are prefixed with their spec number, e.g. `004 FR-PERF-001` → [`specs/004-worker-perf-dump-hardening/`](../004-worker-perf-dump-hardening/spec.md))
 
 Every production source under `src/` is listed exactly once, grouped by domain (REQ-SPECKIT-001 / REQ-SPECKIT-003).
 
@@ -300,18 +300,37 @@ These 121 `src/` files were added by releases after the last review. Each row ma
 | `Database/TableStatsCollector.php` | FR-CG-007 |
 | `DependencyInjection/Compiler/LegacyPortDeprecationPass.php` | FR-SEC-002 |
 | `DependencyInjection/Compiler/PortAliasValidityPass.php` | FR-SEC-002 |
+| `DependencyInjection/Compiler/RemoteDrillAccountPass.php` | 011 FR-008 |
 | `DependencyInjection/Compiler/SetupReopenDetectorsPass.php` | FR-SEC-002 |
 | `DependencyInjection/Compiler/SetupStepsPass.php` | FR-SEC-002 |
 | `Drill/DrillAccount.php` | FR-DRILL-001 (1.39, 009 FR-013) |
 | `Drill/DrillReport.php` | FR-DRILL-001 |
 | `Drill/RestoreDrill.php` | FR-DRILL-001 |
+| `Drill/Remote/ArchivePasswordEscrowInterface.php` | 011 FR-003 |
+| `Drill/Remote/ConfiguredRemoteDrillSourceResolver.php` | 011 FR-002 |
+| `Drill/Remote/DenyAllDrillApprovalGate.php` | 011 FR-003 |
+| `Drill/Remote/DrillApproval.php` | 011 FR-003 |
+| `Drill/Remote/DrillApprovalGateInterface.php` | 011 FR-003 |
+| `Drill/Remote/NoArchivePasswordEscrow.php` | 011 FR-003 |
+| `Drill/Remote/RemoteDrillReport.php` | 011 FR-001 |
+| `Drill/Remote/RemoteDrillRequest.php` | 011 FR-001 |
+| `Drill/Remote/RemoteDrillSource.php` | 011 FR-002 |
+| `Drill/Remote/RemoteDrillSourceResolverInterface.php` | 011 FR-002 |
+| `Drill/Remote/RemoteRestoreDrill.php` | 011 FR-001, FR-004, FR-005, FR-006 |
+| `Drill/Remote/RemoteRestoreDrillInterface.php` | 011 FR-001 |
 | `Enum/ArchiveFormat.php` | FR-SETUP-004 |
 | `Enum/TableRule.php` | FR-SETUP-004 |
+| `Event/AbstractRemoteDrillEvent.php` | FR-EVT-001, 011 FR-007 |
 | `Event/BackupFailedEvent.php` | FR-EVT-001 |
 | `Event/BackupImportedEvent.php` | FR-EVT-001 |
 | `Event/BackupStartedEvent.php` | FR-EVT-001 |
 | `Event/RemoteBackupPrunedEvent.php` | FR-EVT-001 |
 | `Event/RemoteBackupUploadedEvent.php` | FR-EVT-001 |
+| `Event/RemoteDrillApprovedEvent.php` | FR-EVT-001, 011 FR-007 |
+| `Event/RemoteDrillFailedEvent.php` | FR-EVT-001, 011 FR-007 |
+| `Event/RemoteDrillFinishedEvent.php` | FR-EVT-001, 011 FR-007 |
+| `Event/RemoteDrillRequestedEvent.php` | FR-EVT-001, 011 FR-007 |
+| `Event/RemoteDrillStartedEvent.php` | FR-EVT-001, 011 FR-007 |
 | `Event/SiteBackupEvents.php` | FR-EVT-001 |
 | `Exception/BackupAlreadyRunningException.php` | FR-EXCEPTION-001 |
 | `Exception/BinlogFilterException.php` | FR-EXCEPTION-001 |
@@ -324,6 +343,7 @@ These 121 `src/` files were added by releases after the last review. Each row ma
 | `Exception/FormatUnavailableException.php` | FR-EXCEPTION-001 |
 | `Exception/InsufficientDiskException.php` | FR-EXCEPTION-001 |
 | `Exception/InvalidBackupOptionsException.php` | FR-EXCEPTION-001 |
+| `Exception/RemoteDrillDeniedException.php` | FR-EXCEPTION-001, 011 FR-003 |
 | `Exception/RemoteTargetException.php` | FR-EXCEPTION-001 |
 | `Exception/SecretsInArchiveException.php` | FR-EXCEPTION-001 |
 | `Exception/SiteBackupException.php` | FR-EXCEPTION-001 |

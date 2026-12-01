@@ -58,3 +58,9 @@ $orphans = $publisher->orphans($target, 'backups/prod/');
   your genuine ones to keep `keepLast`. **Enable `backup.signing` for every remote target that other writers (or a
   compromised credential) can reach**: then unsigned or forged sidecars are ignored. Prefer bucket policies that deny
   writes to everything but the backup job, and object lock / versioning so a deleted backup can be recovered.
+
+## Remote restore drill (1.41+)
+
+`RemoteRestoreDrillInterface` / `nowo:site-backup:drill --remote|--run` read archives back through the same interface
+(`head()` and `openRead()` only, never a write) and need the `.backup.json` sidecar: it carries the size and SHA-256
+checked before decryption. See [USAGE.md](USAGE.md#remote-restore-drill-141).

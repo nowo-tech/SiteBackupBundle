@@ -26,6 +26,7 @@ controlled by **locks taken before anything changes**:
 | Lock | Key / file | Serialises |
 |------|------------|------------|
 | Operation lock (`BackupOperationLock`) | `backup.lock.key` (default `nowo_site_backup.operation`), else `<storage_dir>/.operation.lock` | backups, incrementals, archive imports, deletes, restores, chain restores, restore drills, `db-import`, the setup SQL import, clearing the restore status |
+| Remote drill lock (1.41+) | `<backup.lock.key>.drill.<hash of tenant + run>`, else `<storage_dir>/.drill-<hash>.lock` | one remote restore drill per run (`RemoteRestoreDrillInterface`, `nowo:site-backup:drill --remote/--run`); other runs are not blocked |
 | Setup lock (1.37+, service `nowo_site_backup.setup_lock`) | with `lock.factory`: `<storage_dir>/.setup.lock` **and** `<backup.lock.key>.setup` (always both, file first); without: the file only | `SetupOrchestrator::advance()` and `resetProgress()`: the wizard page, its JSON API and `nowo:site-backup:setup*` |
 
 Both locks are **non-blocking**: a second caller fails at once and does nothing. They use the host's `lock.factory`
@@ -42,6 +43,7 @@ Both locks are **non-blocking**: a second caller fails at once and does nothing.
 | Panel `clear_restore`, `clearRestoreStatus()` (1.37+) | none | operation lock, and a still-running restore (fresh progress) is never cleared (`RestoreStillRunningException`, the panel says "A restore is still running") | panel 409 + `CONFLICT_001` |
 | `import-archive` (one archive or a chain), `importArchive()` / `importChain()` | none | operation lock; a failed chain import removes what it imported | CLI error; service exception |
 | `db-import`, `restore-drill`, `DumpImporter` | none (the `mysql` client) | operation lock, refreshed every 5 s while the client runs | CLI error; service exception |
+| Remote restore drill (1.41+), `RemoteRestoreDrillInterface::drill()`, `nowo:site-backup:drill --remote/--run` | none (download, `mysql` client into the throwaway schema) | remote drill lock for the run. The throwaway schema is created (never reused) before the approval token is consumed, so a second drill on the same schema, or one left by a killed drill, fails before any token is spent (ZGF-L4). The heartbeat runs during download, decryption, extraction and import, and refreshes the lock at most every 30 s (ZGF-L3 / I1). The import runs on the drill account, whose importer does not take the operation lock (it never writes to the live database) | `BackupAlreadyRunningException` (retry after 60 s; the token is not consumed); a schema clash is an error naming the schema; CLI exit 2 |
 | Setup wizard POST `/_setup`, JSON `POST …/api/advance`, `nowo:site-backup:setup` (1.37+) | none | setup lock for the whole run (progress is read after the lock is taken), refreshed before each step; "reset and run" share one lock | page 409 + `CONFLICT_001`; JSON 409 `{"error":"setup_running","code":"CONFLICT_001"}`; CLI error |
 | Setup step `sql_file` (1.37+) | none (each file is one `executeStatement()` or one client run) | operation lock held for every file of the step, taken before the restore marker is written | the step fails with "SQL import not started" (nothing imported); the wizard shows it and Continue retries the step |
 | DBAL setup progress row (`id = 1`) and step rows | autocommit, one statement | written only under the setup lock; 1.37+: a lost insert race (the row appeared meanwhile) becomes an update | — |
@@ -153,6 +155,13 @@ the SQL import, and runs the rest under the setup lock like a first install.
 - Unit tests cover the 409 / 503 answers, the headers and the store-failure branches.
 
 ## Residual risks
+
+- Remote drill (1.41+): the per-run lock relies on the same store as the operation lock (a shared store across
+  servers). The single use of an approval token is the host gate's job (an atomic consume). The bundle consumes the
+  token only once it holds the run's lock and has created the throwaway schema. Without symfony/lock, each run ever
+  drilled leaves a small `.drill-<hash>.lock` file in `storage_dir` (owner decision 2026-12-01: accepted; delete them
+  while no drill runs if they bother you). A drill killed after creating its schema leaves it behind: the next drill
+  on it fails cleanly, and `DROP DATABASE` on the drill account frees it.
 
 - Several servers without a shared lock store are not serialised (see [Several servers](#several-servers)).
 - A backup or restore of the same database started **outside** the bundle (a DBA, another instance with another

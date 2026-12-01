@@ -16,6 +16,14 @@ use Nowo\SiteBackupBundle\Database\TableStatsCollector;
 use Nowo\SiteBackupBundle\DependencyInjection\Configuration;
 use Nowo\SiteBackupBundle\DependencyInjection\SiteBackupExtension;
 use Nowo\SiteBackupBundle\Drill\DrillAccount;
+use Nowo\SiteBackupBundle\Drill\Remote\ArchivePasswordEscrowInterface;
+use Nowo\SiteBackupBundle\Drill\Remote\ConfiguredRemoteDrillSourceResolver;
+use Nowo\SiteBackupBundle\Drill\Remote\DenyAllDrillApprovalGate;
+use Nowo\SiteBackupBundle\Drill\Remote\DrillApprovalGateInterface;
+use Nowo\SiteBackupBundle\Drill\Remote\NoArchivePasswordEscrow;
+use Nowo\SiteBackupBundle\Drill\Remote\RemoteDrillSourceResolverInterface;
+use Nowo\SiteBackupBundle\Drill\Remote\RemoteRestoreDrill;
+use Nowo\SiteBackupBundle\Drill\Remote\RemoteRestoreDrillInterface;
 use Nowo\SiteBackupBundle\Drill\RestoreDrill;
 use Nowo\SiteBackupBundle\Enum\ArchiveFormat;
 use Nowo\SiteBackupBundle\Exception\InvalidBackupOptionsException;
@@ -27,6 +35,7 @@ use Nowo\SiteBackupBundle\Service\SiteBackupManager;
 use Nowo\SiteBackupBundle\Setup\SetupStepFactory;
 use Nowo\SiteBackupBundle\Signing\BackupSigner;
 use PHPUnit\Framework\TestCase;
+use Symfony\Component\Config\Definition\Exception\InvalidConfigurationException;
 use Symfony\Component\Config\Definition\Processor;
 use Symfony\Component\DependencyInjection\ContainerBuilder;
 use Symfony\Component\DependencyInjection\Definition;
@@ -155,6 +164,41 @@ final class EngineWiringTest extends TestCase
         self::assertSame('nowo_site_backup.drill.importer', (string) $drill->getArgument('$importer'));
         self::assertSame('nowo_site_backup.drill.stats', (string) $drill->getArgument('$collector'));
         self::assertSame(DumpImporter::class, (string) $drill->getArgument('$liveImporter'));
+    }
+
+    /**
+     * 1.41: remote drill — fail-closed defaults for the three host ports, a public application API, env-only limits.
+     */
+    public function testRemoteDrillWiringAndLimits(): void
+    {
+        $container = $this->load([]);
+        self::assertSame(ConfiguredRemoteDrillSourceResolver::class, (string) $container->getAlias(RemoteDrillSourceResolverInterface::class));
+        self::assertSame(DenyAllDrillApprovalGate::class, (string) $container->getAlias(DrillApprovalGateInterface::class));
+        self::assertSame(NoArchivePasswordEscrow::class, (string) $container->getAlias(ArchivePasswordEscrowInterface::class));
+        self::assertTrue($container->getAlias(RemoteRestoreDrillInterface::class)->isPublic());
+        $drill = $container->getDefinition(RemoteRestoreDrill::class);
+        self::assertSame(RemoteRestoreDrill::DEFAULT_MAX_ARCHIVE_BYTES, $drill->getArgument('$maxArchiveBytes'));
+        self::assertSame(3600, $drill->getArgument('$downloadTimeoutSeconds'));
+        self::assertSame(900, $drill->getArgument('$approvalMaxTtlSeconds'));
+        self::assertSame(BackupOperationLock::DEFAULT_KEY, $drill->getArgument('$lockKey'));
+        self::assertSame('', $container->getDefinition(ConfiguredRemoteDrillSourceResolver::class)->getArgument('$prefix'));
+
+        $custom = $this->load(['backup' => ['drill' => ['remote' => ['prefix' => 'backups/prod/', 'max_archive_bytes' => 1024, 'download_timeout' => 60, 'approval_max_ttl' => 300]]]]);
+        self::assertSame('backups/prod/', $custom->getDefinition(ConfiguredRemoteDrillSourceResolver::class)->getArgument('$prefix'));
+        self::assertSame(1024, $custom->getDefinition(RemoteRestoreDrill::class)->getArgument('$maxArchiveBytes'));
+        self::assertSame(60, $custom->getDefinition(RemoteRestoreDrill::class)->getArgument('$downloadTimeoutSeconds'));
+        self::assertSame(300, $custom->getDefinition(RemoteRestoreDrill::class)->getArgument('$approvalMaxTtlSeconds'));
+
+        foreach (['nope', '/abs/', 'a/../b/', ['x']] as $bad) {
+            try {
+                $this->load(['backup' => ['drill' => ['remote' => ['prefix' => $bad]]]]);
+                self::fail('Expected InvalidConfigurationException');
+            } catch (InvalidConfigurationException) {
+                $this->addToAssertionCount(1);
+            }
+        }
+        $this->expectException(InvalidConfigurationException::class);
+        $this->load(['backup' => ['drill' => ['remote' => ['approval_max_ttl' => 7200]]]]);
     }
 
     public function testUnsafeExtraOptionsFailAtBuild(): void
