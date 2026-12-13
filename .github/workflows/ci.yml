@@ -261,8 +261,9 @@ jobs:
           # 1.42.1: binary logging and GTIDs on (Beacon production); a drill account with SESSION_VARIABLES_ADMIN
           # (backup.drill.skip_binlog) and one without it.
           docker run -d --name sbb-mysql-gtid -p 127.0.0.1:3308:3306 -e MYSQL_ROOT_PASSWORD="$PW" -e MYSQL_DATABASE=beacon_rdrill_home mysql:8.4 --mysql-native-password=ON --gtid-mode=ON --enforce-gtid-consistency=ON --log-bin-trust-function-creators=ON
-          for i in $(seq 1 60); do docker exec -e MYSQL_PWD="$PW" sbb-mysql-gtid mysql -uroot -e "SELECT 1" >/dev/null 2>&1 && break; sleep 2; done
-          docker exec -e MYSQL_PWD="$PW" sbb-mysql-gtid mysql -uroot -e "CREATE USER 'drill'@'%' IDENTIFIED WITH mysql_native_password BY '$PW'; GRANT ALL ON \`beacon\\_rdrill%\`.* TO 'drill'@'%'; GRANT SESSION_VARIABLES_ADMIN ON *.* TO 'drill'@'%'; CREATE USER 'plain'@'%' IDENTIFIED WITH mysql_native_password BY '$PW'; GRANT ALL ON \`beacon\\_rdrill%\`.* TO 'plain'@'%';"
+          # Over TCP: the entrypoint's init server is socket-only, the real one listens once init is done.
+          for i in $(seq 1 90); do docker exec -e MYSQL_PWD="$PW" sbb-mysql-gtid mysql -uroot -h127.0.0.1 -e "SELECT 1" >/dev/null 2>&1 && break; sleep 2; done
+          docker exec -e MYSQL_PWD="$PW" sbb-mysql-gtid mysql -uroot -h127.0.0.1 -e "CREATE USER 'drill'@'%' IDENTIFIED WITH mysql_native_password BY '$PW'; GRANT ALL ON \`beacon\\_rdrill%\`.* TO 'drill'@'%'; GRANT SESSION_VARIABLES_ADMIN ON *.* TO 'drill'@'%'; CREATE USER 'plain'@'%' IDENTIFIED WITH mysql_native_password BY '$PW'; GRANT ALL ON \`beacon\\_rdrill%\`.* TO 'plain'@'%';"
           docker run -d --name sbb-mariadb -p 127.0.0.1:3307:3306 -e MARIADB_ROOT_PASSWORD="$PW" -e MARIADB_DATABASE=beacon mariadb:11.8
           for i in $(seq 1 60); do docker exec -e MYSQL_PWD="$PW" sbb-mariadb mariadb -uroot -e "SELECT 1" >/dev/null 2>&1 && break; sleep 2; done
           docker exec -e MYSQL_PWD="$PW" sbb-mariadb mariadb -uroot -e "CREATE USER 'app'@'%' IDENTIFIED BY '$PW'; GRANT ALL ON beacon.* TO 'app'@'%'; GRANT ALL ON \`beacon\\_rdrill%\`.* TO 'app'@'%';"
