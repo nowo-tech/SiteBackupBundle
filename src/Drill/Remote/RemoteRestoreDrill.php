@@ -9,7 +9,10 @@ use InvalidArgumentException;
 use JsonException;
 use Nowo\SiteBackupBundle\Backup\BackupArchiver;
 use Nowo\SiteBackupBundle\Backup\PrivateTempDirectory;
+use Nowo\SiteBackupBundle\Drill\BeatingProgress;
+use Nowo\SiteBackupBundle\Drill\DrillProgressInterface;
 use Nowo\SiteBackupBundle\Drill\RestoreDrill;
+use Nowo\SiteBackupBundle\Drill\SnapshotTableStats;
 use Nowo\SiteBackupBundle\Event\RemoteDrillApprovedEvent;
 use Nowo\SiteBackupBundle\Event\RemoteDrillFailedEvent;
 use Nowo\SiteBackupBundle\Event\RemoteDrillFinishedEvent;
@@ -93,6 +96,10 @@ use const JSON_THROW_ON_ERROR;
  * 7. in `finally`: the escrowed password is wiped, the schema dropped, the temporary directory removed;
  *    {@see RemoteDrillFinishedEvent} or {@see RemoteDrillFailedEvent} (redacted).
  *
+ * 1.42+: a {@see DrillProgressInterface} passed as `$tick` is told the phases (download bytes, verify, decrypt,
+ * import tables, compare); the comparison uses the dump's snapshot statistics when the archive has them
+ * ({@see SnapshotTableStats}) and the request's tolerated tables.
+ *
  * Worker mode: no state is kept on the service between calls; the lock handle, the password and the temporary
  * directory belong to one call. A killed process leaves an owner-tagged directory that `nowo:site-backup:cleanup`
  * removes, and possibly the throwaway schema (the next drill on it fails before spending its token; drop it by hand).
@@ -168,7 +175,7 @@ final class RemoteRestoreDrill implements RemoteRestoreDrillInterface
 
             $lock = $this->lock($request)->acquire();
             try {
-                $result = $this->run($drillId, $request, $source, $password, $approvalToken, $this->beat($lock, $tick));
+                $result = $this->run($drillId, $request, $source, $password, $approvalToken, $this->beat($lock, $tick), $tick instanceof DrillProgressInterface ? $tick : null);
             } finally {
                 $lock->release();
             }
@@ -259,7 +266,7 @@ final class RemoteRestoreDrill implements RemoteRestoreDrillInterface
     /**
      * @param Closure(): void $beat
      */
-    private function run(string $drillId, RemoteDrillRequest $request, RemoteDrillSource $source, #[SensitiveParameter] ?ArchivePassword $password, #[SensitiveParameter] ?string $approvalToken, Closure $beat): RemoteDrillReport
+    private function run(string $drillId, RemoteDrillRequest $request, RemoteDrillSource $source, #[SensitiveParameter] ?ArchivePassword $password, #[SensitiveParameter] ?string $approvalToken, Closure $beat, ?DrillProgressInterface $progress): RemoteDrillReport
     {
         $started  = hrtime(true);
         $work     = PrivateTempDirectory::createOwned(self::WORK_PREFIX, $this->workDir);
@@ -279,11 +286,14 @@ final class RemoteRestoreDrill implements RemoteRestoreDrillInterface
             }
             $this->eventDispatcher?->dispatch(new RemoteDrillStartedEvent($drillId, $request, $source->key, $escrowed instanceof ArchivePassword));
 
-            $archive  = $this->download($source, $work, $sha256, $size, $beat);
+            $archive = $this->download($source, $work, $sha256, $size, $beat, $progress);
+            // Size and SHA-256 were checked by the download; the signature, then decryption and extraction follow.
+            $progress?->progress(DrillProgressInterface::VERIFY);
+            $progress?->progress(DrillProgressInterface::DECRYPT);
             $unpacked = $this->archiver->unpackForDrill($archive, $sha256, $sidecar, $password, $work, $beat, $this->budget($work));
             $this->filesystem->remove($archive);
-            $expected = RestoreDrill::expectedStats($unpacked['meta']);
-            $report   = $this->drill->importAndCompare($unpacked['payload'] . '/database/dump.sql', $expected, $request->schema, $request->rowTolerance, $beat, $started);
+            $expected = SnapshotTableStats::expected($unpacked['meta']);
+            $report   = $this->drill->importAndCompare($unpacked['payload'] . '/database/dump.sql', $expected['stats'], $request->schema, $request->rowTolerance, $progress instanceof DrillProgressInterface ? new BeatingProgress($progress, $beat) : $beat, $started, $request->tolerateTables, $expected['unstable'], $expected['in_snapshot']);
         } finally {
             $escrowed?->wipe();
             try {
@@ -377,7 +387,7 @@ final class RemoteRestoreDrill implements RemoteRestoreDrillInterface
      *
      * @param Closure(): void $beat
      */
-    private function download(RemoteDrillSource $source, string $work, string $sha, int $size, Closure $beat): string
+    private function download(RemoteDrillSource $source, string $work, string $sha, int $size, Closure $beat, ?DrillProgressInterface $progress = null): string
     {
         $target = $source->target;
         $path   = $work . '/archive';
@@ -397,6 +407,7 @@ final class RemoteRestoreDrill implements RemoteRestoreDrillInterface
                 throw new RemoteTargetException('The remote target returned no readable stream.');
             }
             stream_set_timeout($in, $this->downloadTimeoutSeconds);
+            $progress?->progress(DrillProgressInterface::DOWNLOAD, 0, $size);
             while (!feof($in)) {
                 if ($this->clock->now()->getTimestamp() > $deadline) {
                     throw new RemoteTargetException('The download exceeded backup.drill.remote.download_timeout.');
@@ -412,6 +423,7 @@ final class RemoteRestoreDrill implements RemoteRestoreDrillInterface
                 hash_update($hash, $chunk);
                 fwrite($out, $chunk);
                 $beat();
+                $progress?->progress(DrillProgressInterface::DOWNLOAD, $written, $size);
             }
         } finally {
             if (is_resource($in)) {

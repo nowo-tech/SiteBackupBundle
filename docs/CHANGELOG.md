@@ -90,6 +90,51 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Drill statistics of the dump snapshot** (Beacon/DEVOPS after the first production remote drill: 439 tables, 431
+  identical, 8 hot telemetry tables written during the ~100 s backup made the drill exit 1). With `recordTableStats`
+  the archiver now reads the table statistics before and after the dump and counts every table's rows in the dump
+  file (`Database\DumpRowCounter`, a streaming read of the `mysqldump` / `mariadb-dump` INSERT statements): the
+  MANIFEST gains `table_stats_snapshot` {version, rows, unstable, dump_differs} next to the unchanged `table_stats`.
+  The drill (`Drill\SnapshotTableStats::expected()`) compares the tables written during the backup with the dump's own
+  row count (no checksum), and every other table with the live statistics as before (a quiet table whose dump holds
+  other rows warns at backup time and fails the drill, ZJD-M1). mariadb-dump 11.x (one tuple per line) is read. A clean drill of a busy database exits 0; an
+  incomplete import still fails. Archives without the key (before 1.42, or a dump that cannot be read as
+  mysqldump output) compare exactly as in 1.41. MySQL / MariaDB only: the bundle dumps no PostgreSQL or SQLite.
+- **`backup.drill.tolerate_tables`** (env-only, `fnmatch()` patterns) and `nowo:site-backup:drill --tolerate-table`
+  (repeatable; `RemoteDrillRequest::$tolerateTables`): differences of matching tables are reported in `tolerated`
+  and as console warnings, not failures (for the hot tables of older archives).
+- JSON report keys `tolerated`, `written_during_backup` and `stats_in_snapshot` (local and remote drills; additive).
+- **Drill progress on stderr**: with `--json` (or `-v`) the drill prints its phases (download MB, verify, decrypt,
+  import N/M tables polled every 5 s, compare) to stderr; stdout holds the JSON report only.
+  `Drill\DrillProgressInterface` passed as `$tick` gives the same phases to PHP callers. `TableStatsCollector::tableCount()`.
+
+- **Drill imports strip `DEFINER=` clauses and `SET @@SESSION.SQL_LOG_BIN` lines** (`DumpImporter::DRILL_FILTER`, a
+  streamed `sed -E` filter that rewrites only lines starting with `/*!`, `CREATE` or `ALTER`, never row data, also
+  under mariadb-dump 11.x one-tuple-per-line rows, ZJD-L5; a missing or failing `sed` fails the drill as such, ZJD-I5):
+  views, triggers, routines and events are owned by the drill account, which needs only `ALL` on its prefix, never
+  `SET_ANY_DEFINER` (audit ZJD-M2) nor `SESSION_VARIABLES_ADMIN`. With binary logging on, triggers and stored functions
+  still need the server-wide `log_bin_trust_function_creators = ON` (a host choice) or a drill server without binlog.
+
+### Documentation
+
+- USAGE: never grant `SET_ANY_DEFINER` to the drill account; its DSN must name a permanent home database, never the
+  drill schema (`ERROR 1049`, then "cannot be created"); what the snapshot comparison proves for written tables.
+
+### Changed
+
+- `nowo:site-backup:drill --json`: errors (exit 2) print `{"error": "…"}` on stdout and the message on stderr
+  (ZJD-L2). Tolerated patterns of wildcards only are refused; a table missing from the restore is never tolerated
+  (ZJD-L1).
+
+### Concurrency
+
+- REQ-RUNTIME-003: no state between calls (the row counter, the snapshot builder and the progress printer are
+  per-call); the statistics before the dump use the same lock wait as after it (`stats_lock_wait_timeout`; a timeout
+  keeps the backup and only drops the snapshot statistics, with a warning). Concurrent writes during a backup are
+  covered by a real-engine test (MySQL 8.4 with the Oracle and MariaDB dump clients, MariaDB 11.8).
+
 ## [1.41.1] - 2026-12-01
 
 ### Fixed

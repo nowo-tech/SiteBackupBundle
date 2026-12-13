@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Nowo\SiteBackupBundle\Drill\Remote;
 
 use InvalidArgumentException;
+use Nowo\SiteBackupBundle\Drill\RestoreDrill;
 
 use function preg_match;
 
@@ -29,6 +30,8 @@ final readonly class RemoteDrillRequest
      * @param string|null $tenantId tenant of the run; the resolver must refuse a run of another tenant
      * @param string $schema throwaway schema, created and dropped by the drill
      * @param int $rowTolerance accepted row difference per table (checksums are then not compared)
+     * @param list<string> $tolerateTables 1.42+: table patterns whose differences are warnings, added to
+     *                                     `backup.drill.tolerate_tables` (see {@see RestoreDrill::TOLERATE_PATTERN})
      *
      * @throws InvalidArgumentException
      */
@@ -39,7 +42,9 @@ final readonly class RemoteDrillRequest
         public ?string $tenantId = null,
         public string $schema = self::DEFAULT_SCHEMA,
         public int $rowTolerance = 0,
+        public array $tolerateTables = [],
     ) {
+        RestoreDrill::assertTolerated($tolerateTables);
         if (($runId === null) === ($backupId === null)) {
             throw new InvalidArgumentException('A remote drill names exactly one plan run id or one backup id.');
         }

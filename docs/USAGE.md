@@ -19,6 +19,7 @@
   - [Retention](#retention)
   - [Large databases](#large-databases)
   - [Restore drill (1.29+)](#restore-drill-129)
+    - [Statistics of the dump snapshot (1.42+)](#statistics-of-the-dump-snapshot-142)
   - [Remote restore drill (1.41+)](#remote-restore-drill-141)
 - [Incremental backups (1.36+)](#incremental-backups-136)
   - [Prerequisites](#prerequisites)
@@ -330,9 +331,9 @@ drops the schema. Exit 0 when the drill passes, 1 when tables differ, 2 on error
   `UNION ALL` query) and one `CHECKSUM TABLE` over all of them, run on the live database right after the dump. Both are
   full reads of every table, so the cost grows with the data size. Measured on MySQL 9.7.2 (2.25 M rows, 735 MB of
   InnoDB data): counts 0.9–1.2 s, checksums 2.4–2.6 s, the dump itself 10.9 s; the estimates would take 0.1 s but
-  cannot prove that a restore brought every row back. That is why recording stays opt-in. On a busy database, rows
-  written between the dump and the counts show up as differences: use `--row-tolerance`, or drill a backup taken at a
-  quiet time.
+  cannot prove that a restore brought every row back. That is why recording stays opt-in. 1.42+: the statistics are
+  read twice (before and after the dump) and the rows are also counted in the dump file, so rows written during the
+  backup no longer show up as differences (see [Statistics of the dump snapshot](#statistics-of-the-dump-snapshot-142)).
 - **Locks.** `CHECKSUM TABLE` takes a read lock on each live table while it reads it: **writes to that table wait**
   until it is done. Every statistics query runs with `SET SESSION lock_wait_timeout` =
   `backup.drill.stats_lock_wait_timeout` (default 5 s), so a table held by a long transaction or a schema change fails
@@ -362,7 +363,87 @@ drops the schema. Exit 0 when the drill passes, 1 when tables differ, 2 on error
 - **The database named in the URL must already exist**: the client connects to it before it creates the drill
   schema, and a missing one fails with `ERROR 1049`. Point the URL at an existing database the account may use
   (`mysql://drill:…@db/nowo_backup_drill_home` above); the drill schema itself must not exist (it is created, never
-  reused).
+  reused). **Never name the drill schema in the URL** (`…/nowo_backup_drill`): while it does not exist the client
+  fails with `ERROR 1049`, and once created by hand the drill fails with "cannot be created" (it never reuses a
+  schema). The URL names a permanent home database, the `--schema` a throwaway one.
+- **No global privilege for the drill account (1.42+).** `ALL` on the drill prefix is all it needs. The first
+  production drill failed with `ERROR 1227` on two kinds of dump statements; from 1.42 on, drill imports (and only
+  them) stream the dump through a filter (`sed -E`, see `DumpImporter::DRILL_FILTER`) instead of asking for more
+  privileges:
+  - `DEFINER=<user>@<host>` clauses of views, triggers, routines and events are removed, so the drill account itself
+    owns them. **Never grant `SET_ANY_DEFINER`** (or `SET_USER_ID`, `SET USER`, `SUPER`) to the drill account: it
+    would let a hostile dump create objects that run with the rights of another user (the app user, root) on the
+    live schemas, which defeats the restricted account.
+  - `SET @@SESSION.SQL_LOG_BIN` lines (dumps taken with GTIDs on: `mysqldump --set-gtid-purged=AUTO|ON`, a custom
+    `database_dump_command`) are dropped, so `SESSION_VARIABLES_ADMIN` is not needed either. Grant it only if a dump
+    of yours still needs it for another statement, and know that it lets the account keep its writes out of the
+    binary log.
+
+  **Triggers and stored functions with binary logging on (host choice).** On MySQL and on MariaDB with binary
+  logging on, an account without `SUPER` cannot create triggers or stored functions (`ERROR 1419`) unless the server
+  has `log_bin_trust_function_creators = ON`. That setting is server-wide: it loosens the binary-log and replication
+  safety checks for every account on that server, not only the drill account, so it is the host's decision. The
+  alternative is to run drills on a server without binary logging, or on a replica (or a dedicated drill server)
+  where that setting does not matter. The bundle never changes it.
+
+  The `DEFINER=` clauses are removed only on the lines where dumps write them: lines starting with a versioned
+  comment (`/*!50013 DEFINER=…`, `/*!50003 CREATE*/ /*!50017 DEFINER=…`) or with `CREATE` / `ALTER`. Row data is never
+  rewritten, neither `INSERT` lines nor the one-tuple-per-line rows of mariadb-dump 11.x. A clause the filter does
+  not strip still fails with `ERROR 1227`, which is the safe outcome. `sed` must be on the PATH of the PHP process (it
+  is on every common image); a missing or failing `sed` fails the drill with "the drill filter (sed -E, must be on
+  the PATH) failed".
+
+#### Statistics of the dump snapshot (1.42+)
+
+The 1.29 statistics (`table_stats`) are read on the live database right after the dump. `mysqldump
+--single-transaction` reads every table in one snapshot, but MySQL and MariaDB cannot share a snapshot with another
+session, so rows written while the backup runs (logs, queues, telemetry, counters) differ from the dump: the first
+production remote drill restored 439 tables, 431 identical and 8 "mismatches", all hot tables, and exited 1 although
+the archive was fine.
+
+From 1.42 on, a backup with `recordTableStats` also stores `table_stats_snapshot` in its MANIFEST:
+
+- **rows**: the rows of every table counted in the dump file itself (a streaming read of its `INSERT` statements):
+  exactly the snapshot's rows, whatever happened on the live database meanwhile;
+- **unstable**: the tables whose live statistics changed between a read **before** the dump and the read after it
+  (written during the backup), or whose live row count differs from the dump.
+
+The drill then compares the restored schema with the snapshot. Tables nobody wrote during the backup are compared with
+the live statistics, rows and `CHECKSUM TABLE` (as in 1.41: if the dump holds another row count for such a table, a
+filter in the dump options or a dump problem, the backup warns and the drill fails on it). Tables written during the
+backup are compared with the dump's own row count (exact, so an incomplete import still fails) and without a checksum. The JSON report says `"stats_in_snapshot": true` and lists the others in `written_during_backup`. A clean
+drill of a busy database exits 0.
+
+- **What it proves for written tables.** For a table written during the backup, the drill proves that the import
+  restored every row of the dump, not that the dump holds the right rows: their content has no checksum (the live
+  table had already changed). The archive's SHA-256 and signature still prove the dump is the one taken.
+- **Tolerated tables** never cover a table missing from the restore, and a pattern of wildcards only (`*`) is refused.
+- **Cost.** The live statistics are read twice (before and after the dump) instead of once, and the dump file is read
+  once more (about the speed of a SHA-256 of it). `CHECKSUM TABLE` blocks writes to the table it reads, as before.
+- **Fallback.** When the dump cannot be read as `mysqldump` / `mariadb-dump` output (a custom `database_dump_command`
+  with another format, `NO_BACKSLASH_ESCAPES` dumps, a table of the statistics missing from the dump), or the statistics
+  before the dump hit the lock wait, the backup keeps only `table_stats`, as in 1.41.
+- **Older archives** (before 1.42) have no `table_stats_snapshot`: they are compared exactly as in 1.41. For their hot
+  tables use `backup.drill.tolerate_tables` (or `--tolerate-table`, repeatable): the differences of matching tables
+  are reported in `tolerated` (and as warnings on the console) and do not fail the drill. `--row-tolerance` still
+  accepts a row difference on every table (and skips all checksums).
+- **Engines.** The bundle dumps MySQL and MariaDB only (`mysqldump` / `mariadb-dump`, `CHECKSUM TABLE`). PostgreSQL
+  and SQLite databases are not dumped by it, so there is nothing to drill there (a PostgreSQL port would use
+  `pg_export_snapshot()` to share the dump's snapshot).
+
+```bash
+# Archives made before 1.42: tolerate the hot telemetry tables, progress on stderr, the JSON report alone on stdout.
+bin/console nowo:site-backup:drill run-118 --run --escrow --json \
+  --tolerate-table='http_log*' --tolerate-table=messenger_processed_messages --tolerate-table='perf_*' \
+  < token.txt > report.json
+```
+
+**Progress (1.42+).** With `--json` (or `-v`), the drill prints its phases to stderr, one line per phase and at most
+one per second within it: `[drill] download 52.4 / 104.0 MB`, `[drill] verify (size, SHA-256, signature)`,
+`[drill] decrypt and extract`, `[drill] import 120/439 tables` (tables created in the drill schema, polled every 5 s),
+`[drill] compare 0/439 tables`. stdout holds the JSON report only; on an error (exit 2) it holds `{"error": "…"}`
+and the message goes to stderr. From PHP, pass a
+`Drill\DrillProgressInterface` as the `$tick` of `RestoreDrill::run()` or `RemoteRestoreDrillInterface::drill()`.
 
 ### Remote restore drill (1.41+)
 
@@ -370,7 +451,10 @@ Production plans usually keep their encrypted archives on a remote target, with 
 The remote drill fetches such an archive, checks it, restores it into the throwaway schema, compares the table
 statistics and removes everything again. Exit codes are those of the local drill (0 passed, 1 tables differ, 2 refused
 or failed). The JSON report is the local one plus four fields: `drill_id`, `remote_key`, `signature_verified` and
-`escrow_used`. It never holds a secret.
+`escrow_used`. It never holds a secret. 1.42+: the local report has three more fields, `tolerated`,
+`written_during_backup` and `stats_in_snapshot` (see
+[Statistics of the dump snapshot](#statistics-of-the-dump-snapshot-142)); `--tolerate-table` and progress on stderr
+work for remote drills too (`RemoteDrillRequest::$tolerateTables`).
 
 **It always runs on `backup.drill.database_url`** (owner decision 2026-12-01). The drill never uses the live account,
 whether the archive is signed or not. A host that sets `backup.drill.remote.prefix`, or aliases one of the ports

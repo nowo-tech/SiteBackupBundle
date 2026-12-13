@@ -7,6 +7,7 @@ namespace Nowo\SiteBackupBundle\DependencyInjection;
 use DateTimeImmutable;
 use InvalidArgumentException;
 use Nowo\SiteBackupBundle\Drill\Remote\RemoteRestoreDrill;
+use Nowo\SiteBackupBundle\Drill\RestoreDrill;
 use Nowo\SiteBackupBundle\View\SetupTokenGate;
 use Nowo\SiteBackupBundle\View\SiteBackupView;
 use Symfony\Component\Config\Definition\Builder\ArrayNodeDefinition;
@@ -22,6 +23,7 @@ use function implode;
 use function in_array;
 use function is_array;
 use function is_string;
+use function preg_match;
 use function sprintf;
 use function str_contains;
 use function str_ends_with;
@@ -408,7 +410,17 @@ final class Configuration implements ConfigurationInterface
                     ->addDefaultsIfNotSet()
                     ->children()
                         ->scalarNode('database_url')->info('1.39+: resolved at runtime; an env var that is empty or unset (%env(default::BACKUP_DRILL_DATABASE_URL)%) means "not set": the drill uses the live account.')->defaultNull()->end()
-                        ->booleanNode('record_table_stats')->info('1.39+: record table statistics (COUNT(*) + CHECKSUM TABLE per table, a full read of every table after the dump) on the backups built from the defaults: nowo:site-backup:create (--no-record-table-stats opts out) and the panel. Needed by nowo:site-backup:drill.')->defaultFalse()->end()
+                        ->booleanNode('record_table_stats')->info('1.39+: record table statistics (COUNT(*) + CHECKSUM TABLE per table, a full read of every table before and after the dump, 1.42+, and the rows counted in the dump file) on the backups built from the defaults: nowo:site-backup:create (--no-record-table-stats opts out) and the panel. Needed by nowo:site-backup:drill.')->defaultFalse()->end()
+                        ->arrayNode('tolerate_tables')
+                            ->info('1.42+: table patterns (fnmatch: *, ?, [...]) whose drill differences are warnings, not failures (e.g. hot telemetry tables of archives made before 1.42, whose statistics were read outside the dump snapshot). Env-only. nowo:site-backup:drill --tolerate-table adds more.')
+                            ->scalarPrototype()
+                                ->validate()
+                                    ->ifTrue(static fn (mixed $v): bool => !is_string($v) || preg_match(RestoreDrill::TOLERATE_PATTERN, $v) !== 1 || preg_match('/^[*?]+$/', $v) === 1)
+                                    ->thenInvalid('backup.drill.tolerate_tables entries are table names with fnmatch() wildcards: [A-Za-z0-9_$*?[]!-]{1,128}, not wildcards only.')
+                                ->end()
+                            ->end()
+                            ->defaultValue([])
+                        ->end()
                         ->integerNode('stats_lock_wait_timeout')->info('1.39+ (ZFF-L3): seconds each table statistics query waits for a table lock (SET SESSION lock_wait_timeout). CHECKSUM TABLE blocks writes to the table it reads; a table held by a long transaction or a DDL makes the statistics fail after this wait instead of queueing writes behind it.')->defaultValue(5)->min(1)->max(31536000)->end()
                         ->arrayNode('remote')
                             ->info('1.41+: remote restore drill (nowo:site-backup:drill --remote|--run, RemoteRestoreDrillInterface). Env-only security limits.')

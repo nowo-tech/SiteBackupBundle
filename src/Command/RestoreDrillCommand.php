@@ -18,13 +18,17 @@ use Symfony\Component\Console\Input\InputArgument;
 use Symfony\Component\Console\Input\InputInterface;
 use Symfony\Component\Console\Input\InputOption;
 use Symfony\Component\Console\Input\StreamableInputInterface;
+use Symfony\Component\Console\Output\ConsoleOutputInterface;
 use Symfony\Component\Console\Output\OutputInterface;
 use Symfony\Component\Console\Style\SymfonyStyle;
 use Throwable;
 
+use function array_values;
 use function count;
 use function defined;
 use function fgets;
+use function implode;
+use function is_array;
 use function is_numeric;
 use function is_resource;
 use function is_string;
@@ -43,6 +47,9 @@ use const STDIN;
  * {@see RemoteRestoreDrillInterface} and the host's ports). The password comes from `--password-stdin`, or — with
  * `--escrow` — from the host's escrow once the approval token (first line of stdin) was consumed. Same exit codes and
  * JSON report.
+ *
+ * 1.42+: `--tolerate-table` (repeatable, fnmatch patterns) adds to `backup.drill.tolerate_tables`: differences of those
+ * tables are warnings. With `--json` (or `-v`), progress lines go to stderr; stdout holds the JSON report only.
  */
 #[AsCommand(name: 'nowo:site-backup:drill', description: 'Restore a backup into a throwaway schema and compare row counts / checksums')]
 final class RestoreDrillCommand extends Command
@@ -66,7 +73,8 @@ final class RestoreDrillCommand extends Command
             ->addOption('run', null, InputOption::VALUE_NONE, '1.41+: drill this host plan run id from its remote target')
             ->addOption('tenant', null, InputOption::VALUE_REQUIRED, '1.41+: tenant of the run (remote drills)')
             ->addOption('operator', null, InputOption::VALUE_REQUIRED, '1.41+: who runs the drill (remote drills; the approval is bound to it)', 'cli')
-            ->addOption('escrow', null, InputOption::VALUE_NONE, '1.41+: use the escrowed archive password; the approval token is read from the first line of stdin');
+            ->addOption('escrow', null, InputOption::VALUE_NONE, '1.41+: use the escrowed archive password; the approval token is read from the first line of stdin')
+            ->addOption('tolerate-table', null, InputOption::VALUE_REQUIRED | InputOption::VALUE_IS_ARRAY, '1.42+: table pattern (fnmatch: *, ?, [...]) whose differences are reported as warnings, not failures; added to backup.drill.tolerate_tables');
         PasswordInput::configure($this);
     }
 
@@ -79,19 +87,16 @@ final class RestoreDrillCommand extends Command
         $tolerance = $input->getOption('row-tolerance');
         $artifact  = $this->manager->getBackup((string) $input->getArgument('id'));
         if (!$artifact instanceof BackupArtifact || !is_numeric($tolerance) || (int) $tolerance < 0) {
-            $io->error('Unknown backup id or invalid --row-tolerance.');
-
-            return Command::INVALID;
+            return $this->fail($input, $output, $io, 'Unknown backup id or invalid --row-tolerance.');
         }
 
         try {
+            $tolerate = $this->tolerated($input);
             $password = PasswordInput::read($input);
-            $report   = $this->drill->run($artifact, (string) $input->getOption('schema'), $password, (int) $tolerance);
+            $report   = $this->drill->run($artifact, (string) $input->getOption('schema'), $password, (int) $tolerance, $this->progress($input, $output), $tolerate);
             $password?->wipe();
         } catch (Throwable $e) {
-            $io->error(SecretRedactor::redact($e->getMessage()));
-
-            return Command::INVALID;
+            return $this->fail($input, $output, $io, SecretRedactor::redact($e->getMessage()));
         }
 
         return $this->render($input, $output, $io, $report);
@@ -112,9 +117,7 @@ final class RestoreDrillCommand extends Command
             default                                                               => null,
         };
         if (!$remote instanceof RemoteRestoreDrillInterface || $refusal !== null) {
-            $io->error((string) $refusal);
-
-            return Command::INVALID;
+            return $this->fail($input, $output, $io, (string) $refusal);
         }
 
         $password = null;
@@ -128,20 +131,60 @@ final class RestoreDrillCommand extends Command
                 tenantId: is_string($tenant) && $tenant !== '' ? $tenant : null,
                 schema: (string) $input->getOption('schema'),
                 rowTolerance: (int) $tolerance,
+                tolerateTables: $this->tolerated($input),
             );
             $stdin = $input instanceof StreamableInputInterface ? $input->getStream() : null;
             $stdin ??= defined('STDIN') ? STDIN : null;
             $password = PasswordInput::read($input, $stdin);
-            $result   = $remote->drill($request, $password, $escrow ? $this->readToken($stdin) : null);
+            $result   = $remote->drill($request, $password, $escrow ? $this->readToken($stdin) : null, $this->progress($input, $output));
         } catch (Throwable $e) {
-            $io->error(SecretRedactor::redact($e->getMessage()));
-
-            return Command::INVALID;
+            return $this->fail($input, $output, $io, SecretRedactor::redact($e->getMessage()));
         } finally {
             $password?->wipe();
         }
 
         return $this->render($input, $output, $io, $result->report, $result->toArray());
+    }
+
+    /**
+     * Error exit (2). ZJD-L2: with --json, stdout holds `{"error": "..."}` only and the message goes to stderr.
+     */
+    private function fail(InputInterface $input, OutputInterface $output, SymfonyStyle $io, string $message): int
+    {
+        if ((bool) $input->getOption('json')) {
+            $output->writeln((string) json_encode(['error' => $message], JSON_INVALID_UTF8_SUBSTITUTE), OutputInterface::OUTPUT_RAW);
+            $io->getErrorStyle()->error($message);
+
+            return Command::INVALID;
+        }
+        $io->error($message);
+
+        return Command::INVALID;
+    }
+
+    /**
+     * @return list<string>
+     */
+    private function tolerated(InputInterface $input): array
+    {
+        $patterns = $input->getOption('tolerate-table');
+        $patterns = is_array($patterns) ? array_values($patterns) : [];
+        RestoreDrill::assertTolerated($patterns);
+
+        /* @var list<string> $patterns */
+        return $patterns;
+    }
+
+    /**
+     * 1.42+: progress on stderr with --json or -v (never on stdout).
+     */
+    private function progress(InputInterface $input, OutputInterface $output): ?DrillProgressPrinter
+    {
+        if (!$output instanceof ConsoleOutputInterface || (!(bool) $input->getOption('json') && !$output->isVerbose())) {
+            return null;
+        }
+
+        return new DrillProgressPrinter($output->getErrorOutput());
     }
 
     /**
@@ -166,15 +209,32 @@ final class RestoreDrillCommand extends Command
     {
         if ((bool) $input->getOption('json')) {
             $output->writeln((string) json_encode($json ?? $report->toArray(), JSON_INVALID_UTF8_SUBSTITUTE));
-        } elseif ($report->passed) {
-            $io->success(sprintf('Drill passed: %d tables match (%.1f s).', $report->tablesChecked, $report->durationSeconds));
         } else {
-            $io->error(sprintf('Drill failed: %d of %d tables differ.', count($report->mismatches), $report->tablesChecked));
-            foreach ($report->mismatches as $m) {
-                $io->writeln(sprintf(' - %s: rows %s / %s, checksum %s / %s', $m['table'], $m['expected_rows'] ?? '-', $m['actual_rows'] ?? '-', $m['expected_checksum'] ?? '-', $m['actual_checksum'] ?? '-'));
+            if ($report->writtenDuringBackup !== []) {
+                $io->note(sprintf('Written during the backup (rows compared with the dump snapshot, checksum not compared): %s.', implode(', ', $report->writtenDuringBackup)));
+            }
+            if ($report->tolerated !== []) {
+                $io->warning(sprintf('%d tolerated table(s) differ (backup.drill.tolerate_tables / --tolerate-table):', count($report->tolerated)));
+                $this->mismatchLines($io, $report->tolerated);
+            }
+            if ($report->passed) {
+                $io->success(sprintf('Drill passed: %d tables match (%.1f s).', $report->tablesChecked - count($report->tolerated), $report->durationSeconds));
+            } else {
+                $io->error(sprintf('Drill failed: %d of %d tables differ.', count($report->mismatches), $report->tablesChecked));
+                $this->mismatchLines($io, $report->mismatches);
             }
         }
 
         return $report->passed ? Command::SUCCESS : Command::FAILURE;
+    }
+
+    /**
+     * @param list<array{table: string, expected_rows: ?int, actual_rows: ?int, expected_checksum: ?string, actual_checksum: ?string}> $mismatches
+     */
+    private function mismatchLines(SymfonyStyle $io, array $mismatches): void
+    {
+        foreach ($mismatches as $m) {
+            $io->writeln(sprintf(' - %s: rows %s / %s, checksum %s / %s', $m['table'], $m['expected_rows'] ?? '-', $m['actual_rows'] ?? '-', $m['expected_checksum'] ?? '-', $m['actual_checksum'] ?? '-'));
+        }
     }
 }

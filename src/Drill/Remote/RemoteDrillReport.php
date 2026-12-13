@@ -29,7 +29,7 @@ final readonly class RemoteDrillReport
     /**
      * The local drill's JSON report plus the remote fields (owner decision 2026-12-01: additive, no secrets).
      *
-     * @return array{passed: bool, tables_checked: int, mismatches: list<array{table: string, expected_rows: ?int, actual_rows: ?int, expected_checksum: ?string, actual_checksum: ?string}>, duration_seconds: float, drill_id: string, remote_key: string, signature_verified: bool, escrow_used: bool}
+     * @return array{passed: bool, tables_checked: int, mismatches: list<array{table: string, expected_rows: ?int, actual_rows: ?int, expected_checksum: ?string, actual_checksum: ?string}>, duration_seconds: float, tolerated: list<array{table: string, expected_rows: ?int, actual_rows: ?int, expected_checksum: ?string, actual_checksum: ?string}>, written_during_backup: list<string>, stats_in_snapshot: bool, drill_id: string, remote_key: string, signature_verified: bool, escrow_used: bool}
      */
     public function toArray(): array
     {
