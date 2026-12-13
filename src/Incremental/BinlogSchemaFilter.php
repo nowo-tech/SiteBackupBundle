@@ -224,10 +224,10 @@ final class BinlogSchemaFilter
             foreach ($event as $line) {
                 $group['lines'][] = $line;
             }
-            if ($type === 'Table_map' && preg_match('/Table_map: `((?:[^`]|``)+)`\.`(?:[^`]|``)+`/', (string) $header, $m) === 1) {
+            if ($type === 'Table_map' && preg_match('/Table_map: `((?:[^`]|``)+)`\.`(?:[^`]|``)+`/', $header, $m) === 1) {
                 $group['dbs'][str_replace('``', '`', $m[1])] = true;
             }
-            if (in_array($type, self::ROW_EVENTS, true) && str_contains((string) $header, 'STMT_END_F')) {
+            if (in_array($type, self::ROW_EVENTS, true) && str_contains($header, 'STMT_END_F')) {
                 self::rows($group, $out, $schema, $mode, $state, $time);
                 $group = null;
             }
