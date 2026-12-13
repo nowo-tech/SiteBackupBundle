@@ -67,6 +67,23 @@ final class DumpImporter
 
     private const DATABASE_SWITCH = '#^\s*(?:/\*!\d*\s*)?(?:USE\b|\\\\u\b|\\\\r\b|CONNECT\b|(?:CREATE|DROP|ALTER)\s+(?:DATABASE|SCHEMA)\b|-- Current Database:)#i';
 
+    /**
+     * 1.42+ (ZJD-M2): drill imports stream the dump through `LC_ALL=C sed -E` with {@see self::DRILL_FILTER}. Outside
+     * `INSERT` / `REPLACE` lines (row data stays untouched), `DEFINER=<user>@<host>` clauses are removed, so views,
+     * triggers, routines and events are created by the drill account itself (no `SET_ANY_DEFINER` needed or wanted);
+     * `SET @@SESSION.SQL_LOG_BIN` lines are dropped (no `SESSION_VARIABLES_ADMIN`). A clause it does not recognise
+     * still fails with ERROR 1227 on an account without those privileges, which is the safe outcome. The EO-M3 / EO-R1
+     * scan ({@see self::assertSingleDatabaseDump()}) checks the lines as filtered, so removing a clause cannot reveal
+     * a statement it did not see. The parts are POSIX ERE that PCRE reads the same way (byte-wise, `LC_ALL=C`).
+     */
+    private const DRILL_DROP_LINE = '^[[:space:]]*SET[[:space:]]+@@(SESSION\.)?SQL_LOG_BIN[[:space:]]*=';
+
+    private const DRILL_ROW_LINE = '^[[:space:]]*(INSERT|REPLACE)[[:space:]]';
+
+    private const DRILL_DEFINER = "DEFINER[[:space:]]*=[[:space:]]*(`([^`]|``)*`|'([^']|'')*'|[A-Za-z0-9_.%$-]+)[[:space:]]*@[[:space:]]*(`([^`]|``)*`|'([^']|'')*'|[A-Za-z0-9_.%$:-]+)";
+
+    public const DRILL_FILTER = '/' . self::DRILL_DROP_LINE . '/d;/' . self::DRILL_ROW_LINE . '/!s/' . self::DRILL_DEFINER . '//g';
+
     /** Minimum MariaDB client per major.minor for `--sandbox`; later lines all have it. */
     private const MARIADB_SANDBOX = ['10.5' => '10.5.25', '10.6' => '10.6.18', '10.11' => '10.11.8', '11.0' => '11.0.6', '11.1' => '11.1.5', '11.2' => '11.2.4', '11.3' => '11.3.2', '11.4' => '11.4.2'];
 
@@ -196,8 +213,12 @@ final class DumpImporter
         }
         $spec = MysqlDumpCommandFactory::clientFromDatabaseUrl((string) $this->databaseUrl, $this->skipSslVerifyServerCert, $this->clientBinary, $options, $schema);
 
-        $commandLine = 'exec ' . implode(' ', array_map(escapeshellarg(...), $spec['command'])) . ' < ' . escapeshellarg($file);
-        $process     = Process::fromShellCommandline($commandLine, null, $spec['env']);
+        $client      = implode(' ', array_map(escapeshellarg(...), $spec['command']));
+        $commandLine = $schema !== null
+            // 1.42+ (ZJD-M2): drill imports go through the DEFINER / SQL_LOG_BIN filter (streamed, no copy on disk).
+            ? 'LC_ALL=C sed -E ' . escapeshellarg(self::DRILL_FILTER) . ' < ' . escapeshellarg($file) . ' | exec ' . $client
+            : 'exec ' . $client . ' < ' . escapeshellarg($file);
+        $process = Process::fromShellCommandline($commandLine, null, $spec['env']);
 
         try {
             $refreshed = hrtime(true);
@@ -240,10 +261,11 @@ final class DumpImporter
             while (($piece = fgets($handle, 65536)) !== false) {
                 if ($atLineStart) {
                     ++$lineNumber;
-                    if (preg_match(self::DATABASE_SWITCH, $piece) === 1) {
+                    $line = $schema !== null ? self::drillFiltered($piece) : $piece;
+                    if (preg_match(self::DATABASE_SWITCH, $line) === 1) {
                         throw new DumpFailedException(sprintf('The dump selects or creates a database (line %d): refused for an import into another schema.', $lineNumber));
                     }
-                    if ($schema !== null && preg_match(self::QUALIFIED_TARGET, $piece, $m) === 1
+                    if ($schema !== null && preg_match(self::QUALIFIED_TARGET, $line, $m) === 1
                         && strtolower($m[1] !== '' ? str_replace('``', '`', $m[1]) : ($m[2] ?? '')) !== strtolower($schema)) {
                         throw new DumpFailedException(sprintf('The dump writes to a table of another database (line %d): refused for an import into another schema.', $lineNumber));
                     }
@@ -253,6 +275,21 @@ final class DumpImporter
         } finally {
             fclose($handle);
         }
+    }
+
+    /**
+     * The start of a dump line as {@see self::DRILL_FILTER} passes it to the client ('' for a dropped line).
+     */
+    public static function drillFiltered(string $line): string
+    {
+        if (preg_match('/' . self::DRILL_DROP_LINE . '/', $line) === 1) {
+            return '';
+        }
+        if (preg_match('/' . self::DRILL_ROW_LINE . '/', $line) === 1) {
+            return $line;
+        }
+
+        return (string) preg_replace('/' . self::DRILL_DEFINER . '/', '', $line);
     }
 
     /**

@@ -254,7 +254,7 @@ jobs:
           set -eu
           PW="ci-$(openssl rand -hex 12)"
           echo "::add-mask::$PW"
-          docker run -d --name sbb-mysql -p 127.0.0.1:3306:3306 -e MYSQL_ROOT_PASSWORD="$PW" -e MYSQL_DATABASE=beacon mysql:8.4 --mysql-native-password=ON
+          docker run -d --name sbb-mysql -p 127.0.0.1:3306:3306 -e MYSQL_ROOT_PASSWORD="$PW" -e MYSQL_DATABASE=beacon mysql:8.4 --mysql-native-password=ON --log-bin-trust-function-creators=ON
           for i in $(seq 1 60); do docker exec -e MYSQL_PWD="$PW" sbb-mysql mysql -uroot -e "SELECT 1" >/dev/null 2>&1 && break; sleep 2; done
           docker exec -e MYSQL_PWD="$PW" sbb-mysql mysql -uroot -e "CREATE USER 'app'@'%' IDENTIFIED WITH mysql_native_password BY '$PW'; GRANT ALL ON beacon.* TO 'app'@'%'; CREATE DATABASE beacon_drill; GRANT ALL ON beacon_drill.* TO 'app'@'%'; GRANT ALL ON \`beacon\\_rdrill%\`.* TO 'app'@'%';"
           docker run -d --name sbb-mariadb -p 127.0.0.1:3307:3306 -e MARIADB_ROOT_PASSWORD="$PW" -e MARIADB_DATABASE=beacon mariadb:11.8

@@ -29,6 +29,7 @@ use function is_string;
 use function preg_match;
 use function round;
 use function sort;
+use function sprintf;
 use function strtolower;
 
 /**
@@ -51,13 +52,13 @@ use function strtolower;
  */
 final class RestoreDrill
 {
-    /** 1.39+: names every way to record the statistics (CLI flag, bundle default, BackupOptions of a scheduled plan). */
     /** Seconds between two table counts of the drill schema while the import runs (progress only). */
     public const IMPORT_POLL_SECONDS = 5;
 
     /** A `tolerate_tables` pattern: a table name with `fnmatch()` wildcards (`*`, `?`, `[...]`). */
     public const TOLERATE_PATTERN = '/^[A-Za-z0-9_$*?\[\]!-]{1,128}$/';
 
+    /** 1.39+: names every way to record the statistics (CLI flag, bundle default, BackupOptions of a scheduled plan). */
     public const NO_TABLE_STATS = 'This backup has no table statistics, so it cannot be drilled: create it with `nowo:site-backup:create --record-table-stats`, with backup.drill.record_table_stats: true (the default of the create command and the panel), or, for a scheduled backup plan, with its "record table statistics" setting (BackupOptions recordTableStats: true).';
 
     /**
@@ -92,6 +93,10 @@ final class RestoreDrill
         foreach ($patterns as $pattern) {
             if (!is_string($pattern) || preg_match(self::TOLERATE_PATTERN, $pattern) !== 1) {
                 throw new InvalidArgumentException('Tolerated tables are table names with fnmatch() wildcards: [A-Za-z0-9_$*?[]!-]{1,128}.');
+            }
+            if (preg_match('/^[*?]+$/', $pattern) === 1) {
+                // ZJD-L1: a pattern of wildcards only would turn every difference into a warning.
+                throw new InvalidArgumentException(sprintf('The tolerated table pattern "%s" matches every table: name the tables (e.g. http_log_*).', $pattern));
             }
         }
     }
@@ -214,7 +219,8 @@ final class RestoreDrill
         $tolerated = [];
         $patterns  = [...$this->tolerateTables, ...$tolerateTables];
         foreach (self::compare($expected, $this->collector->collect($schema), $rowTolerance) as $mismatch) {
-            if ($this->matchesAny($mismatch['table'], $patterns)) {
+            // ZJD-L1: a table missing from the restore is never tolerated.
+            if ($mismatch['actual_rows'] !== null && $this->matchesAny($mismatch['table'], $patterns)) {
                 $tolerated[] = $mismatch;
             } else {
                 $failures[] = $mismatch;

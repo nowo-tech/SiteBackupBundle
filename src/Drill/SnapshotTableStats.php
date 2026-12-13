@@ -42,11 +42,15 @@ final class SnapshotTableStats
      * Builds the snapshot statistics, or null when they cannot be trusted: no dump row counts, or a table present
      * before and after the dump (so in its snapshot) missing from the dump (the file was not read as a dump).
      *
+     * ZJD-M1: a table nobody wrote during the backup (same live statistics before and after the dump) keeps its live
+     * row count even when the dump counts other rows (a filter in the dump options, a dumper bug): it is listed in
+     * `dump_differs` (a backup warning) and the drill compares it with the live statistics, so it fails as in 1.41.
+     *
      * @param array<string, array{rows: int, checksum: ?string}> $before statistics read before the dump (table rules applied)
      * @param array<string, array{rows: int, checksum: ?string}> $after statistics read after the dump (table rules applied)
      * @param array<string, int>|null $dumpRows rows counted in the dump (table rules applied)
      *
-     * @return array{version: int, rows: array<string, int>, unstable: list<string>}|null
+     * @return array{version: int, rows: array<string, int>, unstable: list<string>, dump_differs: list<string>}|null
      */
     public static function build(array $before, array $after, ?array $dumpRows): ?array
     {
@@ -60,22 +64,25 @@ final class SnapshotTableStats
         }
 
         $unstable = [];
+        $differs  = [];
         foreach ([...array_keys($before), ...array_keys($after), ...array_keys($dumpRows)] as $table) {
             $table = (string) $table;
-            if (in_array($table, $unstable, true)) {
+            if (in_array($table, $unstable, true) || in_array($table, $differs, true)) {
                 continue;
             }
-            $stable = isset($before[$table], $after[$table], $dumpRows[$table])
-                && $before[$table] === $after[$table]
-                && $after[$table]['rows'] === $dumpRows[$table];
-            if (!$stable) {
+            if (!isset($before[$table], $after[$table], $dumpRows[$table]) || $before[$table] !== $after[$table]) {
                 $unstable[] = $table;
+            } elseif ($after[$table]['rows'] !== $dumpRows[$table]) {
+                // Nobody wrote it, yet the dump holds other rows: keep the live count (the drill then fails on it).
+                $differs[]        = $table;
+                $dumpRows[$table] = $after[$table]['rows'];
             }
         }
         sort($unstable);
+        sort($differs);
         ksort($dumpRows);
 
-        return ['version' => self::VERSION, 'rows' => $dumpRows, 'unstable' => $unstable];
+        return ['version' => self::VERSION, 'rows' => $dumpRows, 'unstable' => $unstable, 'dump_differs' => $differs];
     }
 
     /**
@@ -85,7 +92,8 @@ final class SnapshotTableStats
      *
      * @throws InvalidArgumentException when the archive has no table statistics ({@see RestoreDrill::NO_TABLE_STATS})
      *
-     * `stats` holds the snapshot's rows, and the live checksum only for the tables nobody wrote during the backup
+     * `stats` holds, for the tables written during the backup, the snapshot's rows (no checksum); for every other
+     * table, the live statistics (rows and checksum)
      *
      * @return array{stats: array<string, array{rows: int, checksum: ?string}>, unstable: list<string>, in_snapshot: bool}
      */
@@ -99,11 +107,10 @@ final class SnapshotTableStats
 
         $stats = [];
         foreach ($snapshot['rows'] as $table => $rows) {
-            $checksum = $live[$table]['checksum'] ?? null;
-            if (in_array((string) $table, $snapshot['unstable'], true) || ($live[$table]['rows'] ?? null) !== $rows) {
-                $checksum = null;
-            }
-            $stats[$table] = ['rows' => $rows, 'checksum' => $checksum];
+            // ZJD-M1: only a table written during the backup is compared with the dump's own count.
+            $stats[$table] = in_array((string) $table, $snapshot['unstable'], true)
+                ? ['rows' => $rows, 'checksum' => null]
+                : ($live[$table] ?? ['rows' => $rows, 'checksum' => null]);
         }
 
         return ['stats' => $stats, 'unstable' => $snapshot['unstable'], 'in_snapshot' => true];

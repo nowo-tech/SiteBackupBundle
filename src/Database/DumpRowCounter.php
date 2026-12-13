@@ -25,8 +25,9 @@ use function substr;
  * an `INSERT [IGNORE] INTO` / `REPLACE INTO` statement (extended or not, with or without a column list). Quoted strings
  * (backslash escapes and doubled quotes) are skipped; `DELIMITER` blocks (triggers, routines, events) are ignored.
  *
- * Anything that does not look like dump output (an `INSERT` it cannot read, a truncated statement, text between two
- * tuples) makes {@see self::count()} return null: the caller then keeps the 1.29 statistics. No state between calls.
+ * Line breaks between tuples are allowed (mariadb-dump 11.x writes one tuple per line); a truncated statement still
+ * fails on the next statement's first letters. Anything that does not look like dump output (an `INSERT` it cannot
+ * read, a truncated statement, text between two tuples) makes {@see self::count()} return null: the caller then keeps the 1.29 statistics. No state between calls.
  */
 final class DumpRowCounter
 {
@@ -271,7 +272,8 @@ final class DumpRowCounter
                 ++$rows[$table];
             } elseif ($char === ';') {
                 return $i;
-            } elseif (!in_array($char, [',', ' ', "\t", "\r"], true)) {
+            } elseif (!in_array($char, [',', ' ', "\t", "\r", "\n"], true)) {
+                // ZJD-M3: mariadb-dump 11.x writes one tuple per line (`VALUES\n(1,'a'),\n(2,'b');`).
                 return self::INVALID;
             }
         }

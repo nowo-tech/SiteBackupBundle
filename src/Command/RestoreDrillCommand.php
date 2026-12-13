@@ -87,9 +87,7 @@ final class RestoreDrillCommand extends Command
         $tolerance = $input->getOption('row-tolerance');
         $artifact  = $this->manager->getBackup((string) $input->getArgument('id'));
         if (!$artifact instanceof BackupArtifact || !is_numeric($tolerance) || (int) $tolerance < 0) {
-            $io->error('Unknown backup id or invalid --row-tolerance.');
-
-            return Command::INVALID;
+            return $this->fail($input, $output, $io, 'Unknown backup id or invalid --row-tolerance.');
         }
 
         try {
@@ -98,9 +96,7 @@ final class RestoreDrillCommand extends Command
             $report   = $this->drill->run($artifact, (string) $input->getOption('schema'), $password, (int) $tolerance, $this->progress($input, $output), $tolerate);
             $password?->wipe();
         } catch (Throwable $e) {
-            $io->error(SecretRedactor::redact($e->getMessage()));
-
-            return Command::INVALID;
+            return $this->fail($input, $output, $io, SecretRedactor::redact($e->getMessage()));
         }
 
         return $this->render($input, $output, $io, $report);
@@ -121,9 +117,7 @@ final class RestoreDrillCommand extends Command
             default                                                               => null,
         };
         if (!$remote instanceof RemoteRestoreDrillInterface || $refusal !== null) {
-            $io->error((string) $refusal);
-
-            return Command::INVALID;
+            return $this->fail($input, $output, $io, (string) $refusal);
         }
 
         $password = null;
@@ -144,14 +138,28 @@ final class RestoreDrillCommand extends Command
             $password = PasswordInput::read($input, $stdin);
             $result   = $remote->drill($request, $password, $escrow ? $this->readToken($stdin) : null, $this->progress($input, $output));
         } catch (Throwable $e) {
-            $io->error(SecretRedactor::redact($e->getMessage()));
-
-            return Command::INVALID;
+            return $this->fail($input, $output, $io, SecretRedactor::redact($e->getMessage()));
         } finally {
             $password?->wipe();
         }
 
         return $this->render($input, $output, $io, $result->report, $result->toArray());
+    }
+
+    /**
+     * Error exit (2). ZJD-L2: with --json, stdout holds `{"error": "..."}` only and the message goes to stderr.
+     */
+    private function fail(InputInterface $input, OutputInterface $output, SymfonyStyle $io, string $message): int
+    {
+        if ((bool) $input->getOption('json')) {
+            $output->writeln((string) json_encode(['error' => $message], JSON_INVALID_UTF8_SUBSTITUTE), OutputInterface::OUTPUT_RAW);
+            $io->getErrorStyle()->error($message);
+
+            return Command::INVALID;
+        }
+        $io->error($message);
+
+        return Command::INVALID;
     }
 
     /**

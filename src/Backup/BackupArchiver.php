@@ -95,6 +95,7 @@ use function hash_init;
 use function hash_update;
 use function hexdec;
 use function hrtime;
+use function implode;
 use function in_array;
 use function inflate_add;
 use function inflate_init;
@@ -932,7 +933,7 @@ final class BackupArchiver
      * @param array<string, array{rows: int, checksum: ?string}> $after
      * @param list<string> $warnings
      *
-     * @return array{version: int, rows: array<string, int>, unstable: list<string>}|null
+     * @return array{version: int, rows: array<string, int>, unstable: list<string>, dump_differs: list<string>}|null
      */
     private function snapshotStats(?array $before, array $after, string $dump, BackupOptions $options, array &$warnings): ?array
     {
@@ -950,6 +951,8 @@ final class BackupArchiver
         $snapshot = SnapshotTableStats::build($before, $after, $rows);
         if ($snapshot === null) {
             $warnings[] = 'The dump could not be read as mysqldump output: the table statistics were read outside its snapshot, so tables written during the backup may differ in a restore drill (backup.drill.tolerate_tables).';
+        } elseif ($snapshot['dump_differs'] !== []) {
+            $warnings[] = sprintf('The dump holds another row count than the database for table(s) nobody wrote during the backup: %s. A filter in the dump options or a dump problem: the restore drill reports them.', implode(', ', $snapshot['dump_differs']));
         }
 
         return $snapshot;

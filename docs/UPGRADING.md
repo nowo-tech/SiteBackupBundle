@@ -169,10 +169,15 @@ No breaking change. Restore drills of busy databases (Beacon/DEVOPS, first produ
   that rejects unknown keys must accept them.
 - **Progress.** `--json` (or `-v`) prints progress lines on stderr; stdout still holds the JSON report only. Scripts
   that merge stderr into stdout (`2>&1`) before parsing the JSON must stop doing so.
-- **Drill account grants** (documentation, see [USAGE.md](USAGE.md#restore-drill-129)): besides `ALL` on
-  `` `nowo\_backup\_drill%`.* ``, grant `SESSION_VARIABLES_ADMIN` (dumps with `SET @@SESSION.SQL_LOG_BIN= 0`, else
-  `ERROR 1227`) and `SET_ANY_DEFINER` (objects with a `DEFINER` of the app user) on `*.*`. The drill DSN must name a
-  permanent home database, never the drill schema (`ERROR 1049`, then "cannot be created").
+- **Drill account grants**: drill imports now remove `DEFINER=` clauses and `SET @@SESSION.SQL_LOG_BIN` lines (a
+  streamed `sed -E` filter; `sed` must be on the PATH), so the drill account needs only `ALL` on
+  `` `nowo\_backup\_drill%`.* ``. Do **not** grant it `SET_ANY_DEFINER` (it would let a hostile dump create objects
+  that run as another user on the live schemas); revoke it if you added it after the first drill. The drill DSN must
+  name a permanent home database, never the drill schema (`ERROR 1049`, then "cannot be created"). On MySQL with
+  binary logging, dumps with triggers or stored functions need `log_bin_trust_function_creators = ON` on the server
+  (`ERROR 1419` otherwise).
+- `--json` errors (exit 2) now print `{"error": "…"}` on stdout and the message on stderr. Tolerated patterns made of
+  wildcards only (`*`) are refused, and a table missing from the restore is never tolerated.
 - PHP API, all optional and additive: `RestoreDrill::run()` / `drillDump()` / `importAndCompare()` take more optional
   arguments (tolerated patterns, the snapshot's unstable tables, `$statsInSnapshot`); `RestoreDrill` takes an optional
   `$tolerateTables` constructor argument; `DrillReport` takes three optional constructor arguments; `$tick` may be a

@@ -366,21 +366,25 @@ drops the schema. Exit 0 when the drill passes, 1 when tables differ, 2 on error
   reused). **Never name the drill schema in the URL** (`…/nowo_backup_drill`): while it does not exist the client
   fails with `ERROR 1049`, and once created by hand the drill fails with "cannot be created" (it never reuses a
   schema). The URL names a permanent home database, the `--schema` a throwaway one.
-- **Global privileges of the drill account (1.42 docs, first production drill).** `ALL` on the drill prefix is not
-  enough for every dump:
+- **No global privilege for the drill account (1.42+).** `ALL` on the drill prefix is all it needs. The first
+  production drill failed with `ERROR 1227` on two kinds of dump statements; from 1.42 on, drill imports (and only
+  them) stream the dump through a filter (`sed -E`, see `DumpImporter::DRILL_FILTER`) instead of asking for more
+  privileges:
+  - `DEFINER=<user>@<host>` clauses of views, triggers, routines and events are removed, so the drill account itself
+    owns them. **Never grant `SET_ANY_DEFINER`** (or `SET_USER_ID`, `SET USER`, `SUPER`) to the drill account: it
+    would let a hostile dump create objects that run with the rights of another user (the app user, root) on the
+    live schemas, which defeats the restricted account.
+  - `SET @@SESSION.SQL_LOG_BIN` lines (dumps taken with GTIDs on: `mysqldump --set-gtid-purged=AUTO|ON`, a custom
+    `database_dump_command`) are dropped, so `SESSION_VARIABLES_ADMIN` is not needed either. Grant it only if a dump
+    of yours still needs it for another statement, and know that it lets the account keep its writes out of the
+    binary log.
 
-  ```sql
-  GRANT ALL ON `nowo\_backup\_drill%`.* TO 'drill'@'%';        -- the home database and the drill schemas
-  GRANT SESSION_VARIABLES_ADMIN ON *.* TO 'drill'@'%';           -- the dump runs SET @@SESSION.SQL_LOG_BIN = 0
-  GRANT SET_ANY_DEFINER ON *.* TO 'drill'@'%';                   -- triggers / views / routines with DEFINER = the app user
-  ```
+  On MySQL with binary logging on, a dump with triggers or stored functions also needs the server setting
+  `log_bin_trust_function_creators = ON` for an account without `SUPER` (else `ERROR 1419`); that is a server
+  setting, not a privilege of the drill account, and MariaDB with binary logging off does not need it.
 
-  Without `SESSION_VARIABLES_ADMIN`, a dump taken with GTIDs on (`mysqldump --set-gtid-purged=AUTO|ON`, a custom
-  `database_dump_command`) fails at its `SET @@SESSION.SQL_LOG_BIN= 0` with `ERROR 1227` (access denied; you need
-  SUPER, SYSTEM_VARIABLES_ADMIN or SESSION_VARIABLES_ADMIN). Without `SET_ANY_DEFINER` (MySQL 8.2+; `SET_USER_ID` on
-  8.0, `SET USER` on MariaDB 10.5.2+, `SUPER` before), each `CREATE … DEFINER=`app`@`%` TRIGGER` of the dump fails with
-  `ERROR 1227` as well. Both are global privileges: they let the account set its own session variables and create
-  objects owned by another user, not read or write other schemas.
+  Row data (`INSERT` / `REPLACE` lines) is never rewritten. A clause the filter does not recognise still fails with
+  `ERROR 1227`, which is the safe outcome; `sed` must be on the PATH of the PHP process (it is on every common image).
 
 #### Statistics of the dump snapshot (1.42+)
 
@@ -397,11 +401,16 @@ From 1.42 on, a backup with `recordTableStats` also stores `table_stats_snapshot
 - **unstable**: the tables whose live statistics changed between a read **before** the dump and the read after it
   (written during the backup), or whose live row count differs from the dump.
 
-The drill then compares the restored schema with the snapshot: every table's row count against the dump's count
-(exact, so an incomplete import still fails), and the `CHECKSUM TABLE` value only for the tables nobody wrote during
-the backup. The JSON report says `"stats_in_snapshot": true` and lists the others in `written_during_backup`. A clean
+The drill then compares the restored schema with the snapshot. Tables nobody wrote during the backup are compared with
+the live statistics, rows and `CHECKSUM TABLE` (as in 1.41: if the dump holds another row count for such a table, a
+filter in the dump options or a dump problem, the backup warns and the drill fails on it). Tables written during the
+backup are compared with the dump's own row count (exact, so an incomplete import still fails) and without a checksum. The JSON report says `"stats_in_snapshot": true` and lists the others in `written_during_backup`. A clean
 drill of a busy database exits 0.
 
+- **What it proves for written tables.** For a table written during the backup, the drill proves that the import
+  restored every row of the dump, not that the dump holds the right rows: their content has no checksum (the live
+  table had already changed). The archive's SHA-256 and signature still prove the dump is the one taken.
+- **Tolerated tables** never cover a table missing from the restore, and a pattern of wildcards only (`*`) is refused.
 - **Cost.** The live statistics are read twice (before and after the dump) instead of once, and the dump file is read
   once more (about the speed of a SHA-256 of it). `CHECKSUM TABLE` blocks writes to the table it reads, as before.
 - **Fallback.** When the dump cannot be read as `mysqldump` / `mariadb-dump` output (a custom `database_dump_command`
@@ -425,7 +434,8 @@ bin/console nowo:site-backup:drill run-118 --run --escrow --json \
 **Progress (1.42+).** With `--json` (or `-v`), the drill prints its phases to stderr, one line per phase and at most
 one per second within it: `[drill] download 52.4 / 104.0 MB`, `[drill] verify (size, SHA-256, signature)`,
 `[drill] decrypt and extract`, `[drill] import 120/439 tables` (tables created in the drill schema, polled every 5 s),
-`[drill] compare 0/439 tables`. stdout holds the JSON report only. From PHP, pass a
+`[drill] compare 0/439 tables`. stdout holds the JSON report only; on an error (exit 2) it holds `{"error": "…"}`
+and the message goes to stderr. From PHP, pass a
 `Drill\DrillProgressInterface` as the `$tick` of `RestoreDrill::run()` or `RemoteRestoreDrillInterface::drill()`.
 
 ### Remote restore drill (1.41+)

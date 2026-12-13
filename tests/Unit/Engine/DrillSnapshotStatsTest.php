@@ -38,12 +38,15 @@ use Symfony\Component\Console\Output\BufferedOutput;
 use Symfony\Component\Console\Output\OutputInterface;
 use Symfony\Component\Console\Tester\CommandTester;
 use Symfony\Component\Filesystem\Filesystem;
+use Symfony\Component\Process\Process;
 
 use function array_column;
 use function array_keys;
 use function array_slice;
 use function count;
 use function escapeshellarg;
+use function explode;
+use function file_get_contents;
 use function file_put_contents;
 use function implode;
 use function json_decode;
@@ -107,11 +110,16 @@ final class DrillSnapshotStatsTest extends TestCase
             INSERT INTO `user` VALUES (8,'last')
             ;
             SQL;
-        // The last INSERT ends on the next line: not dump output.
-        self::assertNull($this->rowsOf($dump));
+        // The last INSERT ends on the next line (ZJD-M3: a line break between tuples is fine).
+        self::assertSame(['user' => 8, 'empty_table' => 0, 'plain' => 1, 'we`ird' => 2], $this->rowsOf($dump));
 
         $dump = str_replace("(8,'last')\n;", "(8,'last');", $dump);
         self::assertSame(['user' => 8, 'empty_table' => 0, 'plain' => 1, 'we`ird' => 2], $this->rowsOf($dump));
+        // ZJD-M3: mariadb-dump 11.x writes one tuple per line, CRLF too.
+        self::assertSame(['t' => 3], $this->rowsOf("CREATE TABLE `t` (`id` int);\nINSERT INTO `t` VALUES\n(1,'a'),\n(2,'b'),\r\n(3,'c');\n"));
+        self::assertSame(['t' => 2], $this->rowsOf("CREATE TABLE `t` (`id` int);\nINSERT INTO `t` VALUES (1)\n,\n(2)\n;\n"));
+        // A statement cut after a tuple still fails on the next statement line.
+        self::assertNull($this->rowsOf("CREATE TABLE `t` (`id` int);\nINSERT INTO `t` VALUES\n(1),\nCREATE TABLE `u` (`id` int);\n"));
         // The last line without a newline is read too.
         self::assertSame(['t' => 2], $this->rowsOf("CREATE TABLE `t` (`id` int);\nINSERT INTO `t` VALUES (1),(2);"));
         self::assertSame(['t' => 0], $this->rowsOf('CREATE TABLE `t` (`id` int);'));
@@ -169,6 +177,66 @@ final class DrillSnapshotStatsTest extends TestCase
         }
     }
 
+    // ---------------------------------------------------------------- drill import filter (ZJD-M2)
+
+    public function testDrillImportsStripDefinersAndSqlLogBin(): void
+    {
+        $dump = <<<'SQL'
+            /*!40101 SET NAMES utf8mb4 */;
+            SET @@SESSION.SQL_LOG_BIN= 0;
+            set sql_log_bin = 0;
+            CREATE TABLE `t` (`id` int, `note` varchar(80));
+            INSERT INTO `t` VALUES (1,'DEFINER=`root`@`localhost`');
+            REPLACE INTO `t` VALUES (2,'DEFINER=root@localhost');
+            /*!50003 CREATE*/ /*!50017 DEFINER=`root`@`localhost`*/ /*!50003 TRIGGER `tr` BEFORE INSERT ON `t` FOR EACH ROW SET NEW.id = NEW.id */;
+            /*!50013 DEFINER = 'root' @ '%' SQL SECURITY DEFINER */
+            CREATE DEFINER=root@10.0.0.1 PROCEDURE `p`() SELECT 1;
+            /*!50106 CREATE*/ /*!50117 DEFINER=`ro``ot`@`::1`*/ /*!50106 EVENT `e` ON SCHEDULE EVERY 1 DAY DO SELECT 1 */;
+            SQL;
+        $expected = <<<'SQL'
+            /*!40101 SET NAMES utf8mb4 */;
+            set sql_log_bin = 0;
+            CREATE TABLE `t` (`id` int, `note` varchar(80));
+            INSERT INTO `t` VALUES (1,'DEFINER=`root`@`localhost`');
+            REPLACE INTO `t` VALUES (2,'DEFINER=root@localhost');
+            /*!50003 CREATE*/ /*!50017 */ /*!50003 TRIGGER `tr` BEFORE INSERT ON `t` FOR EACH ROW SET NEW.id = NEW.id */;
+            /*!50013  SQL SECURITY DEFINER */
+            CREATE  PROCEDURE `p`() SELECT 1;
+            /*!50106 CREATE*/ /*!50117 */ /*!50106 EVENT `e` ON SCHEDULE EVERY 1 DAY DO SELECT 1 */;
+
+            SQL;
+        file_put_contents($this->root . '/hostile.sql', $dump . "\n");
+
+        // The sed script and its PHP twin (used by the EO-M3 / EO-R1 scan) agree line by line.
+        $sed = new Process(['sed', '-E', DumpImporter::DRILL_FILTER, $this->root . '/hostile.sql'], null, ['LC_ALL' => 'C']);
+        $sed->mustRun();
+        self::assertSame($expected, $sed->getOutput());
+        $twin = '';
+        foreach (explode("\n", $dump) as $line) {
+            $twin .= DumpImporter::drillFiltered($line . "\n");
+        }
+        self::assertSame($expected, $twin);
+
+        // The client reads the filtered stream (drill imports only).
+        $client   = EngineFixtures::client($this->root . '/bin', 'mysql-stdin', 'cat > "' . $this->root . '/stdin"');
+        $importer = new DumpImporter('mysql://app:pw@db/app', $client);
+        $importer->importInto($this->root . '/hostile.sql', 'drill_1');
+        self::assertSame($expected, (string) file_get_contents($this->root . '/stdin'));
+        $importer->importInto($this->root . '/hostile.sql', null);
+        self::assertSame($dump . "\n", (string) file_get_contents($this->root . '/stdin'), 'a restore is never rewritten');
+
+        // Removing a clause cannot reveal a statement the scan did not see.
+        foreach (["/*!50017 DEFINER=`a`@`b` DROP TABLE app.users */;\n", "DEFINER=a@b USE app;\n", "CREATE DEFINER=a@b DATABASE x;\n"] as $sql) {
+            file_put_contents($this->root . '/bypass.sql', $sql);
+            try {
+                DumpImporter::assertSingleDatabaseDump($this->root . '/bypass.sql', 'drill_1');
+                self::fail('Expected refusal of ' . $sql);
+            } catch (DumpFailedException) {
+                self::addToAssertionCount(1);
+            }
+        }
+    }
+
     // ---------------------------------------------------------------- SnapshotTableStats
 
     public function testBuildMarksTablesWrittenDuringTheBackup(): void
@@ -177,12 +245,14 @@ final class DrillSnapshotStatsTest extends TestCase
         $after  = ['a' => ['rows' => 1, 'checksum' => '10'], 'b' => ['rows' => 5, 'checksum' => '21'], 'c' => ['rows' => 3, 'checksum' => '31'], 'q' => ['rows' => 0, 'checksum' => '0'], 'new' => ['rows' => 1, 'checksum' => '1']];
         $rows   = ['q' => 1, 'c' => 3, 'b' => 4, 'a' => 1];
 
-        self::assertSame(['version' => 1, 'rows' => ['a' => 1, 'b' => 4, 'c' => 3, 'q' => 1], 'unstable' => ['b', 'c', 'new', 'q']], SnapshotTableStats::build($before, $after, $rows));
+        // ZJD-M1: `q` was not written (same live statistics before and after) but the dump holds another count: it is
+        // not unstable, it keeps its live count and is listed in dump_differs (the drill then fails on it).
+        self::assertSame(['version' => 1, 'rows' => ['a' => 1, 'b' => 4, 'c' => 3, 'q' => 0], 'unstable' => ['b', 'c', 'new'], 'dump_differs' => ['q']], SnapshotTableStats::build($before, $after, $rows));
         self::assertNull(SnapshotTableStats::build($before, $after, null));
         // A table present before and after the dump but not in it: the dump was not read.
         self::assertNull(SnapshotTableStats::build($before, $after, ['a' => 1]));
         // A table dropped during the backup is unstable, not a reading failure.
-        self::assertSame(['version' => 1, 'rows' => ['a' => 1], 'unstable' => ['gone']], SnapshotTableStats::build(['a' => $before['a'], 'gone' => $before['b']], ['a' => $after['a']], ['a' => 1]));
+        self::assertSame(['version' => 1, 'rows' => ['a' => 1], 'unstable' => ['gone'], 'dump_differs' => []], SnapshotTableStats::build(['a' => $before['a'], 'gone' => $before['b']], ['a' => $after['a']], ['a' => 1]));
     }
 
     public function testExpectedUsesTheSnapshotOrFallsBack(): void
@@ -195,8 +265,8 @@ final class DrillSnapshotStatsTest extends TestCase
         self::assertSame(['b'], $expected['unstable']);
         self::assertSame(['rows' => 1, 'checksum' => '10'], $expected['stats']['a']);
         self::assertSame(['rows' => 4, 'checksum' => null], $expected['stats']['b'], 'written during the backup: no checksum');
-        self::assertSame(['rows' => 6, 'checksum' => null], $expected['stats']['c'], 'live rows differ from the dump: no checksum');
-        self::assertSame(['rows' => 2, 'checksum' => null], $expected['stats']['123'] ?? null, 'a numeric table name');
+        self::assertSame(['rows' => 7, 'checksum' => '70'], $expected['stats']['c'], 'not written during the backup: the live statistics (ZJD-M1)');
+        self::assertSame(['rows' => 2, 'checksum' => null], $expected['stats']['123'] ?? null, 'a numeric table name without live statistics');
 
         foreach ([
             null,
@@ -229,7 +299,7 @@ final class DrillSnapshotStatsTest extends TestCase
 
         $meta = $artifact->getMeta();
         self::assertSame(['cold' => ['rows' => 2, 'checksum' => '111'], 'hot' => ['rows' => 5, 'checksum' => '999']], $meta['table_stats']);
-        self::assertSame(['version' => 1, 'rows' => ['cold' => 2, 'hot' => 4], 'unstable' => ['hot']], $meta[SnapshotTableStats::META_KEY]);
+        self::assertSame(['version' => 1, 'rows' => ['cold' => 2, 'hot' => 4], 'unstable' => ['hot'], 'dump_differs' => []], $meta[SnapshotTableStats::META_KEY]);
         self::assertSame([], $meta['warnings']);
 
         // The restored schema holds the dump: 4 hot rows, another checksum. The drill passes.
@@ -249,6 +319,26 @@ final class DrillSnapshotStatsTest extends TestCase
         // Imported copies keep the snapshot statistics.
         $imported = $this->archiver()->import($artifact->getAbsolutePath());
         self::assertSame($meta[SnapshotTableStats::META_KEY], $imported->getMeta()[SnapshotTableStats::META_KEY]);
+    }
+
+    public function testAQuietTableWhoseDumpDiffersFailsTheDrill(): void
+    {
+        // ZJD-M1: nobody wrote `cold` (same live statistics before and after), yet the dump holds one row of two (a
+        // filter in the dump options): the backup warns and the drill compares it with the live statistics.
+        $this->live('beacon', ['cold' => [2, '111'], 'hot' => [3, '222']]);
+        $this->live('beacon.after', ['cold' => [2, '111'], 'hot' => [5, '999']]);
+        $artifact = $this->backup("CREATE TABLE `cold` (`id` int);\nINSERT INTO `cold` VALUES (1);\nCREATE TABLE `hot` (`id` int);\nINSERT INTO `hot` VALUES (1),(2),(3),(4);\n");
+
+        $meta = $artifact->getMeta();
+        self::assertSame(['version' => 1, 'rows' => ['cold' => 2, 'hot' => 4], 'unstable' => ['hot'], 'dump_differs' => ['cold']], $meta[SnapshotTableStats::META_KEY]);
+        self::assertStringContainsString('nobody wrote during the backup: cold', implode(' ', $meta['warnings']));
+
+        // The restore holds what the dump held: 1 cold row. The drill fails on it, as in 1.41.
+        $this->live('drill_q', ['cold' => [1, '101'], 'hot' => [4, '444']]);
+        $report = $this->drill()->run($artifact, 'drill_q');
+        self::assertFalse($report->passed);
+        self::assertSame(['cold'], array_column($report->mismatches, 'table'));
+        self::assertSame(['hot'], $report->writtenDuringBackup);
     }
 
     public function testBackupFallsBackWhenTheDumpIsNotReadable(): void
@@ -315,6 +405,21 @@ final class DrillSnapshotStatsTest extends TestCase
                 self::assertStringContainsString('fnmatch', $e->getMessage());
             }
         }
+        // ZJD-L1: wildcards only would tolerate every table.
+        foreach (['*', '**', '?*'] as $pattern) {
+            try {
+                RestoreDrill::assertTolerated([$pattern]);
+                self::fail('Expected InvalidArgumentException');
+            } catch (InvalidArgumentException $e) {
+                self::assertStringContainsString('matches every table', $e->getMessage());
+            }
+        }
+        // ZJD-L1: a table missing from the restore is never tolerated.
+        $this->live('drill_m', ['user' => [1, '1']]);
+        $missing = $this->drill(['http_log*'])->drillDump($this->root . '/old.sql', RestoreDrill::expectedStats($old->getMeta()), 'drill_m');
+        self::assertFalse($missing->passed);
+        self::assertSame(['http_log_entry'], array_column($missing->mismatches, 'table'));
+        self::assertSame([], $missing->tolerated);
         $this->expectException(InvalidArgumentException::class);
         $this->drill(['a b']);
     }
@@ -403,6 +508,14 @@ final class DrillSnapshotStatsTest extends TestCase
         self::assertStringContainsString('[drill] import', $tester->getErrorOutput());
 
         self::assertSame(2, $tester->execute(['id' => $artifact->getId(), '--tolerate-table' => ['a b']]));
+        // ZJD-L2: with --json, an error is JSON on stdout and text on stderr.
+        foreach ([['id' => 'nope'], ['id' => $artifact->getId(), '--tolerate-table' => ['*']]] as $input) {
+            self::assertSame(2, $tester->execute([...$input, '--json' => true], ['capture_stderr_separately' => true]));
+            $error = json_decode($tester->getDisplay(), true);
+            self::assertIsArray($error);
+            self::assertIsString($error['error']);
+            self::assertStringContainsString($error['error'] === 'Unknown backup id or invalid --row-tolerance.' ? 'Unknown backup id' : 'matches every table', $tester->getErrorOutput());
+        }
         self::assertSame(2, $tester->execute(['id' => $artifact->getId(), '--remote' => true, '--tolerate-table' => ['a b']]));
     }
 
@@ -427,6 +540,12 @@ final class DrillSnapshotStatsTest extends TestCase
         $config = (new Processor())->processConfiguration(new Configuration(), [['backup' => ['drill' => ['tolerate_tables' => ['http_log*', 'perf_[ab]?']]]]]);
         self::assertSame(['http_log*', 'perf_[ab]?'], $config['backup']['drill']['tolerate_tables']);
 
+        try {
+            (new Processor())->processConfiguration(new Configuration(), [['backup' => ['drill' => ['tolerate_tables' => ['*']]]]]);
+            self::fail('Expected InvalidConfigurationException');
+        } catch (InvalidConfigurationException $e) {
+            self::assertStringContainsString('not wildcards only', $e->getMessage());
+        }
         $this->expectException(InvalidConfigurationException::class);
         (new Processor())->processConfiguration(new Configuration(), [['backup' => ['drill' => ['tolerate_tables' => ['a b']]]]]);
     }
