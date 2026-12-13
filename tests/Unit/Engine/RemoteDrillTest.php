@@ -214,7 +214,7 @@ final class RemoteDrillTest extends TestCase
         self::assertFalse($result->escrowUsed);
         self::assertSame('backups/' . $artifact->getId() . '.tar.gz', $result->remoteKey);
         self::assertMatchesRegularExpression('/^[0-9a-f]{16}$/', $result->drillId);
-        self::assertSame(['passed', 'tables_checked', 'mismatches', 'duration_seconds'], array_keys($result->report->toArray()));
+        self::assertSame(['passed', 'tables_checked', 'mismatches', 'duration_seconds', 'tolerated', 'written_during_backup', 'stats_in_snapshot'], array_keys($result->report->toArray()));
         self::assertSame([RemoteDrillRequestedEvent::class, RemoteDrillStartedEvent::class, RemoteDrillFinishedEvent::class], $this->eventClasses());
         self::assertStringContainsString('DROP DATABASE IF EXISTS `drill_ok`', (string) file_get_contents($this->root . '/statements'));
         self::assertSame([], glob($this->root . '/work/*') ?: [], 'temporary files removed');
@@ -688,7 +688,7 @@ final class RemoteDrillTest extends TestCase
         $this->stats('drill_cli', ['user' => [3, '111']]);
         self::assertSame(Command::SUCCESS, $tester->execute(['id' => $id, '--remote' => true, '--schema' => 'drill_cli', '--json' => true]));
         $json = (array) json_decode($tester->getDisplay(), true);
-        self::assertSame(['passed', 'tables_checked', 'mismatches', 'duration_seconds', 'drill_id', 'remote_key', 'signature_verified', 'escrow_used'], array_keys($json));
+        self::assertSame(['passed', 'tables_checked', 'mismatches', 'duration_seconds', 'tolerated', 'written_during_backup', 'stats_in_snapshot', 'drill_id', 'remote_key', 'signature_verified', 'escrow_used'], array_keys($json));
         self::assertSame('backups/' . $id . '.tar.gz', $json['remote_key']);
         self::assertFalse($json['signature_verified']);
         self::assertFalse($json['escrow_used']);

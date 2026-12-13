@@ -3,6 +3,7 @@
 ## Table of contents
 
 - [Unreleased](#unreleased)
+- [To 1.42.0](#to-1420)
 - [To 1.41.1](#to-1411)
 - [To 1.41.0](#to-1410)
 - [To 1.40.0](#to-1400)
@@ -144,6 +145,38 @@
   - [Breaking changes](#breaking-changes-1)
 
 ## Unreleased
+
+## To 1.42.0
+
+From **1.41.x**:
+
+```bash
+composer update nowo-tech/site-backup-bundle
+```
+
+No breaking change. Restore drills of busy databases (Beacon/DEVOPS, first production remote drill):
+
+- **Snapshot statistics.** Backups with `recordTableStats` now read the table statistics before and after the dump and
+  count the rows in the dump file; the MANIFEST gains `table_stats_snapshot` next to the unchanged `table_stats`. The
+  drill compares with the dump's snapshot, so tables written during the backup no longer fail a clean drill. Expect
+  one more statistics pass per backup (the live statistics are read twice). Archives made before 1.42 have no
+  snapshot statistics and are compared exactly as before: take a new backup, or tolerate their hot tables (next item).
+  An older bundle drilling a 1.42 archive ignores the new key (same result as before).
+- **`backup.drill.tolerate_tables`** (env-only list, default `[]`) and `nowo:site-backup:drill --tolerate-table`
+  (repeatable; `RemoteDrillRequest::$tolerateTables` from PHP): `fnmatch()` patterns whose differences become warnings.
+- **JSON report.** Three keys are added to the local and remote report: `tolerated` (list, like `mismatches`),
+  `written_during_backup` (list of table names) and `stats_in_snapshot` (bool). Existing keys are unchanged; a parser
+  that rejects unknown keys must accept them.
+- **Progress.** `--json` (or `-v`) prints progress lines on stderr; stdout still holds the JSON report only. Scripts
+  that merge stderr into stdout (`2>&1`) before parsing the JSON must stop doing so.
+- **Drill account grants** (documentation, see [USAGE.md](USAGE.md#restore-drill-129)): besides `ALL` on
+  `` `nowo\_backup\_drill%`.* ``, grant `SESSION_VARIABLES_ADMIN` (dumps with `SET @@SESSION.SQL_LOG_BIN= 0`, else
+  `ERROR 1227`) and `SET_ANY_DEFINER` (objects with a `DEFINER` of the app user) on `*.*`. The drill DSN must name a
+  permanent home database, never the drill schema (`ERROR 1049`, then "cannot be created").
+- PHP API, all optional and additive: `RestoreDrill::run()` / `drillDump()` / `importAndCompare()` take more optional
+  arguments (tolerated patterns, the snapshot's unstable tables, `$statsInSnapshot`); `RestoreDrill` takes an optional
+  `$tolerateTables` constructor argument; `DrillReport` takes three optional constructor arguments; `$tick` may be a
+  `Drill\DrillProgressInterface`; `TableStatsCollector::tableCount()` is new.
 
 ## To 1.41.1
 

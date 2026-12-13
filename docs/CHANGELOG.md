@@ -90,6 +90,38 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Drill statistics of the dump snapshot** (Beacon/DEVOPS after the first production remote drill: 439 tables, 431
+  identical, 8 hot telemetry tables written during the ~100 s backup made the drill exit 1). With `recordTableStats`
+  the archiver now reads the table statistics before and after the dump and counts every table's rows in the dump
+  file (`Database\DumpRowCounter`, a streaming read of the `mysqldump` / `mariadb-dump` INSERT statements): the
+  MANIFEST gains `table_stats_snapshot` {version, rows, unstable} next to the unchanged `table_stats`. The drill
+  (`Drill\SnapshotTableStats::expected()`) compares every restored table's rows with the dump's own snapshot, and the
+  `CHECKSUM TABLE` value only for tables nobody wrote during the backup. A clean drill of a busy database exits 0; an
+  incomplete import still fails. Archives without the key (before 1.42, or a dump that cannot be read as
+  mysqldump output) compare exactly as in 1.41. MySQL / MariaDB only: the bundle dumps no PostgreSQL or SQLite.
+- **`backup.drill.tolerate_tables`** (env-only, `fnmatch()` patterns) and `nowo:site-backup:drill --tolerate-table`
+  (repeatable; `RemoteDrillRequest::$tolerateTables`): differences of matching tables are reported in `tolerated`
+  and as console warnings, not failures (for the hot tables of older archives).
+- JSON report keys `tolerated`, `written_during_backup` and `stats_in_snapshot` (local and remote drills; additive).
+- **Drill progress on stderr**: with `--json` (or `-v`) the drill prints its phases (download MB, verify, decrypt,
+  import N/M tables polled every 5 s, compare) to stderr; stdout holds the JSON report only.
+  `Drill\DrillProgressInterface` passed as `$tick` gives the same phases to PHP callers. `TableStatsCollector::tableCount()`.
+
+### Documentation
+
+- USAGE: the drill account also needs the global `SESSION_VARIABLES_ADMIN` (dumps run `SET @@SESSION.SQL_LOG_BIN= 0`:
+  `ERROR 1227` otherwise) and `SET_ANY_DEFINER` (triggers / views / routines whose `DEFINER` is the app user); its DSN
+  must name a permanent home database, never the drill schema (`ERROR 1049`, then "cannot be created").
+
+### Concurrency
+
+- REQ-RUNTIME-003: no state between calls (the row counter, the snapshot builder and the progress printer are
+  per-call); the statistics before the dump use the same lock wait as after it (`stats_lock_wait_timeout`; a timeout
+  keeps the backup and only drops the snapshot statistics, with a warning). Concurrent writes during a backup are
+  covered by a real-engine test (MySQL 8.4 with the Oracle and MariaDB dump clients, MariaDB 11.8).
+
 ## [1.41.1] - 2026-12-01
 
 ### Fixed

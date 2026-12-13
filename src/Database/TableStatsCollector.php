@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Nowo\SiteBackupBundle\Database;
 
 use InvalidArgumentException;
+use Nowo\SiteBackupBundle\Drill\SnapshotTableStats;
 use Nowo\SiteBackupBundle\Exception\DumpFailedException;
 use Nowo\SiteBackupBundle\Process\ProcessDeadline;
 use Nowo\SiteBackupBundle\Settings\SiteBackupConfigProviderInterface;
@@ -27,8 +28,9 @@ use function substr;
  * Row counts and `CHECKSUM TABLE` values of every base table (1.29+), for restore drills.
  *
  * Recorded right after the dump (`BackupOptions::$recordTableStats`) and again on the drill's throwaway schema.
- * Both are full scans: on a busy database, rows written between the dump and the count show up as differences
- * (use the drill's row tolerance or run the drill against a quiet backup).
+ * Both are full scans: on a busy database, rows written between the dump and the count would show up as differences.
+ * 1.42+: the archiver also reads them before the dump and counts the rows in the dump itself, so the drill compares
+ * with the dump's snapshot ({@see SnapshotTableStats}).
  *
  * `CHECKSUM TABLE` takes a read lock on each table while it reads it: writes to that table wait until it is done.
  * ZFF-L3 (1.39+): every query runs with `SET SESSION lock_wait_timeout` (backup.drill.stats_lock_wait_timeout, 5 s by
@@ -98,6 +100,19 @@ final class TableStatsCollector
         }
 
         return $stats;
+    }
+
+    /**
+     * Number of base tables in a schema (1.42+, the drill's import progress). One `information_schema` query, no
+     * table lock.
+     *
+     * @param string|null $schema another schema on the same server (the drill's); null = the configured database
+     *
+     * @throws DumpFailedException
+     */
+    public function tableCount(?string $schema = null): int
+    {
+        return (int) ($this->query("SELECT COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE() AND TABLE_TYPE = 'BASE TABLE'", $schema)[0] ?? 0);
     }
 
     /**

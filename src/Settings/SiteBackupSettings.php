@@ -51,6 +51,7 @@ final class SiteBackupSettings
         'backup.database.restore_url'                      => ['type' => 'url', 'default' => null, 'secret' => true, 'env_only' => true, 'config' => 'backup.database.restore_url', 'env' => null],
         'backup.database.restore_fallback_to_database_url' => ['type' => 'bool', 'default' => false, 'secret' => false, 'env_only' => true, 'config' => 'backup.database.restore_fallback_to_database_url', 'env' => null],
         'backup.drill.database_url'                        => ['type' => 'url', 'default' => null, 'secret' => true, 'env_only' => true, 'config' => 'backup.drill.database_url', 'env' => null],
+        'backup.drill.tolerate_tables'                     => ['type' => 'list', 'default' => [], 'secret' => false, 'env_only' => true, 'config' => 'backup.drill.tolerate_tables', 'env' => null],
         'backup.drill.remote.prefix'                       => ['type' => 'string', 'default' => '', 'secret' => false, 'env_only' => true, 'config' => 'backup.drill.remote.prefix', 'env' => null],
         'backup.drill.remote.max_archive_bytes'            => ['type' => 'int', 'default' => 53_687_091_200, 'secret' => false, 'env_only' => true, 'config' => 'backup.drill.remote.max_archive_bytes', 'env' => null],
         'backup.drill.remote.download_timeout'             => ['type' => 'int', 'default' => 3600, 'secret' => false, 'env_only' => true, 'config' => 'backup.drill.remote.download_timeout', 'env' => null],

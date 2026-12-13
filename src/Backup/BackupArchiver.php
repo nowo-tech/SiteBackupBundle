@@ -14,8 +14,10 @@ use Nowo\SiteBackupBundle\Crypto\AgeBinaryEncryptor;
 use Nowo\SiteBackupBundle\Crypto\ArchiveEncryptorInterface;
 use Nowo\SiteBackupBundle\Database\BuiltinMysqlDumper;
 use Nowo\SiteBackupBundle\Database\DumpReport;
+use Nowo\SiteBackupBundle\Database\DumpRowCounter;
 use Nowo\SiteBackupBundle\Database\TableStatsCollector;
 use Nowo\SiteBackupBundle\Drill\Remote\RemoteRestoreDrill;
+use Nowo\SiteBackupBundle\Drill\SnapshotTableStats;
 use Nowo\SiteBackupBundle\Enum\ArchiveFormat;
 use Nowo\SiteBackupBundle\Exception\CorruptArchiveException;
 use Nowo\SiteBackupBundle\Exception\DumpFailedException;
@@ -57,6 +59,7 @@ use ZipArchive;
 use function array_filter;
 use function array_key_exists;
 use function array_keys;
+use function array_map;
 use function array_merge;
 use function array_pop;
 use function array_reverse;
@@ -347,8 +350,9 @@ final class BackupArchiver
                 $meta += $this->recordFiles($payloadDir, new FileManifest($entries, $scope), $options->baseManifest, $checksums);
             }
 
-            $hasDump   = false;
-            $hasBinlog = false;
+            $hasDump     = false;
+            $hasBinlog   = false;
+            $statsBefore = null;
             if ($options->includeDatabase && $options->binlogFrom instanceof BinlogCoordinates) {
                 $meta += $this->captureBinlogs($payloadDir, $options->binlogFrom, $checksums, $beat);
                 $hasBinlog = true;
@@ -356,7 +360,9 @@ final class BackupArchiver
                 $dumpRelative = 'database/dump.sql';
                 $dumpAbsolute = $payloadDir . '/' . $dumpRelative;
                 $this->filesystem->mkdir(dirname($dumpAbsolute), 0o700);
-                $report = $this->runDatabaseDump($dumpAbsolute, $options, $beat);
+                // 1.42+: statistics before the dump, to tell the tables written while it runs (SnapshotTableStats).
+                $statsBefore = $this->statsBeforeDump($options, $warnings);
+                $report      = $this->runDatabaseDump($dumpAbsolute, $options, $beat);
                 if ($report instanceof DumpReport) {
                     $meta['dump'] = $report->toManifest();
                     $warnings     = array_merge($warnings, $report->warnings);
@@ -380,6 +386,10 @@ final class BackupArchiver
             if ($hasDump && $options->recordTableStats && $this->statsCollector instanceof TableStatsCollector) {
                 try {
                     $meta['table_stats'] = self::expectedTableStats($this->statsCollector->collect(), $options->tableRuleValues());
+                    $snapshot            = $this->snapshotStats($statsBefore, $meta['table_stats'], $payloadDir . '/database/dump.sql', $options, $warnings);
+                    if ($snapshot !== null) {
+                        $meta[SnapshotTableStats::META_KEY] = $snapshot;
+                    }
                 } catch (DumpFailedException $e) {
                     // 1.40 (ZFF-v-I4): a table held by a long transaction or a DDL keeps the dump; only the
                     // statistics (needed by the drill) are dropped, with a warning. Any other failure still fails.
@@ -551,6 +561,9 @@ final class BackupArchiver
             }
             if (is_array($original['table_stats'] ?? null)) {
                 $meta['table_stats'] = $original['table_stats'];
+            }
+            if (is_array($original[SnapshotTableStats::META_KEY] ?? null)) {
+                $meta[SnapshotTableStats::META_KEY] = $original[SnapshotTableStats::META_KEY];
             }
             $meta = $this->importedChainMeta($original, $chainLink) + $meta;
 
@@ -866,6 +879,7 @@ final class BackupArchiver
 
     /**
      * Expected table statistics of a dump: structure-only tables hold no rows, skipped tables are not in the dump.
+     * 1.42+: also applied to the rows counted in the dump itself.
      *
      * @param array<string, array{rows: int, checksum: ?string}> $stats
      * @param array<string, string> $rules
@@ -883,6 +897,62 @@ final class BackupArchiver
         }
 
         return $stats;
+    }
+
+    /**
+     * 1.42+: the statistics before the dump (only when they are recorded). A table held past the lock wait only
+     * drops the snapshot statistics (the 1.41 `table_stats` are still read after the dump), with a warning.
+     *
+     * @param list<string> $warnings
+     *
+     * @return array<string, array{rows: int, checksum: ?string}>|null
+     */
+    private function statsBeforeDump(BackupOptions $options, array &$warnings): ?array
+    {
+        if (!$options->recordTableStats || !$this->statsCollector instanceof TableStatsCollector) {
+            return null;
+        }
+        try {
+            return self::expectedTableStats($this->statsCollector->collect(), $options->tableRuleValues());
+        } catch (DumpFailedException $e) {
+            if ($e->getCode() !== TableStatsCollector::LOCK_WAIT_TIMEOUT_CODE) {
+                throw $e;
+            }
+            $warnings[] = $e->getMessage() . ' (statistics before the dump: the drill compares this backup with statistics read after the dump, hot tables may differ).';
+
+            return null;
+        }
+    }
+
+    /**
+     * 1.42+: {@see SnapshotTableStats::build()} from the statistics before and after the dump and the rows counted in
+     * the dump file; null (with a warning when the dump could not be read) keeps the 1.41 comparison.
+     *
+     * @param array<string, array{rows: int, checksum: ?string}>|null $before
+     * @param array<string, array{rows: int, checksum: ?string}> $after
+     * @param list<string> $warnings
+     *
+     * @return array{version: int, rows: array<string, int>, unstable: list<string>}|null
+     */
+    private function snapshotStats(?array $before, array $after, string $dump, BackupOptions $options, array &$warnings): ?array
+    {
+        if ($before === null) {
+            return null;
+        }
+        $counted = DumpRowCounter::count($dump);
+        $rows    = null;
+        if ($counted !== null) {
+            $rows = [];
+            foreach (self::expectedTableStats(array_map(static fn (int $n): array => ['rows' => $n, 'checksum' => null], $counted), $options->tableRuleValues()) as $table => $stat) {
+                $rows[$table] = $stat['rows'];
+            }
+        }
+        $snapshot = SnapshotTableStats::build($before, $after, $rows);
+        if ($snapshot === null) {
+            $warnings[] = 'The dump could not be read as mysqldump output: the table statistics were read outside its snapshot, so tables written during the backup may differ in a restore drill (backup.drill.tolerate_tables).';
+        }
+
+        return $snapshot;
     }
 
     private function signed(BackupArtifact $artifact): BackupArtifact

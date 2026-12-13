@@ -731,6 +731,7 @@ final class SiteBackupExtension extends Extension implements PrependExtensionInt
             ->setArgument('$collector', new Reference('nowo_site_backup.drill.stats'))
             ->setArgument('$workDir', (string) $backup['work_dir'])
             ->setArgument('$liveImporter', new Reference(DumpImporter::class))
+            ->setArgument('$tolerateTables', array_values($backup['drill']['tolerate_tables']))
             ->setArgument('$restrictedAccount', (new Definition('bool'))
                 ->setFactory([DrillAccount::class, 'isRestricted'])
                 ->setArguments([$drillUrl, $url]));
