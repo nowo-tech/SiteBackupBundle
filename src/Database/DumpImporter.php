@@ -32,6 +32,7 @@ use function str_replace;
 use function str_starts_with;
 use function stripos;
 use function strlen;
+use function strspn;
 use function strtolower;
 use function trim;
 use function version_compare;
@@ -52,10 +53,10 @@ final class DumpImporter
 {
     /**
      * @param string $sedBinary @internal the `sed` of drill imports (tests)
-     * @param bool $drillSkipBinlog 1.42.1 (`backup.drill.skip_binlog`): the drill's sessions (create, import, drop of
-     *                              the drill schema) start with `SET SESSION sql_log_bin = 0` and drill imports keep
-     *                              the dump's `SQL_LOG_BIN` lines, so a drill adds nothing to the binary log / GTID
-     *                              stream. Needs `SESSION_VARIABLES_ADMIN` (MariaDB: `BINLOG ADMIN`)
+     * @param bool $drillSkipBinlog 1.43 (`backup.drill.skip_binlog`): the drill's sessions (create, import, drop of
+     *                              the drill schema) start with `SET SESSION sql_log_bin = 0`, so a drill adds
+     *                              nothing to the binary log / GTID stream. Needs `SESSION_VARIABLES_ADMIN`; refused
+     *                              on MariaDB servers (ZJJ-1)
      */
     public function __construct(
         private readonly ?string $databaseUrl,
@@ -83,21 +84,32 @@ final class DumpImporter
      * (ZJD-L5): lines starting with a versioned comment (`/*!50013 DEFINER=…`, `/*!50003 CREATE*/ /*!50017 DEFINER=…`)
      * or with `CREATE` / `ALTER` (`CREATE DEFINER=… PROCEDURE`). Row data is never rewritten: `INSERT` lines and the
      * one-tuple-per-line rows of mariadb-dump 11.x start with neither. Views, triggers, routines and events are then
-     * created by the drill account itself (no `SET_ANY_DEFINER` needed or wanted); `SET @@SESSION.SQL_LOG_BIN` lines
-     * are dropped (no `SESSION_VARIABLES_ADMIN`), unless `backup.drill.skip_binlog` keeps them (1.42.1,
-     * {@see self::DRILL_FILTER_KEEP_SQL_LOG_BIN}); 1.42.1: `SET @@GLOBAL.GTID_PURGED` / `SET GLOBAL gtid_slave_pos`
-     * statements are always dropped. A clause it does not strip still fails with ERROR 1227 on an account without
-     * those privileges, which is the safe outcome. The EO-M3 / EO-R1 scan ({@see self::assertSingleDatabaseDump()})
-     * checks the lines as filtered ({@see DrillDumpFilter::feed()}, the same patterns), so removing a clause cannot
-     * reveal a statement it did not see.
+     * created by the drill account itself (no `SET_ANY_DEFINER` needed or wanted). Outside routine bodies, the filter
+     * drops `SET … SQL_LOG_BIN` lines (no `SESSION_VARIABLES_ADMIN`) and, 1.43, `SET @@GLOBAL.GTID_PURGED`,
+     * `SET GLOBAL gtid_slave_pos` and `CHANGE MASTER|REPLICATION SOURCE TO` statements. A clause it does not strip
+     * still fails with ERROR 1227 on an account without those privileges, which is the safe outcome. The EO-M3 / EO-R1
+     * scan and, 1.43, the statement scan ({@see DrillStatementScanner}) of {@see self::assertSingleDatabaseDump()}
+     * check the lines as filtered ({@see DrillDumpFilter::feed()}, the same patterns), so removing a clause cannot
+     * reveal a statement they did not see.
      */
     public const DRILL_FILTER = DrillDumpFilter::SED_SCRIPT;
 
-    /** 1.42.1: the drill filter with `backup.drill.skip_binlog` (the dump's `SQL_LOG_BIN` lines kept). */
-    public const DRILL_FILTER_KEEP_SQL_LOG_BIN = DrillDumpFilter::SED_SCRIPT_KEEP_SQL_LOG_BIN;
-
-    /** 1.42.1: the first statement of every drill session with `backup.drill.skip_binlog`. */
+    /** 1.43: the first statement of every drill session with `backup.drill.skip_binlog`. */
     public const SKIP_BINLOG_INIT_COMMAND = '--init-command=SET SESSION sql_log_bin = 0';
+
+    /**
+     * 1.43 (ZJJ-2): drill imports start without `NO_BACKSLASH_ESCAPES` / `ANSI_QUOTES` (nor the combined modes that
+     * imply `ANSI_QUOTES`), so string literals are read as the statement scan reads them ({@see DrillStatementScanner});
+     * every other mode of the server is kept. The dump may then only set `sql_mode` to a string literal without them
+     * or back to a value saved from `@@sql_mode`.
+     */
+    public const DRILL_INIT_SQL_MODE = "SESSION sql_mode = TRIM(BOTH ',' FROM REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(CONCAT(',', @@SESSION.sql_mode, ','), ',NO_BACKSLASH_ESCAPES,', ','), ',ANSI_QUOTES,', ','), ',ANSI,', ','), ',ORACLE,', ','), ',MSSQL,', ','), ',DB2,', ','), ',POSTGRESQL,', ','), ',MAXDB,', ','))";
+
+    /** 1.43 (ZJJ-1): where the risks of `backup.drill.skip_binlog` are described. */
+    private const SKIP_BINLOG_DOCS = 'see docs/SECURITY.md#restore-drills-and-the-binary-log-backupdrillskip_binlog';
+
+    /** fgets() piece size of the scans (a longer line is read in pieces). */
+    private const SCAN_PIECE = 65536;
 
     /** Printed on stderr when the filter fails (ZJD-I5: /bin/sh may have no pipefail). */
     private const DRILL_FILTER_FAILED = 'nowo-site-backup: drill filter failed';
@@ -203,7 +215,10 @@ final class DumpImporter
 
         if ($schema !== null) {
             // EO-M3: a dump that switches database would write outside the target schema (the live one).
-            self::assertSingleDatabaseDump($file, $schema, $this->drillSkipBinlog);
+            self::assertSingleDatabaseDump($file, $schema);
+            if ($this->drillSkipBinlog) {
+                $this->assertSkipBinlogServer();
+            }
         }
 
         $lock = $this->operationLock?->acquire();
@@ -228,9 +243,7 @@ final class DumpImporter
         if ($schema !== null) {
             // EO-M3: the client itself skips statements for any other database (Oracle and MariaDB clients).
             $options[] = '--one-database';
-            if ($this->drillSkipBinlog) {
-                $options[] = self::SKIP_BINLOG_INIT_COMMAND;
-            }
+            $options[] = '--init-command=SET ' . ($this->drillSkipBinlog ? 'SESSION sql_log_bin = 0, ' : '') . self::DRILL_INIT_SQL_MODE;
         }
         $spec = MysqlDumpCommandFactory::clientFromDatabaseUrl((string) $this->databaseUrl, $this->skipSslVerifyServerCert, $this->clientBinary, $options, $schema);
 
@@ -238,7 +251,7 @@ final class DumpImporter
         $commandLine = $schema !== null
             // 1.42+ (ZJD-M2): drill imports go through the DEFINER / SQL_LOG_BIN / GTID filter (streamed, no copy on
             // disk). ZJD-I5: a missing or failing sed prints a marker (checked below) instead of a silently cut import.
-            ? '{ LC_ALL=C ' . escapeshellarg($this->sedBinary) . ' -E ' . escapeshellarg(DrillDumpFilter::sedScript($this->drillSkipBinlog)) . ' < ' . escapeshellarg($file)
+            ? '{ LC_ALL=C ' . escapeshellarg($this->sedBinary) . ' -E ' . escapeshellarg(self::DRILL_FILTER) . ' < ' . escapeshellarg($file)
                 . ' || echo ' . escapeshellarg(self::DRILL_FILTER_FAILED) . ' >&2; } | ' . $client
             : 'exec ' . $client . ' < ' . escapeshellarg($file);
         $process = Process::fromShellCommandline($commandLine, null, $spec['env']);
@@ -261,7 +274,7 @@ final class DumpImporter
             throw new DumpFailedException('SQL import: the drill filter (sed -E, must be on the PATH) failed: ' . self::safeError($process->getErrorOutput()));
         }
         if (!$process->isSuccessful()) {
-            throw new DumpFailedException('SQL import failed: ' . self::safeError($process->getErrorOutput()));
+            throw new DumpFailedException('SQL import failed: ' . $this->privilegeHint(self::safeError($process->getErrorOutput()), $schema !== null));
         }
     }
 
@@ -271,13 +284,13 @@ final class DumpImporter
      * EO-R1: with `$schema`, also refuses statements whose target is qualified with another database
      * (`INSERT INTO app.t …`), which `--one-database` does not stop. Best effort: names qualified inside a statement
      * body (views, triggers, routines, sub-queries) are not parsed, hence the restricted drill account.
-     * With `$schema`, the lines are checked as the drill filter passes them ({@see DrillDumpFilter}).
-     *
-     * @param bool $keepSqlLogBin 1.42.1: the drill filter keeps the `SQL_LOG_BIN` lines (`backup.drill.skip_binlog`)
+     * With `$schema` (drills), the lines are checked as the drill filter passes them ({@see DrillDumpFilter}) and,
+     * 1.43 (ZJJ-2), the statement scan ({@see DrillStatementScanner}) refuses binary log, GTID, replication and
+     * dynamic SQL statements anywhere, routine bodies and versioned comments included.
      *
      * @throws DumpFailedException
      */
-    public static function assertSingleDatabaseDump(string $file, ?string $schema = null, bool $keepSqlLogBin = false): void
+    public static function assertSingleDatabaseDump(string $file, ?string $schema = null): void
     {
         $handle = @fopen($file, 'r');
         if ($handle === false) {
@@ -285,14 +298,17 @@ final class DumpImporter
         }
 
         try {
-            $state       = DrillDumpFilter::start();
+            $filter      = DrillDumpFilter::start();
+            $statements  = DrillStatementScanner::start();
             $atLineStart = true;
             $lineNumber  = 0;
-            while (($piece = fgets($handle, 65536)) !== false) {
-                $filtered = $schema !== null ? DrillDumpFilter::feed($state, $piece, $atLineStart, $keepSqlLogBin) : null;
-                if ($atLineStart) {
-                    ++$lineNumber;
-                    $line = $filtered ?? $piece;
+            while (($piece = fgets($handle, self::SCAN_PIECE)) !== false) {
+                $lineNumber += $atLineStart ? 1 : 0;
+                $line = $atLineStart ? $piece : null;
+                if ($schema !== null) {
+                    $line = self::drillPiece($filter, $statements, $piece, $atLineStart, $lineNumber);
+                }
+                if ($line !== null) {
                     if (preg_match(self::DATABASE_SWITCH, $line) === 1) {
                         throw new DumpFailedException(sprintf('The dump selects or creates a database (line %d): refused for an import into another schema.', $lineNumber));
                     }
@@ -303,21 +319,70 @@ final class DumpImporter
                 }
                 $atLineStart = str_ends_with($piece, "\n");
             }
+            if ($schema !== null) {
+                self::refuseStatement(DrillStatementScanner::finish($statements), $lineNumber);
+            }
         } finally {
             fclose($handle);
         }
     }
 
     /**
-     * The start of one dump line, read on its own, as {@see self::DRILL_FILTER} passes it to the client ('' for a
-     * dropped line). The continuation lines of a multi-line GTID statement need the state of the lines before them:
-     * use {@see DrillDumpFilter} for a whole file.
+     * One piece of a drill dump: filtered like sed, then scanned for statements (1.43).
+     *
+     * @param array{inDelimiter: bool, inDrop: bool, inBlock: bool, startsDrop: bool, dropped: bool, delimiterEnd: bool, last: string} $filter
+     * @param array{mode: string, carry: string, k: string, v: string} $statements
+     *
+     * @throws DumpFailedException
+     *
+     * @return string|null the line start as the client receives it, null for a piece inside a line
      */
-    public static function drillFiltered(string $line, bool $keepSqlLogBin = false): string
+    private static function drillPiece(array &$filter, array &$statements, string $piece, bool $atLineStart, int $lineNumber): ?string
+    {
+        if ($atLineStart && strlen($piece) >= self::SCAN_PIECE - 1 && strspn($piece, DrillDumpFilter::SPACE) === strlen($piece)) {
+            // The filter and the scans read a line start in its first piece.
+            throw new DumpFailedException(sprintf('The dump has a line starting with more than 64 KiB of blanks (line %d): refused for a drill.', $lineNumber));
+        }
+        $line = DrillDumpFilter::feed($filter, $piece, $atLineStart);
+        if ($line !== null) {
+            self::refuseStatement(DrillStatementScanner::lineStart($line), $lineNumber);
+        }
+        $text = $line ?? ($filter['dropped'] ? '' : $piece);
+        if ($text !== '') {
+            self::refuseStatement(DrillStatementScanner::scan($statements, $text, str_ends_with($piece, "\n")), $lineNumber);
+        }
+
+        return $line;
+    }
+
+    /**
+     * @throws DumpFailedException
+     */
+    private static function refuseStatement(?string $found, int $lineNumber): void
+    {
+        if ($found !== null) {
+            throw new DumpFailedException(sprintf('The dump holds %s (line %d): refused for a drill, which never runs binary log, GTID, replication or dynamic SQL statements (see docs/SECURITY.md).', $found, $lineNumber));
+        }
+    }
+
+    /**
+     * The start of one dump line, read on its own, as {@see self::DRILL_FILTER} passes it to the client ('' for a
+     * dropped line). Multi-line statements and DELIMITER blocks need the state of the lines before them: use
+     * {@see DrillDumpFilter} for a whole file.
+     */
+    public static function drillFiltered(string $line): string
     {
         $state = DrillDumpFilter::start();
 
-        return (string) DrillDumpFilter::feed($state, $line, true, $keepSqlLogBin);
+        return (string) DrillDumpFilter::feed($state, $line, true);
+    }
+
+    /**
+     * 1.43: whether drill sessions run with `sql_log_bin = 0` (`backup.drill.skip_binlog`).
+     */
+    public function skipsBinlog(): bool
+    {
+        return $this->drillSkipBinlog;
     }
 
     /**
@@ -327,6 +392,9 @@ final class DumpImporter
      */
     public function createSchema(string $schema): void
     {
+        if ($this->drillSkipBinlog) {
+            $this->assertSkipBinlogServer();
+        }
         $this->execute(sprintf('CREATE DATABASE `%s`', $this->schemaName($schema)), $this->drillSkipBinlog);
     }
 
@@ -386,8 +454,47 @@ final class DumpImporter
                 $error .= ': the database named in the connection URL must already exist';
             }
 
-            throw new DumpFailedException('SQL statement failed: ' . $error);
+            throw new DumpFailedException('SQL statement failed: ' . $this->privilegeHint($error, $skipBinlog));
         }
+    }
+
+    /**
+     * 1.43 (ZJJ-1): `backup.drill.skip_binlog` is refused on MariaDB servers. There, `SET SESSION sql_log_bin` needs
+     * BINLOG ADMIN, which also lets a dump purge the binary logs and change their global settings.
+     *
+     * @throws DumpFailedException|InvalidArgumentException
+     */
+    private function assertSkipBinlogServer(): void
+    {
+        try {
+            $spec = MysqlDumpCommandFactory::clientFromDatabaseUrl((string) $this->databaseUrl, $this->skipSslVerifyServerCert, $this->clientBinary, ['--batch', '--skip-column-names', '--execute=SELECT VERSION()']);
+        } catch (InvalidArgumentException $e) {
+            throw new DumpFailedException('SQL import: ' . $e->getMessage(), 0, $e);
+        }
+        $process = new Process($spec['command'], null, $spec['env']);
+        try {
+            ProcessDeadline::run($process, min(30, $this->timeout()));
+        } catch (ProcessTimedOutException) {
+            throw new DumpFailedException('SELECT VERSION() timed out.');
+        }
+        if (!$process->isSuccessful()) {
+            throw new DumpFailedException('SQL statement failed: ' . self::safeError($process->getErrorOutput()));
+        }
+        if (stripos($process->getOutput(), 'mariadb') !== false) {
+            throw new InvalidArgumentException('backup.drill.skip_binlog is refused on MariaDB servers: it would need BINLOG ADMIN on the drill account, which lets a dump purge the binary logs and change their global settings. Drill without it, on a server without binary logging, or on a replica (' . self::SKIP_BINLOG_DOCS . ').');
+        }
+    }
+
+    /**
+     * 1.43 (ZJJ-7): ERROR 1227 (access denied) of a drill session with `backup.drill.skip_binlog` names the grant.
+     */
+    private function privilegeHint(string $error, bool $drillSession): string
+    {
+        if ($drillSession && $this->drillSkipBinlog && str_starts_with($error, 'ERROR 1227 ')) {
+            return $error . ': with backup.drill.skip_binlog the drill account needs SESSION_VARIABLES_ADMIN (' . self::SKIP_BINLOG_DOCS . ')';
+        }
+
+        return $error;
     }
 
     /**

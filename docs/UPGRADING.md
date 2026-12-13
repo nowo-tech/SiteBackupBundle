@@ -3,7 +3,7 @@
 ## Table of contents
 
 - [Unreleased](#unreleased)
-- [To 1.42.1](#to-1421)
+- [To 1.43.0](#to-1430)
 - [To 1.42.0](#to-1420)
 - [To 1.41.1](#to-1411)
 - [To 1.41.0](#to-1410)
@@ -147,7 +147,7 @@
 
 ## Unreleased
 
-## To 1.42.1
+## To 1.43.0
 
 From **1.42.0**:
 
@@ -159,16 +159,20 @@ No breaking change.
 
 - **Hosts that drill with binary logging on** (binlog incrementals, replicas, GTIDs): 1.42.0 dropped the dump's
   `SET @@SESSION.SQL_LOG_BIN= 0;`, so the whole drill (import and drop of the drill schema) was written to the binary
-  log / GTID stream. Set `backup.drill.skip_binlog: true` and grant the drill account `SESSION_VARIABLES_ADMIN`
-  (MariaDB: `BINLOG ADMIN`): every drill session then runs with `sql_log_bin = 0` and the dump's lines are kept.
-  Without the grant the drill fails with `ERROR 1227`. It does not replace `log_bin_trust_function_creators` for
-  triggers and stored functions.
-- **`SET @@GLOBAL.GTID_PURGED` / `SET GLOBAL gtid_slave_pos` are always dropped from drill imports**, including a GTID
-  set over several lines. A drill of a `--set-gtid-purged=ON|AUTO` dump no longer needs `SYSTEM_VARIABLES_ADMIN` and
-  never changes the server's GTID state. Restores are unchanged.
-- **`SQL_LOG_BIN` lines are matched in every spelling and case** (`set sql_log_bin = 0`, `SET SESSION sql_log_bin`):
-  1.42.0 dropped only `SET @@[SESSION.]SQL_LOG_BIN` in upper case, so a lower-case line reached the server (and failed
-  with `ERROR 1227` on an account without the privilege).
+  log / GTID stream. On MySQL, `backup.drill.skip_binlog: true` with `SESSION_VARIABLES_ADMIN` on the drill account
+  runs every drill session with `sql_log_bin = 0`. Without the grant the drill fails with `ERROR 1227`. Read
+  [SECURITY.md](SECURITY.md#restore-drills-and-the-binary-log-backupdrillskip_binlog) first: the grant is wide, imported
+  archives and MariaDB servers are refused with the option. It does not replace `log_bin_trust_function_creators`
+  for triggers and stored functions.
+- **Drill imports drop more lines** (outside routine bodies): `SQL_LOG_BIN` lines in every spelling and case,
+  mysqldump's `SET @MYSQLDUMP_TEMP_LOG_BIN`, `SET @@GLOBAL.GTID_PURGED` (also over several lines),
+  `SET GLOBAL gtid_slave_pos` and `CHANGE MASTER|REPLICATION SOURCE TO`. A drill of a `--set-gtid-purged=ON|AUTO` or
+  `--master-data=1` dump no longer needs `SYSTEM_VARIABLES_ADMIN` or a replication privilege. Restores are unchanged.
+- **Drill imports are refused when the dump holds a binary log, GTID, replication or dynamic SQL statement**
+  (`GTID_NEXT`, `PREPARE` / `EXECUTE`, `SET GLOBAL`, `PURGE BINARY LOGS`, …), routine bodies included. Dumps of
+  mysqldump and mariadb-dump never hold them; a database whose routines use dynamic SQL cannot be drilled any more
+  (restores are unchanged).
+
 ## To 1.42.0
 
 From **1.41.x**:

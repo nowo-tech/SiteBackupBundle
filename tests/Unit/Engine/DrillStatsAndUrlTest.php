@@ -124,6 +124,25 @@ final class DrillStatsAndUrlTest extends TestCase
         $drill->run($imported, 'drill_x');
     }
 
+    public function testSkipBinlogRefusesImportedArchives(): void
+    {
+        // 1.43 (ZJJ-2): SESSION_VARIABLES_ADMIN widens what a foreign dump could do; own archives are drilled.
+        $archiver = new BackupArchiver($this->root . '/project', $this->root . '/storage', [], [], null, 60);
+        $live     = new DumpImporter(self::LIVE);
+        $drill    = new RestoreDrill(
+            $archiver,
+            DrillAccount::importer(self::DRILL, self::LIVE, $live, 'mysql', false, 60, null, true),
+            DrillAccount::collector(self::DRILL, self::LIVE, new TableStatsCollector(self::LIVE), 'mysql', false, 60),
+            liveImporter: $live,
+            restrictedAccount: DrillAccount::isRestricted(self::DRILL, self::LIVE),
+        );
+        $imported = new BackupArtifact('b1', 'b1.tar.gz', $this->root . '/b1.tar.gz', new DateTimeImmutable(), 1, 'x', meta: ['imported_from' => 'elsewhere', 'table_stats' => ['t' => ['rows' => 1]]]);
+
+        $this->expectException(InvalidArgumentException::class);
+        $this->expectExceptionMessage('backup.drill.skip_binlog is refused for imported archives');
+        $drill->run($imported, 'drill_x');
+    }
+
     public function testDrillWithoutStatsNamesTheFlagAndThePlanSetting(): void
     {
         $archiver = new BackupArchiver($this->root . '/project', $this->root . '/storage', [], [], null, 60);

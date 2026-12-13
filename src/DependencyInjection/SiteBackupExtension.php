@@ -671,7 +671,7 @@ final class SiteBackupExtension extends Extension implements PrependExtensionInt
             ->setArgument('$timeoutSeconds', $timeout)
             ->setArgument('$operationLock', new Reference(BackupOperationLock::class))
             ->setArgument('$settings', $this->settingsReference())
-            // 1.42.1: only the drill methods (drill schema create / import / drop) read it.
+            // 1.43: only the drill methods (drill schema create / import / drop) read it.
             ->setArgument('$drillSkipBinlog', (bool) $backup['drill']['skip_binlog']);
 
         if ($database['dumper'] === 'builtin') {

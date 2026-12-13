@@ -14,6 +14,7 @@
 - [Logging](#logging)
 - [Dependency and updates](#dependency-and-updates)
 - [Firewall / `access_control` (host app)](#firewall--access_control-host-app)
+- [Restore drills and the binary log (`backup.drill.skip_binlog`)](#restore-drills-and-the-binary-log-backupdrillskip_binlog)
 - [Release security checklist (12.4.1)](#release-security-checklist-1241)
 
 ## Scope
@@ -227,6 +228,59 @@ security:
 - `/_setup` — setup wizard routes. Restrict similarly; prefer disabling or blocking after setup completes. See [INSTALLATION.md](INSTALLATION.md) and [SETUP-WIZARD.md](SETUP-WIZARD.md).
 
 Progress JSON used by the restore loading UI may need to stay reachable during an active restore — do not open the full panel anonymously for that reason.
+
+## Restore drills and the binary log (`backup.drill.skip_binlog`)
+
+Restore drills import an archive into a throwaway schema with a restricted account (`backup.drill.database_url`,
+`ALL` on the drill prefix only; see [USAGE.md](USAGE.md#restore-drill-129)). On a server with binary logging on,
+everything a drill does is written to the binary log and, with GTIDs on, to the GTID stream. `backup.drill.skip_binlog`
+(1.43, env-only, default `false`) starts every drill session (create, import and drop of the drill schema) with
+`SET SESSION sql_log_bin = 0`, so drills stay out of binlog incrementals and replicas.
+
+**The grant.** It needs `SESSION_VARIABLES_ADMIN` on the drill account (MySQL 8.0+). That privilege is global: it lets
+the account set **every** restricted session variable, not only `sql_log_bin`. A dump drilled with it could:
+
+- set `gtid_next` and commit under a GTID of its choice: an **errant GTID** on the production server, which breaks
+  GTID auto-positioning of replicas and fail-overs (`gtid_next` and `sql_log_bin` are session variables: the
+  statements a drill runs are the only ones affected, but the GTIDs they leave in `gtid_executed` are global);
+- set the session `binlog_format`, `sql_log_bin` and other restricted session variables, also through dynamic SQL
+  (`PREPARE` / `EXECUTE` of a string built at run time).
+
+It does **not** allow `SET GLOBAL`, `SET PERSIST`, `PURGE BINARY LOGS`, `RESET MASTER` or `CHANGE REPLICATION SOURCE`
+(those need `SYSTEM_VARIABLES_ADMIN`, `BINLOG_ADMIN`, `REPLICATION_SLAVE_ADMIN` or `SUPER`, which the drill account must
+never have).
+
+**The statement scan (always on, 1.43).** Before anything is imported, every drill import is refused when the
+statements the client would receive hold `GTID_NEXT`, `binlog_format`, `SQL_LOG_BIN`, `PREPARE` / `EXECUTE` /
+`DEALLOCATE`, `GLOBAL`, `PERSIST`, `PURGE`, `BINLOG`, `RESET MASTER|BINARY|REPLICA|SLAVE`,
+`CHANGE MASTER|REPLICATION`, `START|STOP SLAVE|REPLICA|GROUP_REPLICATION`, a `sql_mode` change other than the forms
+dumps write, a client command (`\d`, `\.`, …) or an unusual `DELIMITER`. It reads the dump as a small SQL lexer: row
+data and comments never match, versioned comments (`/*!80000 … */`, `/*M!100000 … */`) and routine, trigger and event
+bodies (inside `DELIMITER ;;` blocks) do. Drill imports run without `NO_BACKSLASH_ESCAPES` / `ANSI_QUOTES`
+(`DumpImporter::DRILL_INIT_SQL_MODE`), so the server reads string literals as the scan does. mysqldump and
+mariadb-dump never write these statements outside the lines drills drop (`SQL_LOG_BIN`, `GTID_PURGED`,
+`gtid_slave_pos`, `CHANGE MASTER|REPLICATION SOURCE TO`), so a dump of your own database is never refused, unless its
+routines use dynamic SQL or set those variables. The scan is best effort, like the EO-M3 / EO-R1 database scan: the
+drill account's grants stay the real limit.
+
+**Recommendations.**
+
+- Enable `skip_binlog` only to drill **your own archives** (taken by this bundle on this host). **Imported archives**
+  (`imported_from`, uploaded or copied in) are refused with `skip_binlog`: drill them without it.
+- Archives drilled from remote storage cannot be told apart from your own unless they are signed: sign your archives,
+  keep the remote storage write-only for other parties, or leave `skip_binlog` off.
+- Grant `SESSION_VARIABLES_ADMIN` only to the dedicated drill account, never to the live or the restore account, and
+  never grant it `SUPER`, `SYSTEM_VARIABLES_ADMIN`, `BINLOG_ADMIN` or `REPLICATION_SLAVE_ADMIN`.
+- If you can, drill on a replica or a server without binary logging instead: then `skip_binlog` is not needed.
+
+**MariaDB is refused.** On MariaDB, `SET SESSION sql_log_bin` needs `BINLOG ADMIN` (or `SUPER`), which also lets the
+account run `PURGE BINARY LOGS` and change global binary-log settings (`binlog_format`, `binlog_expire_logs_seconds`).
+The bundle never asks for it: with `skip_binlog`, a drill on a MariaDB server is refused before it creates or imports
+anything (the server version is read first). Do not grant `BINLOG ADMIN` to a drill account. Drill MariaDB without
+`skip_binlog`, on a replica or on a server without binary logging.
+
+**Without `skip_binlog`** the drill account needs no global privilege at all: the dump's `SQL_LOG_BIN` lines are
+dropped, and the statement scan still refuses the statements above.
 
 ## Release security checklist (12.4.1)
 

@@ -227,7 +227,7 @@ jobs:
 
   # REQ-SEC-004 EN-M1: the importer against the REAL Oracle mysql 8.4 and MariaDB 11.8 client binaries.
   # 1.42+: also the drill's snapshot statistics with concurrent writes (MySQL 8.4 + mysqldump, MariaDB 11.8 + mariadb-dump).
-  # 1.42.1: drills kept out of the binary log on MySQL 8.4 with GTIDs on (backup.drill.skip_binlog).
+  # 1.43: drills kept out of the binary log on MySQL 8.4 with GTIDs on (backup.drill.skip_binlog).
   real-mysql-clients:
     name: Real MySQL clients (EN-M1)
     runs-on: ubuntu-latest
@@ -258,7 +258,7 @@ jobs:
           docker run -d --name sbb-mysql -p 127.0.0.1:3306:3306 -e MYSQL_ROOT_PASSWORD="$PW" -e MYSQL_DATABASE=beacon mysql:8.4 --mysql-native-password=ON --log-bin-trust-function-creators=ON
           for i in $(seq 1 60); do docker exec -e MYSQL_PWD="$PW" sbb-mysql mysql -uroot -e "SELECT 1" >/dev/null 2>&1 && break; sleep 2; done
           docker exec -e MYSQL_PWD="$PW" sbb-mysql mysql -uroot -e "CREATE USER 'app'@'%' IDENTIFIED WITH mysql_native_password BY '$PW'; GRANT ALL ON beacon.* TO 'app'@'%'; CREATE DATABASE beacon_drill; GRANT ALL ON beacon_drill.* TO 'app'@'%'; GRANT ALL ON \`beacon\\_rdrill%\`.* TO 'app'@'%';"
-          # 1.42.1: binary logging and GTIDs on (Beacon production); a drill account with SESSION_VARIABLES_ADMIN
+          # 1.43: binary logging and GTIDs on (Beacon production); a drill account with SESSION_VARIABLES_ADMIN
           # (backup.drill.skip_binlog) and one without it.
           docker run -d --name sbb-mysql-gtid -p 127.0.0.1:3308:3306 -e MYSQL_ROOT_PASSWORD="$PW" -e MYSQL_DATABASE=beacon_rdrill_home mysql:8.4 --mysql-native-password=ON --gtid-mode=ON --enforce-gtid-consistency=ON --log-bin-trust-function-creators=ON
           # Over TCP: the entrypoint's init server is socket-only, the real one listens once init is done.

@@ -93,24 +93,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- **`backup.drill.skip_binlog`** (env-only bool, default `false`; Beacon/DEVOPS): keeps restore drills out of the
-  binary log / GTID stream. Every drill session (create, import and drop of the drill schema) starts with
-  `SET SESSION sql_log_bin = 0` (the client's `--init-command`), and drill imports keep the dump's `SQL_LOG_BIN` lines
-  (`DumpImporter::DRILL_FILTER_KEEP_SQL_LOG_BIN`); `DEFINER=` stripping and the EO-M3 / EO-R1 scan are unchanged. The
-  drill account needs `SESSION_VARIABLES_ADMIN` (MariaDB: `BINLOG ADMIN`), else `ERROR 1227`. Not a replacement for
-  `log_bin_trust_function_creators` (triggers and stored functions, `ERROR 1419`). `Database\DrillDumpFilter` holds
-  the sed script and its PHP twin.
+- **`backup.drill.skip_binlog`** (env-only bool, default `false`; Beacon/DEVOPS): keeps restore drills of your own
+  archives out of the binary log / GTID stream. Every drill session (create, import and drop of the drill schema)
+  starts with `SET SESSION sql_log_bin = 0` (the client's `--init-command`). The drill account needs
+  `SESSION_VARIABLES_ADMIN` (MySQL), else `ERROR 1227` (the error names the grant). Refused for imported archives
+  and on MariaDB servers, where it would need `BINLOG ADMIN` (audit ZJJ-1). Not a replacement for
+  `log_bin_trust_function_creators` (triggers and stored functions, `ERROR 1419`). See the new section of
+  `docs/SECURITY.md` for the risks of the grant. `Database\DrillDumpFilter` holds the sed script and its PHP twin.
+- **Statement scan of drill imports** (`Database\DrillStatementScanner`, always on, audit ZJJ-2): a drill import is
+  refused before anything is imported when the dump holds `GTID_NEXT`, `binlog_format`, `SQL_LOG_BIN`, dynamic SQL
+  (`PREPARE` / `EXECUTE` / `DEALLOCATE`), `SET GLOBAL` / `@@GLOBAL.`, `PERSIST`, `PURGE`, `BINLOG`, `RESET MASTER`,
+  `CHANGE MASTER|REPLICATION`, `START|STOP SLAVE|REPLICA`, a `sql_mode` change other than the forms dumps write or a
+  client command, including inside versioned comments and routine bodies; row data and comments never match. Drill
+  imports start without `NO_BACKSLASH_ESCAPES` / `ANSI_QUOTES` (`DumpImporter::DRILL_INIT_SQL_MODE`).
 
 ### Fixed
 
 - **Drills on binlog-ON servers were written to the binary log (1.42.0 regression).** 1.42.0 dropped the dump's
   `SET @@SESSION.SQL_LOG_BIN= 0;`, so a drill (about 439 tables on Beacon production) and the drop of its schema went
   into the binary log / GTID stream that binlog incrementals keep. Hosts opt back out with `backup.drill.skip_binlog`.
-- **Drill imports always drop `SET @@GLOBAL.GTID_PURGED` and `SET GLOBAL gtid_slave_pos`**, including the
-  `/*!80000 '+'*/` form and a GTID set over several lines (dropped up to the line ending with `;`, by sed and by the
-  scan alike): a drill never changes the server's global GTID state.
+- **Drill imports drop `SET @@GLOBAL.GTID_PURGED`, `SET GLOBAL gtid_slave_pos` and, audit ZJJ-3, `CHANGE MASTER TO` /
+  `CHANGE REPLICATION SOURCE TO`**, including the `/*!80000 '+'*/` form and a GTID set over several lines (dropped up
+  to the line ending with `;`, by sed and by the scan alike).
 - **`SQL_LOG_BIN` lines are matched case-insensitively and in every spelling** (`SET SQL_LOG_BIN`, `SET SESSION|LOCAL
-  sql_log_bin`, `SET @@LOCAL.…`), dropped or kept consistently by sed and by the scan.
+  sql_log_bin`, `SET @@LOCAL.…`, mysqldump's `SET @MYSQLDUMP_TEMP_LOG_BIN`) and always dropped (ZJJ-4).
+- **Routine, trigger and event bodies are kept byte for byte** (audit ZJJ-5): the drill filter drops no line inside
+  `DELIMITER ;;` … `DELIMITER ;` blocks (only `DEFINER=` clauses are removed there, as before).
 
 ## [1.42.0] - 2026-12-13
 

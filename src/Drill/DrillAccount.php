@@ -21,7 +21,7 @@ use Nowo\SiteBackupBundle\Settings\SiteBackupConfigProviderInterface;
 final class DrillAccount
 {
     /**
-     * @param bool $skipBinlog 1.42.1: `backup.drill.skip_binlog` ({@see DumpImporter::__construct()}); the live
+     * @param bool $skipBinlog 1.43: `backup.drill.skip_binlog` ({@see DumpImporter::__construct()}); the live
      *                         importer, used when the drill has no account of its own, carries it already
      */
     public static function importer(mixed $drillUrl, mixed $liveUrl, DumpImporter $live, string $clientBinary, bool $skipSslVerifyServerCert, int $timeoutSeconds, ?SiteBackupConfigProviderInterface $settings = null, bool $skipBinlog = false): DumpImporter
