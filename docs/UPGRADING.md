@@ -173,9 +173,10 @@ No breaking change. Restore drills of busy databases (Beacon/DEVOPS, first produ
   streamed `sed -E` filter; `sed` must be on the PATH), so the drill account needs only `ALL` on
   `` `nowo\_backup\_drill%`.* ``. Do **not** grant it `SET_ANY_DEFINER` (it would let a hostile dump create objects
   that run as another user on the live schemas); revoke it if you added it after the first drill. The drill DSN must
-  name a permanent home database, never the drill schema (`ERROR 1049`, then "cannot be created"). On MySQL with
-  binary logging, dumps with triggers or stored functions need `log_bin_trust_function_creators = ON` on the server
-  (`ERROR 1419` otherwise).
+  name a permanent home database, never the drill schema (`ERROR 1049`, then "cannot be created"). With binary
+  logging on (MySQL or MariaDB), dumps with triggers or stored functions need `log_bin_trust_function_creators = ON`
+  (`ERROR 1419` otherwise): a server-wide host choice that loosens binlog safety for every account; drilling on a
+  replica or a server without binary logging avoids it.
 - `--json` errors (exit 2) now print `{"error": "…"}` on stdout and the message on stderr. Tolerated patterns made of
   wildcards only (`*`) are refused, and a table missing from the restore is never tolerated.
 - PHP API, all optional and additive: `RestoreDrill::run()` / `drillDump()` / `importAndCompare()` take more optional

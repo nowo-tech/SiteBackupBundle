@@ -26,6 +26,7 @@ use function is_readable;
 use function min;
 use function preg_match;
 use function sprintf;
+use function str_contains;
 use function str_ends_with;
 use function str_replace;
 use function str_starts_with;
@@ -49,6 +50,9 @@ use function version_compare;
  */
 final class DumpImporter
 {
+    /**
+     * @param string $sedBinary @internal the `sed` of drill imports (tests)
+     */
     public function __construct(
         private readonly ?string $databaseUrl,
         private readonly string $clientBinary = 'mysql',
@@ -56,6 +60,7 @@ final class DumpImporter
         private readonly int $timeoutSeconds = 600,
         private readonly ?BackupOperationLock $operationLock = null,
         private readonly ?SiteBackupConfigProviderInterface $settings = null,
+        private readonly string $sedBinary = 'sed',
     ) {
     }
 
@@ -68,21 +73,27 @@ final class DumpImporter
     private const DATABASE_SWITCH = '#^\s*(?:/\*!\d*\s*)?(?:USE\b|\\\\u\b|\\\\r\b|CONNECT\b|(?:CREATE|DROP|ALTER)\s+(?:DATABASE|SCHEMA)\b|-- Current Database:)#i';
 
     /**
-     * 1.42+ (ZJD-M2): drill imports stream the dump through `LC_ALL=C sed -E` with {@see self::DRILL_FILTER}. Outside
-     * `INSERT` / `REPLACE` lines (row data stays untouched), `DEFINER=<user>@<host>` clauses are removed, so views,
-     * triggers, routines and events are created by the drill account itself (no `SET_ANY_DEFINER` needed or wanted);
-     * `SET @@SESSION.SQL_LOG_BIN` lines are dropped (no `SESSION_VARIABLES_ADMIN`). A clause it does not recognise
-     * still fails with ERROR 1227 on an account without those privileges, which is the safe outcome. The EO-M3 / EO-R1
-     * scan ({@see self::assertSingleDatabaseDump()}) checks the lines as filtered, so removing a clause cannot reveal
-     * a statement it did not see. The parts are POSIX ERE that PCRE reads the same way (byte-wise, `LC_ALL=C`).
+     * 1.42+ (ZJD-M2): drill imports stream the dump through `LC_ALL=C sed -E` with {@see self::DRILL_FILTER}.
+     * `DEFINER=<user>@<host>` clauses are removed only on the lines where dumps write them (ZJD-L5): lines starting
+     * with a versioned comment (`/*!50013 DEFINER=…`, `/*!50003 CREATE*/ /*!50017 DEFINER=…`) or with `CREATE` /
+     * `ALTER` (`CREATE DEFINER=… PROCEDURE`). Row data is never rewritten: `INSERT` lines and the one-tuple-per-line
+     * rows of mariadb-dump 11.x start with neither. Views, triggers, routines and events are then created by the drill
+     * account itself (no `SET_ANY_DEFINER` needed or wanted); `SET @@SESSION.SQL_LOG_BIN` lines are dropped (no
+     * `SESSION_VARIABLES_ADMIN`). A clause it does not strip still fails with ERROR 1227 on an account without those
+     * privileges, which is the safe outcome. The EO-M3 / EO-R1 scan ({@see self::assertSingleDatabaseDump()}) checks
+     * the lines as filtered ({@see self::drillFiltered()}, the same patterns), so removing a clause cannot reveal a
+     * statement it did not see. The parts are POSIX ERE that PCRE reads the same way (byte-wise, `LC_ALL=C`).
      */
-    private const DRILL_DROP_LINE = '^[[:space:]]*SET[[:space:]]+@@(SESSION\.)?SQL_LOG_BIN[[:space:]]*=';
+    private const DRILL_DROP_LINE = '^[[:space:]]*SET[[:space:]]+@@(SESSION\\.)?SQL_LOG_BIN[[:space:]]*=';
 
-    private const DRILL_ROW_LINE = '^[[:space:]]*(INSERT|REPLACE)[[:space:]]';
+    private const DRILL_DEFINER_LINE = '^[[:space:]]*(\\/\\*!|CREATE[[:space:]]|ALTER[[:space:]])';
 
     private const DRILL_DEFINER = "DEFINER[[:space:]]*=[[:space:]]*(`([^`]|``)*`|'([^']|'')*'|[A-Za-z0-9_.%$-]+)[[:space:]]*@[[:space:]]*(`([^`]|``)*`|'([^']|'')*'|[A-Za-z0-9_.%$:-]+)";
 
-    public const DRILL_FILTER = '/' . self::DRILL_DROP_LINE . '/d;/' . self::DRILL_ROW_LINE . '/!s/' . self::DRILL_DEFINER . '//g';
+    /** Printed on stderr when the filter fails (ZJD-I5: /bin/sh may have no pipefail). */
+    private const DRILL_FILTER_FAILED = 'nowo-site-backup: drill filter failed';
+
+    public const DRILL_FILTER = '/' . self::DRILL_DROP_LINE . '/d;/' . self::DRILL_DEFINER_LINE . '/s/' . self::DRILL_DEFINER . '//g';
 
     /** Minimum MariaDB client per major.minor for `--sandbox`; later lines all have it. */
     private const MARIADB_SANDBOX = ['10.5' => '10.5.25', '10.6' => '10.6.18', '10.11' => '10.11.8', '11.0' => '11.0.6', '11.1' => '11.1.5', '11.2' => '11.2.4', '11.3' => '11.3.2', '11.4' => '11.4.2'];
@@ -216,7 +227,9 @@ final class DumpImporter
         $client      = implode(' ', array_map(escapeshellarg(...), $spec['command']));
         $commandLine = $schema !== null
             // 1.42+ (ZJD-M2): drill imports go through the DEFINER / SQL_LOG_BIN filter (streamed, no copy on disk).
-            ? 'LC_ALL=C sed -E ' . escapeshellarg(self::DRILL_FILTER) . ' < ' . escapeshellarg($file) . ' | exec ' . $client
+            // ZJD-I5: a missing or failing sed prints a marker (checked below) instead of a silently cut import.
+            ? '{ LC_ALL=C ' . escapeshellarg($this->sedBinary) . ' -E ' . escapeshellarg(self::DRILL_FILTER) . ' < ' . escapeshellarg($file)
+                . ' || echo ' . escapeshellarg(self::DRILL_FILTER_FAILED) . ' >&2; } | ' . $client
             : 'exec ' . $client . ' < ' . escapeshellarg($file);
         $process = Process::fromShellCommandline($commandLine, null, $spec['env']);
 
@@ -233,6 +246,9 @@ final class DumpImporter
             });
         } catch (ProcessTimedOutException) {
             throw new DumpFailedException(sprintf('SQL import timed out after %d seconds (process_timeout).', $this->timeout()));
+        }
+        if (str_contains($process->getErrorOutput(), self::DRILL_FILTER_FAILED)) {
+            throw new DumpFailedException('SQL import: the drill filter (sed -E, must be on the PATH) failed: ' . self::safeError($process->getErrorOutput()));
         }
         if (!$process->isSuccessful()) {
             throw new DumpFailedException('SQL import failed: ' . self::safeError($process->getErrorOutput()));
@@ -285,7 +301,7 @@ final class DumpImporter
         if (preg_match('/' . self::DRILL_DROP_LINE . '/', $line) === 1) {
             return '';
         }
-        if (preg_match('/' . self::DRILL_ROW_LINE . '/', $line) === 1) {
+        if (preg_match('/' . self::DRILL_DEFINER_LINE . '/', $line) !== 1) {
             return $line;
         }
 

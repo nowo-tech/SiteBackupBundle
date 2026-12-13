@@ -379,12 +379,19 @@ drops the schema. Exit 0 when the drill passes, 1 when tables differ, 2 on error
     of yours still needs it for another statement, and know that it lets the account keep its writes out of the
     binary log.
 
-  On MySQL with binary logging on, a dump with triggers or stored functions also needs the server setting
-  `log_bin_trust_function_creators = ON` for an account without `SUPER` (else `ERROR 1419`); that is a server
-  setting, not a privilege of the drill account, and MariaDB with binary logging off does not need it.
+  **Triggers and stored functions with binary logging on (host choice).** On MySQL and on MariaDB with binary
+  logging on, an account without `SUPER` cannot create triggers or stored functions (`ERROR 1419`) unless the server
+  has `log_bin_trust_function_creators = ON`. That setting is server-wide: it loosens the binary-log and replication
+  safety checks for every account on that server, not only the drill account, so it is the host's decision. The
+  alternative is to run drills on a server without binary logging, or on a replica (or a dedicated drill server)
+  where that setting does not matter. The bundle never changes it.
 
-  Row data (`INSERT` / `REPLACE` lines) is never rewritten. A clause the filter does not recognise still fails with
-  `ERROR 1227`, which is the safe outcome; `sed` must be on the PATH of the PHP process (it is on every common image).
+  The `DEFINER=` clauses are removed only on the lines where dumps write them: lines starting with a versioned
+  comment (`/*!50013 DEFINER=…`, `/*!50003 CREATE*/ /*!50017 DEFINER=…`) or with `CREATE` / `ALTER`. Row data is never
+  rewritten, neither `INSERT` lines nor the one-tuple-per-line rows of mariadb-dump 11.x. A clause the filter does
+  not strip still fails with `ERROR 1227`, which is the safe outcome. `sed` must be on the PATH of the PHP process (it
+  is on every common image); a missing or failing `sed` fails the drill with "the drill filter (sed -E, must be on
+  the PATH) failed".
 
 #### Statistics of the dump snapshot (1.42+)
 

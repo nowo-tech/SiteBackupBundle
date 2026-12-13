@@ -192,6 +192,11 @@ final class DrillSnapshotStatsTest extends TestCase
             /*!50013 DEFINER = 'root' @ '%' SQL SECURITY DEFINER */
             CREATE DEFINER=root@10.0.0.1 PROCEDURE `p`() SELECT 1;
             /*!50106 CREATE*/ /*!50117 DEFINER=`ro``ot`@`::1`*/ /*!50106 EVENT `e` ON SCHEDULE EVERY 1 DAY DO SELECT 1 */;
+            ALTER DEFINER=`root`@`%` VIEW `v` AS SELECT 1;
+            INSERT INTO `t` VALUES
+            (3,'DEFINER=u@h'),
+            (4,'CREATE DEFINER=u@h'),
+              (5,' DEFINER = `x`@`y` ');
             SQL;
         $expected = <<<'SQL'
             /*!40101 SET NAMES utf8mb4 */;
@@ -203,6 +208,11 @@ final class DrillSnapshotStatsTest extends TestCase
             /*!50013  SQL SECURITY DEFINER */
             CREATE  PROCEDURE `p`() SELECT 1;
             /*!50106 CREATE*/ /*!50117 */ /*!50106 EVENT `e` ON SCHEDULE EVERY 1 DAY DO SELECT 1 */;
+            ALTER  VIEW `v` AS SELECT 1;
+            INSERT INTO `t` VALUES
+            (3,'DEFINER=u@h'),
+            (4,'CREATE DEFINER=u@h'),
+              (5,' DEFINER = `x`@`y` ');
 
             SQL;
         file_put_contents($this->root . '/hostile.sql', $dump . "\n");
@@ -225,8 +235,18 @@ final class DrillSnapshotStatsTest extends TestCase
         $importer->importInto($this->root . '/hostile.sql', null);
         self::assertSame($dump . "\n", (string) file_get_contents($this->root . '/stdin'), 'a restore is never rewritten');
 
+        // ZJD-I5: a missing or failing sed is reported as such (no pipefail in /bin/sh), even when the client succeeds.
+        foreach (['/nonexistent/sed', EngineFixtures::client($this->root . '/bin', 'sed-fails', 'cat >/dev/null; exit 4')] as $sedBinary) {
+            try {
+                (new DumpImporter('mysql://app:pw@db/app', $client, sedBinary: $sedBinary))->importInto($this->root . '/hostile.sql', 'drill_1');
+                self::fail('Expected DumpFailedException');
+            } catch (DumpFailedException $e) {
+                self::assertStringContainsString('the drill filter (sed -E, must be on the PATH) failed', $e->getMessage());
+            }
+        }
+
         // Removing a clause cannot reveal a statement the scan did not see.
-        foreach (["/*!50017 DEFINER=`a`@`b` DROP TABLE app.users */;\n", "DEFINER=a@b USE app;\n", "CREATE DEFINER=a@b DATABASE x;\n"] as $sql) {
+        foreach (["/*!50017 DEFINER=`a`@`b` DROP TABLE app.users */;\n", "ALTER DEFINER=a@b DATABASE x;\n", "CREATE DEFINER=a@b DATABASE x;\n"] as $sql) {
             file_put_contents($this->root . '/bypass.sql', $sql);
             try {
                 DumpImporter::assertSingleDatabaseDump($this->root . '/bypass.sql', 'drill_1');

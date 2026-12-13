@@ -111,8 +111,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `Drill\DrillProgressInterface` passed as `$tick` gives the same phases to PHP callers. `TableStatsCollector::tableCount()`.
 
 - **Drill imports strip `DEFINER=` clauses and `SET @@SESSION.SQL_LOG_BIN` lines** (`DumpImporter::DRILL_FILTER`, a
-  streamed `sed -E` filter, row data untouched): views, triggers, routines and events are owned by the drill account,
-  which needs only `ALL` on its prefix, never `SET_ANY_DEFINER` (audit ZJD-M2) nor `SESSION_VARIABLES_ADMIN`.
+  streamed `sed -E` filter that rewrites only lines starting with `/*!`, `CREATE` or `ALTER`, never row data, also
+  under mariadb-dump 11.x one-tuple-per-line rows, ZJD-L5; a missing or failing `sed` fails the drill as such, ZJD-I5):
+  views, triggers, routines and events are owned by the drill account, which needs only `ALL` on its prefix, never
+  `SET_ANY_DEFINER` (audit ZJD-M2) nor `SESSION_VARIABLES_ADMIN`. With binary logging on, triggers and stored functions
+  still need the server-wide `log_bin_trust_function_creators = ON` (a host choice) or a drill server without binlog.
 
 ### Documentation
 
