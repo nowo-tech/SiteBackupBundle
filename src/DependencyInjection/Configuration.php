@@ -421,6 +421,7 @@ final class Configuration implements ConfigurationInterface
                             ->end()
                             ->defaultValue([])
                         ->end()
+                        ->booleanNode('skip_binlog')->info('1.42.1: keep restore drills out of the binary log / GTID stream (binlog incrementals, replicas): every drill session (create, import, drop of the drill schema) starts with SET SESSION sql_log_bin = 0 and drill imports keep the dump\'s SET @@SESSION.SQL_LOG_BIN lines. The drill account needs SESSION_VARIABLES_ADMIN (MariaDB: BINLOG ADMIN). It does not replace log_bin_trust_function_creators for triggers and stored functions. Env-only.')->defaultFalse()->end()
                         ->integerNode('stats_lock_wait_timeout')->info('1.39+ (ZFF-L3): seconds each table statistics query waits for a table lock (SET SESSION lock_wait_timeout). CHECKSUM TABLE blocks writes to the table it reads; a table held by a long transaction or a DDL makes the statistics fail after this wait instead of queueing writes behind it.')->defaultValue(5)->min(1)->max(31536000)->end()
                         ->arrayNode('remote')
                             ->info('1.41+: remote restore drill (nowo:site-backup:drill --remote|--run, RemoteRestoreDrillInterface). Env-only security limits.')

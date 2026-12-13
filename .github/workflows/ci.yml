@@ -227,6 +227,7 @@ jobs:
 
   # REQ-SEC-004 EN-M1: the importer against the REAL Oracle mysql 8.4 and MariaDB 11.8 client binaries.
   # 1.42+: also the drill's snapshot statistics with concurrent writes (MySQL 8.4 + mysqldump, MariaDB 11.8 + mariadb-dump).
+  # 1.42.1: drills kept out of the binary log on MySQL 8.4 with GTIDs on (backup.drill.skip_binlog).
   real-mysql-clients:
     name: Real MySQL clients (EN-M1)
     runs-on: ubuntu-latest
@@ -257,6 +258,11 @@ jobs:
           docker run -d --name sbb-mysql -p 127.0.0.1:3306:3306 -e MYSQL_ROOT_PASSWORD="$PW" -e MYSQL_DATABASE=beacon mysql:8.4 --mysql-native-password=ON --log-bin-trust-function-creators=ON
           for i in $(seq 1 60); do docker exec -e MYSQL_PWD="$PW" sbb-mysql mysql -uroot -e "SELECT 1" >/dev/null 2>&1 && break; sleep 2; done
           docker exec -e MYSQL_PWD="$PW" sbb-mysql mysql -uroot -e "CREATE USER 'app'@'%' IDENTIFIED WITH mysql_native_password BY '$PW'; GRANT ALL ON beacon.* TO 'app'@'%'; CREATE DATABASE beacon_drill; GRANT ALL ON beacon_drill.* TO 'app'@'%'; GRANT ALL ON \`beacon\\_rdrill%\`.* TO 'app'@'%';"
+          # 1.42.1: binary logging and GTIDs on (Beacon production); a drill account with SESSION_VARIABLES_ADMIN
+          # (backup.drill.skip_binlog) and one without it.
+          docker run -d --name sbb-mysql-gtid -p 127.0.0.1:3308:3306 -e MYSQL_ROOT_PASSWORD="$PW" -e MYSQL_DATABASE=beacon_rdrill_home mysql:8.4 --mysql-native-password=ON --gtid-mode=ON --enforce-gtid-consistency=ON --log-bin-trust-function-creators=ON
+          for i in $(seq 1 60); do docker exec -e MYSQL_PWD="$PW" sbb-mysql-gtid mysql -uroot -e "SELECT 1" >/dev/null 2>&1 && break; sleep 2; done
+          docker exec -e MYSQL_PWD="$PW" sbb-mysql-gtid mysql -uroot -e "CREATE USER 'drill'@'%' IDENTIFIED WITH mysql_native_password BY '$PW'; GRANT ALL ON \`beacon\\_rdrill%\`.* TO 'drill'@'%'; GRANT SESSION_VARIABLES_ADMIN ON *.* TO 'drill'@'%'; CREATE USER 'plain'@'%' IDENTIFIED WITH mysql_native_password BY '$PW'; GRANT ALL ON \`beacon\\_rdrill%\`.* TO 'plain'@'%';"
           docker run -d --name sbb-mariadb -p 127.0.0.1:3307:3306 -e MARIADB_ROOT_PASSWORD="$PW" -e MARIADB_DATABASE=beacon mariadb:11.8
           for i in $(seq 1 60); do docker exec -e MYSQL_PWD="$PW" sbb-mariadb mariadb -uroot -e "SELECT 1" >/dev/null 2>&1 && break; sleep 2; done
           docker exec -e MYSQL_PWD="$PW" sbb-mariadb mariadb -uroot -e "CREATE USER 'app'@'%' IDENTIFIED BY '$PW'; GRANT ALL ON beacon.* TO 'app'@'%'; GRANT ALL ON \`beacon\\_rdrill%\`.* TO 'app'@'%';"
@@ -284,6 +290,8 @@ jobs:
             echo "SBB_REAL_MARIADB_URL=mysql://app:$PW@127.0.0.1:3307/beacon"
             echo "SBB_REAL_DUMP_ORACLE=$RUNNER_TEMP/bin/oracle-dump"
             echo "SBB_REAL_DUMP_MARIADB=$RUNNER_TEMP/bin/mariadb-dump"
+            echo "SBB_REAL_GTID_URL=mysql://drill:$PW@127.0.0.1:3308/beacon_rdrill_home"
+            echo "SBB_REAL_GTID_PLAIN_URL=mysql://plain:$PW@127.0.0.1:3308/beacon_rdrill_home"
           } >> "$GITHUB_ENV"
 
       - name: Tampered dumps must not run client commands nor switch database (EN-M1, EO-M3)
@@ -291,7 +299,7 @@ jobs:
 
       - name: Stop MySQL
         if: always()
-        run: docker rm -f sbb-mysql sbb-mariadb sbb-client-oracle sbb-client-mariadb >/dev/null 2>&1 || true
+        run: docker rm -f sbb-mysql sbb-mysql-gtid sbb-mariadb sbb-client-oracle sbb-client-mariadb >/dev/null 2>&1 || true
 
   # REQ-RUNTIME-003: separate PHP processes race on a shared lock store (Symfony Lock PdoStore) on each server; only
   # one backup / restore / setup run may hold the operation lock. Sessions use a 5 s lock wait, children a hard timeout.

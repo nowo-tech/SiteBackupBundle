@@ -374,10 +374,36 @@ drops the schema. Exit 0 when the drill passes, 1 when tables differ, 2 on error
     owns them. **Never grant `SET_ANY_DEFINER`** (or `SET_USER_ID`, `SET USER`, `SUPER`) to the drill account: it
     would let a hostile dump create objects that run with the rights of another user (the app user, root) on the
     live schemas, which defeats the restricted account.
-  - `SET @@SESSION.SQL_LOG_BIN` lines (dumps taken with GTIDs on: `mysqldump --set-gtid-purged=AUTO|ON`, a custom
-    `database_dump_command`) are dropped, so `SESSION_VARIABLES_ADMIN` is not needed either. Grant it only if a dump
-    of yours still needs it for another statement, and know that it lets the account keep its writes out of the
-    binary log.
+  - `SET @@SESSION.SQL_LOG_BIN` lines (dumps taken with GTIDs on: `mysqldump --set-gtid-purged=AUTO|ON|COMMENTED`,
+    a custom `database_dump_command`) are dropped, so `SESSION_VARIABLES_ADMIN` is not needed either. 1.42.1: every
+    spelling is matched, whatever the case (`SET SQL_LOG_BIN`, `SET SESSION sql_log_bin`, `SET @@LOCAL.…`). To keep
+    the drill out of the binary log instead, see `backup.drill.skip_binlog` below.
+  - 1.42.1: `SET @@GLOBAL.GTID_PURGED = …` (mysqldump with GTIDs on, including the `/*!80000 '+'*/` form and a GTID
+    set spread over several lines) and `SET GLOBAL gtid_slave_pos = …` (mariadb-dump `--gtid --master-data=1`) are
+    always dropped: a drill never changes the server's global GTID state (the statement also needs
+    `SYSTEM_VARIABLES_ADMIN`). The commented form (`--set-gtid-purged=COMMENTED`) is a comment and passes unchanged.
+
+  **Keeping drills out of the binary log (`backup.drill.skip_binlog`, 1.42.1).** With binary logging on, everything
+  a drill does (create the drill schema, import every table, drop the schema) is written to the binary log and, with
+  GTIDs on, to the GTID stream: binlog incrementals then carry it, and replicas replay it. 1.41 avoided this only
+  when the dump held `SET @@SESSION.SQL_LOG_BIN= 0;`; 1.42.0 dropped that line. Set `backup.drill.skip_binlog: true`
+  (env-only, default `false`) and:
+  - every drill session (create, import and drop of the drill schema) starts with `SET SESSION sql_log_bin = 0`
+    (the client's `--init-command`), so dumps without the line (`--set-gtid-purged=OFF`, the built-in dumper) are
+    covered too;
+  - drill imports keep the dump's own `SQL_LOG_BIN` lines (`DumpImporter::DRILL_FILTER_KEEP_SQL_LOG_BIN`). `DEFINER=`
+    clauses are still removed, `GTID_PURGED` / `gtid_slave_pos` still dropped, and the EO-M3 / EO-R1 scan checks the
+    kept lines like every other line.
+
+  It needs `SESSION_VARIABLES_ADMIN` on the drill account (`SYSTEM_VARIABLES_ADMIN` or `SUPER` also work; MariaDB:
+  `BINLOG ADMIN` or `SUPER`); without it every drill fails with `ERROR 1227` before it writes anything. It only
+  affects the drill's own sessions: restores, imports and the live database are binlogged as before. It is **not**
+  a replacement for `log_bin_trust_function_creators`: MySQL checks that setting whenever binary logging is on, even
+  in a session with `sql_log_bin = 0`, so triggers and stored functions still need it (next paragraph).
+
+  ```sql
+  GRANT SESSION_VARIABLES_ADMIN ON *.* TO 'drill'@'%';   -- only with backup.drill.skip_binlog: true
+  ```
 
   **Triggers and stored functions with binary logging on (host choice).** On MySQL and on MariaDB with binary
   logging on, an account without `SUPER` cannot create triggers or stored functions (`ERROR 1419`) unless the server

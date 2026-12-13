@@ -3,6 +3,7 @@
 ## Table of contents
 
 - [Unreleased](#unreleased)
+- [To 1.42.1](#to-1421)
 - [To 1.42.0](#to-1420)
 - [To 1.41.1](#to-1411)
 - [To 1.41.0](#to-1410)
@@ -146,6 +147,28 @@
 
 ## Unreleased
 
+## To 1.42.1
+
+From **1.42.0**:
+
+```bash
+composer update nowo-tech/site-backup-bundle
+```
+
+No breaking change.
+
+- **Hosts that drill with binary logging on** (binlog incrementals, replicas, GTIDs): 1.42.0 dropped the dump's
+  `SET @@SESSION.SQL_LOG_BIN= 0;`, so the whole drill (import and drop of the drill schema) was written to the binary
+  log / GTID stream. Set `backup.drill.skip_binlog: true` and grant the drill account `SESSION_VARIABLES_ADMIN`
+  (MariaDB: `BINLOG ADMIN`): every drill session then runs with `sql_log_bin = 0` and the dump's lines are kept.
+  Without the grant the drill fails with `ERROR 1227`. It does not replace `log_bin_trust_function_creators` for
+  triggers and stored functions.
+- **`SET @@GLOBAL.GTID_PURGED` / `SET GLOBAL gtid_slave_pos` are always dropped from drill imports**, including a GTID
+  set over several lines. A drill of a `--set-gtid-purged=ON|AUTO` dump no longer needs `SYSTEM_VARIABLES_ADMIN` and
+  never changes the server's GTID state. Restores are unchanged.
+- **`SQL_LOG_BIN` lines are matched in every spelling and case** (`set sql_log_bin = 0`, `SET SESSION sql_log_bin`):
+  1.42.0 dropped only `SET @@[SESSION.]SQL_LOG_BIN` in upper case, so a lower-case line reached the server (and failed
+  with `ERROR 1227` on an account without the privilege).
 ## To 1.42.0
 
 From **1.41.x**:

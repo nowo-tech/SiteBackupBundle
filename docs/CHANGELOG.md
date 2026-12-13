@@ -91,6 +91,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **`backup.drill.skip_binlog`** (env-only bool, default `false`; Beacon/DEVOPS): keeps restore drills out of the
+  binary log / GTID stream. Every drill session (create, import and drop of the drill schema) starts with
+  `SET SESSION sql_log_bin = 0` (the client's `--init-command`), and drill imports keep the dump's `SQL_LOG_BIN` lines
+  (`DumpImporter::DRILL_FILTER_KEEP_SQL_LOG_BIN`); `DEFINER=` stripping and the EO-M3 / EO-R1 scan are unchanged. The
+  drill account needs `SESSION_VARIABLES_ADMIN` (MariaDB: `BINLOG ADMIN`), else `ERROR 1227`. Not a replacement for
+  `log_bin_trust_function_creators` (triggers and stored functions, `ERROR 1419`). `Database\DrillDumpFilter` holds
+  the sed script and its PHP twin.
+
+### Fixed
+
+- **Drills on binlog-ON servers were written to the binary log (1.42.0 regression).** 1.42.0 dropped the dump's
+  `SET @@SESSION.SQL_LOG_BIN= 0;`, so a drill (about 439 tables on Beacon production) and the drop of its schema went
+  into the binary log / GTID stream that binlog incrementals keep. Hosts opt back out with `backup.drill.skip_binlog`.
+- **Drill imports always drop `SET @@GLOBAL.GTID_PURGED` and `SET GLOBAL gtid_slave_pos`**, including the
+  `/*!80000 '+'*/` form and a GTID set over several lines (dropped up to the line ending with `;`, by sed and by the
+  scan alike): a drill never changes the server's global GTID state.
+- **`SQL_LOG_BIN` lines are matched case-insensitively and in every spelling** (`SET SQL_LOG_BIN`, `SET SESSION|LOCAL
+  sql_log_bin`, `SET @@LOCAL.…`), dropped or kept consistently by sed and by the scan.
+
 ## [1.42.0] - 2026-12-13
 
 ### Added

@@ -198,9 +198,9 @@ final class DrillSnapshotStatsTest extends TestCase
             (4,'CREATE DEFINER=u@h'),
               (5,' DEFINER = `x`@`y` ');
             SQL;
+        // 1.42.1: every spelling of SET SQL_LOG_BIN is dropped, whatever the case.
         $expected = <<<'SQL'
             /*!40101 SET NAMES utf8mb4 */;
-            set sql_log_bin = 0;
             CREATE TABLE `t` (`id` int, `note` varchar(80));
             INSERT INTO `t` VALUES (1,'DEFINER=`root`@`localhost`');
             REPLACE INTO `t` VALUES (2,'DEFINER=root@localhost');

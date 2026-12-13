@@ -52,6 +52,10 @@ final class DumpImporter
 {
     /**
      * @param string $sedBinary @internal the `sed` of drill imports (tests)
+     * @param bool $drillSkipBinlog 1.42.1 (`backup.drill.skip_binlog`): the drill's sessions (create, import, drop of
+     *                              the drill schema) start with `SET SESSION sql_log_bin = 0` and drill imports keep
+     *                              the dump's `SQL_LOG_BIN` lines, so a drill adds nothing to the binary log / GTID
+     *                              stream. Needs `SESSION_VARIABLES_ADMIN` (MariaDB: `BINLOG ADMIN`)
      */
     public function __construct(
         private readonly ?string $databaseUrl,
@@ -61,6 +65,7 @@ final class DumpImporter
         private readonly ?BackupOperationLock $operationLock = null,
         private readonly ?SiteBackupConfigProviderInterface $settings = null,
         private readonly string $sedBinary = 'sed',
+        private readonly bool $drillSkipBinlog = false,
     ) {
     }
 
@@ -73,27 +78,29 @@ final class DumpImporter
     private const DATABASE_SWITCH = '#^\s*(?:/\*!\d*\s*)?(?:USE\b|\\\\u\b|\\\\r\b|CONNECT\b|(?:CREATE|DROP|ALTER)\s+(?:DATABASE|SCHEMA)\b|-- Current Database:)#i';
 
     /**
-     * 1.42+ (ZJD-M2): drill imports stream the dump through `LC_ALL=C sed -E` with {@see self::DRILL_FILTER}.
-     * `DEFINER=<user>@<host>` clauses are removed only on the lines where dumps write them (ZJD-L5): lines starting
-     * with a versioned comment (`/*!50013 DEFINER=…`, `/*!50003 CREATE*/ /*!50017 DEFINER=…`) or with `CREATE` /
-     * `ALTER` (`CREATE DEFINER=… PROCEDURE`). Row data is never rewritten: `INSERT` lines and the one-tuple-per-line
-     * rows of mariadb-dump 11.x start with neither. Views, triggers, routines and events are then created by the drill
-     * account itself (no `SET_ANY_DEFINER` needed or wanted); `SET @@SESSION.SQL_LOG_BIN` lines are dropped (no
-     * `SESSION_VARIABLES_ADMIN`). A clause it does not strip still fails with ERROR 1227 on an account without those
-     * privileges, which is the safe outcome. The EO-M3 / EO-R1 scan ({@see self::assertSingleDatabaseDump()}) checks
-     * the lines as filtered ({@see self::drillFiltered()}, the same patterns), so removing a clause cannot reveal a
-     * statement it did not see. The parts are POSIX ERE that PCRE reads the same way (byte-wise, `LC_ALL=C`).
+     * 1.42+ (ZJD-M2): drill imports stream the dump through `LC_ALL=C sed -E` with {@see self::DRILL_FILTER}
+     * ({@see DrillDumpFilter}). `DEFINER=<user>@<host>` clauses are removed only on the lines where dumps write them
+     * (ZJD-L5): lines starting with a versioned comment (`/*!50013 DEFINER=…`, `/*!50003 CREATE*/ /*!50017 DEFINER=…`)
+     * or with `CREATE` / `ALTER` (`CREATE DEFINER=… PROCEDURE`). Row data is never rewritten: `INSERT` lines and the
+     * one-tuple-per-line rows of mariadb-dump 11.x start with neither. Views, triggers, routines and events are then
+     * created by the drill account itself (no `SET_ANY_DEFINER` needed or wanted); `SET @@SESSION.SQL_LOG_BIN` lines
+     * are dropped (no `SESSION_VARIABLES_ADMIN`), unless `backup.drill.skip_binlog` keeps them (1.42.1,
+     * {@see self::DRILL_FILTER_KEEP_SQL_LOG_BIN}); 1.42.1: `SET @@GLOBAL.GTID_PURGED` / `SET GLOBAL gtid_slave_pos`
+     * statements are always dropped. A clause it does not strip still fails with ERROR 1227 on an account without
+     * those privileges, which is the safe outcome. The EO-M3 / EO-R1 scan ({@see self::assertSingleDatabaseDump()})
+     * checks the lines as filtered ({@see DrillDumpFilter::feed()}, the same patterns), so removing a clause cannot
+     * reveal a statement it did not see.
      */
-    private const DRILL_DROP_LINE = '^[[:space:]]*SET[[:space:]]+@@(SESSION\\.)?SQL_LOG_BIN[[:space:]]*=';
+    public const DRILL_FILTER = DrillDumpFilter::SED_SCRIPT;
 
-    private const DRILL_DEFINER_LINE = '^[[:space:]]*(\\/\\*!|CREATE[[:space:]]|ALTER[[:space:]])';
+    /** 1.42.1: the drill filter with `backup.drill.skip_binlog` (the dump's `SQL_LOG_BIN` lines kept). */
+    public const DRILL_FILTER_KEEP_SQL_LOG_BIN = DrillDumpFilter::SED_SCRIPT_KEEP_SQL_LOG_BIN;
 
-    private const DRILL_DEFINER = "DEFINER[[:space:]]*=[[:space:]]*(`([^`]|``)*`|'([^']|'')*'|[A-Za-z0-9_.%$-]+)[[:space:]]*@[[:space:]]*(`([^`]|``)*`|'([^']|'')*'|[A-Za-z0-9_.%$:-]+)";
+    /** 1.42.1: the first statement of every drill session with `backup.drill.skip_binlog`. */
+    public const SKIP_BINLOG_INIT_COMMAND = '--init-command=SET SESSION sql_log_bin = 0';
 
     /** Printed on stderr when the filter fails (ZJD-I5: /bin/sh may have no pipefail). */
     private const DRILL_FILTER_FAILED = 'nowo-site-backup: drill filter failed';
-
-    public const DRILL_FILTER = '/' . self::DRILL_DROP_LINE . '/d;/' . self::DRILL_DEFINER_LINE . '/s/' . self::DRILL_DEFINER . '//g';
 
     /** Minimum MariaDB client per major.minor for `--sandbox`; later lines all have it. */
     private const MARIADB_SANDBOX = ['10.5' => '10.5.25', '10.6' => '10.6.18', '10.11' => '10.11.8', '11.0' => '11.0.6', '11.1' => '11.1.5', '11.2' => '11.2.4', '11.3' => '11.3.2', '11.4' => '11.4.2'];
@@ -196,7 +203,7 @@ final class DumpImporter
 
         if ($schema !== null) {
             // EO-M3: a dump that switches database would write outside the target schema (the live one).
-            self::assertSingleDatabaseDump($file, $schema);
+            self::assertSingleDatabaseDump($file, $schema, $this->drillSkipBinlog);
         }
 
         $lock = $this->operationLock?->acquire();
@@ -221,14 +228,17 @@ final class DumpImporter
         if ($schema !== null) {
             // EO-M3: the client itself skips statements for any other database (Oracle and MariaDB clients).
             $options[] = '--one-database';
+            if ($this->drillSkipBinlog) {
+                $options[] = self::SKIP_BINLOG_INIT_COMMAND;
+            }
         }
         $spec = MysqlDumpCommandFactory::clientFromDatabaseUrl((string) $this->databaseUrl, $this->skipSslVerifyServerCert, $this->clientBinary, $options, $schema);
 
         $client      = implode(' ', array_map(escapeshellarg(...), $spec['command']));
         $commandLine = $schema !== null
-            // 1.42+ (ZJD-M2): drill imports go through the DEFINER / SQL_LOG_BIN filter (streamed, no copy on disk).
-            // ZJD-I5: a missing or failing sed prints a marker (checked below) instead of a silently cut import.
-            ? '{ LC_ALL=C ' . escapeshellarg($this->sedBinary) . ' -E ' . escapeshellarg(self::DRILL_FILTER) . ' < ' . escapeshellarg($file)
+            // 1.42+ (ZJD-M2): drill imports go through the DEFINER / SQL_LOG_BIN / GTID filter (streamed, no copy on
+            // disk). ZJD-I5: a missing or failing sed prints a marker (checked below) instead of a silently cut import.
+            ? '{ LC_ALL=C ' . escapeshellarg($this->sedBinary) . ' -E ' . escapeshellarg(DrillDumpFilter::sedScript($this->drillSkipBinlog)) . ' < ' . escapeshellarg($file)
                 . ' || echo ' . escapeshellarg(self::DRILL_FILTER_FAILED) . ' >&2; } | ' . $client
             : 'exec ' . $client . ' < ' . escapeshellarg($file);
         $process = Process::fromShellCommandline($commandLine, null, $spec['env']);
@@ -261,10 +271,13 @@ final class DumpImporter
      * EO-R1: with `$schema`, also refuses statements whose target is qualified with another database
      * (`INSERT INTO app.t …`), which `--one-database` does not stop. Best effort: names qualified inside a statement
      * body (views, triggers, routines, sub-queries) are not parsed, hence the restricted drill account.
+     * With `$schema`, the lines are checked as the drill filter passes them ({@see DrillDumpFilter}).
+     *
+     * @param bool $keepSqlLogBin 1.42.1: the drill filter keeps the `SQL_LOG_BIN` lines (`backup.drill.skip_binlog`)
      *
      * @throws DumpFailedException
      */
-    public static function assertSingleDatabaseDump(string $file, ?string $schema = null): void
+    public static function assertSingleDatabaseDump(string $file, ?string $schema = null, bool $keepSqlLogBin = false): void
     {
         $handle = @fopen($file, 'r');
         if ($handle === false) {
@@ -272,12 +285,14 @@ final class DumpImporter
         }
 
         try {
+            $state       = DrillDumpFilter::start();
             $atLineStart = true;
             $lineNumber  = 0;
             while (($piece = fgets($handle, 65536)) !== false) {
+                $filtered = $schema !== null ? DrillDumpFilter::feed($state, $piece, $atLineStart, $keepSqlLogBin) : null;
                 if ($atLineStart) {
                     ++$lineNumber;
-                    $line = $schema !== null ? self::drillFiltered($piece) : $piece;
+                    $line = $filtered ?? $piece;
                     if (preg_match(self::DATABASE_SWITCH, $line) === 1) {
                         throw new DumpFailedException(sprintf('The dump selects or creates a database (line %d): refused for an import into another schema.', $lineNumber));
                     }
@@ -294,18 +309,15 @@ final class DumpImporter
     }
 
     /**
-     * The start of a dump line as {@see self::DRILL_FILTER} passes it to the client ('' for a dropped line).
+     * The start of one dump line, read on its own, as {@see self::DRILL_FILTER} passes it to the client ('' for a
+     * dropped line). The continuation lines of a multi-line GTID statement need the state of the lines before them:
+     * use {@see DrillDumpFilter} for a whole file.
      */
-    public static function drillFiltered(string $line): string
+    public static function drillFiltered(string $line, bool $keepSqlLogBin = false): string
     {
-        if (preg_match('/' . self::DRILL_DROP_LINE . '/', $line) === 1) {
-            return '';
-        }
-        if (preg_match('/' . self::DRILL_DEFINER_LINE . '/', $line) !== 1) {
-            return $line;
-        }
+        $state = DrillDumpFilter::start();
 
-        return (string) preg_replace('/' . self::DRILL_DEFINER . '/', '', $line);
+        return (string) DrillDumpFilter::feed($state, $line, true, $keepSqlLogBin);
     }
 
     /**
@@ -315,7 +327,7 @@ final class DumpImporter
      */
     public function createSchema(string $schema): void
     {
-        $this->execute(sprintf('CREATE DATABASE `%s`', $this->schemaName($schema)));
+        $this->execute(sprintf('CREATE DATABASE `%s`', $this->schemaName($schema)), $this->drillSkipBinlog);
     }
 
     /**
@@ -323,7 +335,7 @@ final class DumpImporter
      */
     public function dropSchema(string $schema): void
     {
-        $this->execute(sprintf('DROP DATABASE IF EXISTS `%s`', $this->schemaName($schema)));
+        $this->execute(sprintf('DROP DATABASE IF EXISTS `%s`', $this->schemaName($schema)), $this->drillSkipBinlog);
     }
 
     /**
@@ -353,10 +365,10 @@ final class DumpImporter
         return $schema;
     }
 
-    private function execute(string $sql): void
+    private function execute(string $sql, bool $skipBinlog): void
     {
         try {
-            $spec = MysqlDumpCommandFactory::clientFromDatabaseUrl((string) $this->databaseUrl, $this->skipSslVerifyServerCert, $this->clientBinary, ['--batch', '--execute=' . $sql]);
+            $spec = MysqlDumpCommandFactory::clientFromDatabaseUrl((string) $this->databaseUrl, $this->skipSslVerifyServerCert, $this->clientBinary, ['--batch', $skipBinlog ? self::SKIP_BINLOG_INIT_COMMAND : '', '--execute=' . $sql]);
         } catch (InvalidArgumentException $e) {
             throw new DumpFailedException('SQL import: ' . $e->getMessage(), 0, $e);
         }
