@@ -37,6 +37,8 @@ use function trim;
  *   a saved name only from its own `@@variable`, and restored only after that save (the caller-held state records
  *   it);
  * - (ZJJ-16) a quoted or non-ASCII user variable name (`` @`x` ``, `@'x'`, `@"x"`).
+ * - (ZJJ-19) a statement cut at {@see self::STATEMENT_MAX} that names a guarded setting before the cut, and any
+ *   `SET` statement longer than that.
  *
  * The last two keep the lexer right: drill imports start with `SET NAMES utf8mb4` and without
  * `NO_BACKSLASH_ESCAPES` / `ANSI_QUOTES` ({@see DumpImporter::DRILL_INIT_SQL_MODE}), and the dump may not leave that
@@ -169,6 +171,16 @@ final class DrillStatementScanner
      */
     private const TOUCHES = '/(?<![\w$])`?(?:sql_mode|character_set_client)`?\s*:?=|(?:\bSET|,)\s*(?:NAMES|CHARSET|CHARACTER\s+SET)(?![\w$])(?!\s*[=(])|@(?:old_sql_mode|saved_sql_mode|old_character_set_client|saved_cs_client|old_character_set_results|saved_cs_results|old_collation_connection|saved_col_connection)(?![\w$.])/i';
 
+    /**
+     * ZJJ-19: a statement cut at {@see self::STATEMENT_MAX} that names a guarded setting, written or not yet (`=` may
+     * come after the cut): `sql_mode` / `character_set_client` bare anywhere, or quoted and then `=` or the end, after
+     * `.` or `@`; `NAMES`, `CHARSET`, `CHARACTER SET` after `SET` or a comma; a saved variable.
+     */
+    private const NAMED = '/(?<![\w$`])(?:sql_mode|character_set_client)(?![\w$`])|(?<=[.@])\s*`(?:sql_mode|character_set_client)`|`(?:sql_mode|character_set_client)`(?=\s*(?::?=|$))|(?:\bSET|,)\s*(?:NAMES|CHARSET|CHARACTER(?:\s+SET)?\s*$|CHARACTER\s+SET)(?![\w$])(?!\s*[=(])|@(?:old_sql_mode|saved_sql_mode|old_character_set_client|saved_cs_client|old_character_set_results|saved_cs_results|old_collation_connection|saved_col_connection)(?![\w$.])/i';
+
+    /** ZJJ-19: a SET statement (bare or in versioned comments); dumps never write one longer than 4 KiB. */
+    private const SET_START = '/^\s*(?:\/\*!\s*)*SET(?![\w$])/i';
+
     /** The exact statement shape: `SET items`, alone or wrapped whole in one versioned comment. */
     private const EXACT = '/^\s*(?:\/\*!\s*SET\s+([^\/*]+?)\s*\*\/|SET\s+([^\/*]+?))\s*$/i';
 
@@ -176,11 +188,11 @@ final class DrillStatementScanner
     private const CHARSET_WORD = '(?:ascii|binary|latin1|utf8mb3|utf8mb4|utf8)';
 
     /**
-     * @return array{mode: string, carry: string, k: string, v: string, g: string, s: string}
+     * @return array{mode: string, carry: string, k: string, v: string, g: string, s: string, n: string}
      */
     public static function start(): array
     {
-        return ['mode' => 'code', 'carry' => '', 'k' => '', 'v' => '', 'g' => '', 's' => ' '];
+        return ['mode' => 'code', 'carry' => '', 'k' => '', 'v' => '', 'g' => '', 's' => ' ', 'n' => ''];
     }
 
     /**
@@ -203,7 +215,7 @@ final class DrillStatementScanner
     /**
      * Scans one piece the client receives. $endOfLine: the piece ends its line (nothing is carried).
      *
-     * @param array{mode: string, carry: string, k: string, v: string, g: string, s: string} $state updated
+     * @param array{mode: string, carry: string, k: string, v: string, g: string, s: string, n: string} $state updated
      *
      * @return string|null the statement found (refusal), or null
      */
@@ -266,21 +278,22 @@ final class DrillStatementScanner
     /**
      * End of the file: scans what is still carried.
      *
-     * @param array{mode: string, carry: string, k: string, v: string, g: string, s: string} $state updated
+     * @param array{mode: string, carry: string, k: string, v: string, g: string, s: string, n: string} $state updated
      */
     public static function finish(array &$state): ?string
     {
         $found      = self::scan($state, '', true);
         $last       = $state['g'];
-        $state['g'] = '';
+        $flagged    = $state['n'];
+        $state['g'] = $state['n'] = '';
 
-        return $found ?? self::statement($state, $last);
+        return $found ?? ($flagged !== '' ? $flagged : self::statement($state, $last));
     }
 
     /**
      * Where the literal or comment the scan is in closes in $chunk (from $pos), or null when it runs to the end.
      *
-     * @param array{mode: string, carry: string, k: string, v: string, g: string, s: string} $state
+     * @param array{mode: string, carry: string, k: string, v: string, g: string, s: string, n: string} $state
      */
     private static function closing(array &$state, string $chunk, int $pos): ?int
     {
@@ -312,7 +325,7 @@ final class DrillStatementScanner
      * Normalises a run of code (literals and plain comments become a blank, versioned comment marks too) and looks
      * for the statements, across the tail kept from the previous run.
      *
-     * @param array{mode: string, carry: string, k: string, v: string, g: string, s: string} $state
+     * @param array{mode: string, carry: string, k: string, v: string, g: string, s: string, n: string} $state
      */
     private static function code(array &$state, string $run): ?string
     {
@@ -386,14 +399,16 @@ final class DrillStatementScanner
      * Adds a run of the guard stream to the current statement and checks each statement it ends (`;`). A statement
      * longer than {@see self::STATEMENT_MAX} keeps its end only, once it is known not to touch a guarded setting.
      *
-     * @param array{mode: string, carry: string, k: string, v: string, g: string, s: string} $state
+     * @param array{mode: string, carry: string, k: string, v: string, g: string, s: string, n: string} $state
      */
     private static function statements(array &$state, string $stream): ?string
     {
         $parts      = explode(';', (string) preg_replace('/\s+/', ' ', $state['g'] . $stream));
         $state['g'] = array_pop($parts);
         foreach ($parts as $statement) {
-            $found = self::statement($state, $statement);
+            // ZJJ-19: a statement flagged when it was cut is refused at its end.
+            $found      = $state['n'] !== '' ? $state['n'] : self::statement($state, $statement);
+            $state['n'] = '';
             if ($found !== null) {
                 return $found;
             }
@@ -406,7 +421,18 @@ final class DrillStatementScanner
         if ($found !== null) {
             return $found;
         }
-        $state['g'] = self::CUT . ' ' . self::guardTail($current);
+        // ZJJ-19: the cut never loses what matters. A statement that names a guarded setting before the cut, or a
+        // SET statement (dumps never write one this long), is flagged; the kept end is flattened (no versioned comment
+        // marks, single blanks), so a name split by the cut or a context word (`SET`, `,`) stays in it.
+        $flat = trim((string) preg_replace('/\s+/', ' ', (string) preg_replace(self::GUARD_MARKS, ' ', $current)));
+        if ($state['n'] === '') {
+            if (preg_match(self::NAMED, $flat) === 1) {
+                $state['n'] = stripos($flat, 'sql_mode') !== false ? 'a SQL_MODE change' : 'a client character set change';
+            } elseif (preg_match(self::SET_START, $current) === 1) {
+                $state['n'] = 'a SET statement longer than 4 KiB';
+            }
+        }
+        $state['g'] = self::CUT . ' ' . self::guardTail($flat);
 
         return null;
     }
@@ -415,10 +441,13 @@ final class DrillStatementScanner
      * Checks one statement of the guard stream: quoted or non-ASCII user variable names are refused; a statement
      * that touches a guarded setting must have an exact form.
      *
-     * @param array{mode: string, carry: string, k: string, v: string, g: string, s: string} $state updated (saved names)
+     * @param array{mode: string, carry: string, k: string, v: string, g: string, s: string, n: string} $state updated (saved names)
      */
     private static function statement(array &$state, string $statement): ?string
     {
+        if (strlen($statement) > self::STATEMENT_MAX && preg_match(self::SET_START, $statement) === 1) {
+            return 'a SET statement longer than 4 KiB';
+        }
         $found = self::touched($statement, false);
         if ($found === '') {
             return self::exact($state, $statement)
@@ -457,7 +486,7 @@ final class DrillStatementScanner
      * - `its_variable = @saved`, for a saved name already saved (the restore);
      * - `sql_mode = '<modes of SQL_MODES>'`, `character_set_client = <charset>`, `NAMES <charset>` (bare charset).
      *
-     * @param array{mode: string, carry: string, k: string, v: string, g: string, s: string} $state updated
+     * @param array{mode: string, carry: string, k: string, v: string, g: string, s: string, n: string} $state updated
      */
     private static function exact(array &$state, string $statement): bool
     {

@@ -172,7 +172,7 @@ No breaking change.
 - **Drill imports accept `sql_mode` and client character set statements only in the exact forms mysqldump and
   mariadb-dump write** (ZJJ-16), and refuse quoted or non-ASCII user variable names (`` @`x` ``, `@'x'`). Dumps
   hand-edited with `SET NAMES … COLLATE`, `SET CHARACTER SET`, a quoted character set or `SET SESSION sql_mode` are
-  refused for drills (restores are unchanged).
+  refused for drills, and so is a `SET` statement longer than 4 KiB (restores are unchanged).
 - **Drill imports are refused when the dump holds a binary log, GTID, replication or dynamic SQL statement**
   (`GTID_NEXT`, `PREPARE` / `EXECUTE`, `SET GLOBAL`, `PURGE BINARY LOGS`, …), routine bodies included. Dumps of
   mysqldump and mariadb-dump never hold them; a database whose routines use dynamic SQL cannot be drilled any more

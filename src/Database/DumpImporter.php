@@ -342,7 +342,7 @@ final class DumpImporter
      * One piece of a drill dump: filtered like sed, then scanned for statements (1.43).
      *
      * @param array{inDelimiter: bool, inDrop: bool, inBlock: bool, startsDrop: bool, dropped: bool, delimiterEnd: bool, last: string} $filter
-     * @param array{mode: string, carry: string, k: string, v: string, g: string, s: string} $statements
+     * @param array{mode: string, carry: string, k: string, v: string, g: string, s: string, n: string} $statements
      *
      * @throws DumpFailedException
      *

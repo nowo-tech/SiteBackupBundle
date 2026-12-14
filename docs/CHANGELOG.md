@@ -113,7 +113,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   variable (`@OLD_SQL_MODE`, `@saved_cs_client`, …) are accepted only in the exact forms mysqldump and mariadb-dump
   write (a saved name only from its own `@@variable`, restored only after that save), and quoted or non-ASCII user
   variable names (`` @`x` ``, `@'x'`, `@"x"`) are refused anywhere. With `skip_binlog` and no signature verification
-  key, remote drills are refused before the approval token is spent or the escrow read (ZJJ-18).
+  key, remote drills are refused before the approval token is spent or the escrow read (ZJJ-18). ZJJ-19: a statement
+  longer than the 4 KiB the scan keeps is flagged when it names a guarded setting before the cut, and a `SET`
+  statement longer than 4 KiB is refused.
 
 ### Fixed
 

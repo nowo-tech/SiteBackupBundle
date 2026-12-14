@@ -13,6 +13,7 @@ use PHPUnit\Framework\TestCase;
 use Symfony\Component\Filesystem\Filesystem;
 
 use function file_put_contents;
+use function implode;
 use function ini_get;
 use function ini_set;
 use function str_repeat;
@@ -154,11 +155,28 @@ final class DrillStatementScannerTest extends TestCase
         yield 'a statement over a DELIMITER //' => ["DELIMITER //\nSET NAMES utf8mb4 //\nDELIMITER ;\n", 'a client character set change', 3];
         yield 'sql_mode at the end of a long statement' => ['SELECT ' . str_repeat('1, ', 3000) . "1;\nINSERT INTO `t` VALUES (" . str_repeat("'a',", 2000) . "@x := 1), (@saved_sql_mode := 'ANSI');\n", 'a SQL_MODE change', 2];
         yield 'sql_mode at the start of a long statement' => ["SET sql_mode = 'STRICT_ALL_TABLES', @x = CONCAT(" . str_repeat("'a',", 20000) . "'b');\n", 'a SQL_MODE change', 1];
+        // ZJJ-19: a statement cut at 4 KiB of guard stream never loses a guarded name (re-audit PoCs s20, s21).
+        yield 'PoC s20: sql_mode named before the cut, = after it' => [self::longSet('sql_mode') . str_repeat('/*!*/', 800) . "\n= 'ANSI';\n", 'a SQL_MODE change', 3];
+        yield 'PoC s21: character_set_client named before the cut' => [self::longSet('character_set_client') . str_repeat('/*!*/', 800) . "\n= gbk;\n", 'a client character set change', 3];
+        yield 'SET statement longer than 4 KiB on one line' => ['SET @a = 0' . str_repeat(', @p = 1', 700) . ";\n", 'a SET statement longer than 4 KiB', 1];
+        yield 'SET statement longer than 4 KiB over lines' => [self::longSet('@x') . "= 1;\n", 'a SET statement longer than 4 KiB', 2];
+        yield 'versioned SET statement longer than 4 KiB' => ['/*!40101 SET @a = 0' . str_repeat(', @p = 1', 700) . " */;\n", 'a SET statement longer than 4 KiB', 1];
         yield 'unterminated statement at the end' => ['SET NAMES gbk', 'a client character set change', 1];
         yield 'client delimiter command' => ["\\d '\nSELECT 1'\n", 'the client command \\d', 1];
         yield 'client command inside a line' => ["SELECT 1 \\. /etc/passwd\n", 'the client command \\.', 1];
         yield 'quote as delimiter' => ["DELIMITER '\n", 'a DELIMITER other than', 1];
         yield 'empty delimiter' => ["DELIMITER\n", 'a DELIMITER other than', 1];
+    }
+
+    /** A SET list longer than the guard buffer, ending with $name and a line end (ZJJ-19, PoCs s20 and s21). */
+    private static function longSet(string $name): string
+    {
+        $items = ['SET @a = 0'];
+        for ($i = 1; $i <= 600; ++$i) {
+            $items[] = '@p' . $i . ' = 1';
+        }
+
+        return implode(', ', $items) . ', ' . $name . "\n";
     }
 
     /** Re-audit PoC p04 (MySQL 9.7.4): with ANSI, `"a\"` is a name and the statements after it run. */
@@ -314,6 +332,26 @@ final class DrillStatementScannerTest extends TestCase
         self::assertNull(DrillStatementScanner::finish($state));
         $state = DrillStatementScanner::start();
         self::assertSame('a SQL_MODE change', DrillStatementScanner::scan($state, 'SET sql_mode = 4, @x = ' . str_repeat('1 + ', 2000), false));
+        // ZJJ-19: a name split by the cut is joined again (the kept end is flattened); a name after the cut with its `=`
+        // on a later line is refused at the end; a statement flagged at the cut is refused at its end, or by finish().
+        $state = DrillStatementScanner::start();
+        self::assertNull(DrillStatementScanner::scan($state, 'SELECT ' . str_repeat('1, ', 2000) . '@@SESSION . sql_', false));
+        self::assertStringEndsWith('@@SESSION . sql_', $state['g']);
+        self::assertSame('a SQL_MODE change', DrillStatementScanner::scan($state, "mode = 'ANSI';\n", true));
+        $state = DrillStatementScanner::start();
+        self::assertNull(DrillStatementScanner::scan($state, 'SELECT ' . str_repeat('1, /*!*/ ', 1000), false));
+        self::assertStringNotContainsString('/*!', $state['g']);
+        self::assertNull(DrillStatementScanner::scan($state, "1, @@sql_mode\n", true));
+        self::assertSame('a SQL_MODE change', DrillStatementScanner::scan($state, "= 'ANSI';\n", true));
+        $state = DrillStatementScanner::start();
+        self::assertNull(DrillStatementScanner::scan($state, 'SELECT @@sql_mode, ' . str_repeat('1, ', 2000), false));
+        self::assertSame('a SQL_MODE change', $state['n']);
+        self::assertNull(DrillStatementScanner::scan($state, str_repeat('1, ', 2000), false));
+        self::assertSame('a SQL_MODE change', DrillStatementScanner::scan($state, "1;\n", true));
+        self::assertSame('', $state['n']);
+        $state = DrillStatementScanner::start();
+        self::assertNull(DrillStatementScanner::scan($state, '/*!40101 SET @a = 0' . str_repeat(', @p = 1', 700), true));
+        self::assertSame('a SET statement longer than 4 KiB', DrillStatementScanner::finish($state));
         // The last statement, without a delimiter, is checked by finish().
         $state = DrillStatementScanner::start();
         self::assertNull(DrillStatementScanner::scan($state, 'SET NAMES gbk', true));

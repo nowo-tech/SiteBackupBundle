@@ -279,11 +279,18 @@ way only because the drill pins and guards that reading:
     `character_set_client`; `@OLD_CHARACTER_SET_RESULTS` and `@saved_cs_results` → `character_set_results`;
     `@OLD_COLLATION_CONNECTION` and `@saved_col_connection` → `collation_connection` (names compare case
     insensitively). A saved name is never written any other way (a literal, another variable, `:=`, `SELECT … INTO`,
-    an assignment inside `SELECT`, a routine body), and a restore is accepted only after its save. A saved value is
-    therefore always one the session already had, which these rules keep safe.
+    an assignment inside `SELECT`), and a restore is accepted only after its save. The save form is recorded wherever
+    it appears, inside routine, trigger and event bodies too (ZJJ-20): whether such a save ever runs does not matter,
+    because every write the scan accepts copies the saved name's own variable, so a restore can only read a value
+    that variable already had, which these rules keep safe (or NULL, which the server refuses).
 
   Anything else is refused: `SET SESSION sql_mode`, `SET NAMES … COLLATE`, a quoted character set,
   `SET CHARACTER SET`, `SET STATEMENT sql_mode = … FOR`, a versioned comment around part of a statement;
+- (1.43, ZJJ-19) the scan keeps at most 4 KiB of a statement (blanks collapsed, literals as one token). When a longer
+  statement is cut, a statement that names a guarded setting before the cut (`sql_mode`, `character_set_client`,
+  `NAMES`, `CHARSET`, `CHARACTER SET`, a saved variable; the `=` may come later) is flagged and refused at its end,
+  and the end it keeps is flattened (no versioned comment marks), so a name or a `SET` / `,` cut in two stays whole.
+  A `SET` statement longer than 4 KiB is refused outright: dumps never write one;
 - (1.43, ZJJ-16) a user variable name is `@` and a plain ASCII name: a quoted name (`` @`x` ``, `@'x'`, `@"x"`), a
   blank or comment between `@` and the name, and a non-ASCII name (the server compares names case and accent
   insensitively) are refused anywhere. Dumps never write one (the drill filter strips `DEFINER=user@host`).
