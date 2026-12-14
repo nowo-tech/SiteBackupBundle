@@ -93,12 +93,12 @@ final class DrillDumpFilterTest extends TestCase
 
         foreach ([false, true] as $skip) {
             // The drill import streams exactly these bytes; the scans accept them.
-            $client = EngineFixtures::client($this->root, 'mysql-' . ($skip ? 'skip' : 'log'), 'case "$*" in *VERSION*) echo 8.4.13; exit 0;; esac; printf "%s\n" "$@" > "' . $this->root . '/argv"; cat > "' . $this->root . '/stdin"');
+            $client = EngineFixtures::client($this->root, 'mysql-' . ($skip ? 'skip' : 'log'), 'case "$*" in *version_comment*) echo "8.4.13 MySQL Community Server - GPL 0"; exit 0;; esac; printf "%s\n" "$@" > "' . $this->root . '/argv"; cat > "' . $this->root . '/stdin"');
             $path   = $this->root . '/' . $file;
             file_put_contents($path, $dump);
             (new DumpImporter('mysql://drill:pw@db/home', $client, drillSkipBinlog: $skip))->importInto($path, 'drill_1');
             self::assertSame($expected, (string) file_get_contents($this->root . '/stdin'));
-            $init = '--init-command=SET ' . ($skip ? 'SESSION sql_log_bin = 0, ' : '') . DumpImporter::DRILL_INIT_SQL_MODE;
+            $init = '--init-command=SET NAMES utf8mb4, ' . ($skip ? 'SESSION sql_log_bin = 0, ' : '') . DumpImporter::DRILL_INIT_SQL_MODE;
             self::assertContains($init, explode("\n", (string) file_get_contents($this->root . '/argv')));
         }
     }
@@ -264,7 +264,7 @@ final class DrillDumpFilterTest extends TestCase
 
     public function testDrillSessionsSkipTheBinaryLogOnDemand(): void
     {
-        $client = EngineFixtures::client($this->root, 'mysql', 'case "$*" in *VERSION*) echo 9.7.4; exit 0;; esac; printf "%s\n" "$@" >> "' . $this->root . '/argv"; cat > /dev/null');
+        $client = EngineFixtures::client($this->root, 'mysql', 'case "$*" in *version_comment*) echo "9.7.4 MySQL Community Server - GPL 0"; exit 0;; esac; printf "%s\n" "$@" >> "' . $this->root . '/argv"; cat > /dev/null');
         file_put_contents($this->root . '/dump.sql', "INSERT INTO `t` VALUES (1);\n");
 
         foreach ([false, true] as $skip) {
@@ -276,7 +276,7 @@ final class DrillDumpFilterTest extends TestCase
             $importer->dropSchema('drill_1');
             $argv = explode("\n", (string) file_get_contents($this->root . '/argv'));
             self::assertCount($skip ? 2 : 0, array_keys($argv, self::INIT, true), 'create and drop');
-            self::assertContains('--init-command=SET ' . ($skip ? 'SESSION sql_log_bin = 0, ' : '') . DumpImporter::DRILL_INIT_SQL_MODE, $argv, 'import');
+            self::assertContains('--init-command=SET NAMES utf8mb4, ' . ($skip ? 'SESSION sql_log_bin = 0, ' : '') . DumpImporter::DRILL_INIT_SQL_MODE, $argv, 'import');
 
             // A restore (no drill schema) is never kept out of the binary log.
             (new Filesystem())->remove($this->root . '/argv');
@@ -288,7 +288,7 @@ final class DrillDumpFilterTest extends TestCase
     public function testMariaDbServersAreRefused(): void
     {
         // ZJJ-1: SET SESSION sql_log_bin needs BINLOG ADMIN on MariaDB, which is far too wide for a drill account.
-        $client = EngineFixtures::client($this->root, 'mariadb', 'case "$*" in *VERSION*) echo 11.8.10-MariaDB-log; exit 0;; esac; echo ran >> "' . $this->root . '/ran"; cat > /dev/null');
+        $client = EngineFixtures::client($this->root, 'mariadb', 'case "$*" in *version_comment*) echo "11.8.10-MariaDB-log mariadb.org binary distribution 1"; exit 0;; esac; echo ran >> "' . $this->root . '/ran"; cat > /dev/null');
         file_put_contents($this->root . '/dump.sql', "INSERT INTO `t` VALUES (1);\n");
         $importer = new DumpImporter('mysql://drill:pw@db/home', $client, drillSkipBinlog: true);
         foreach ([static fn () => $importer->createSchema('drill_1'), fn () => $importer->importInto($this->root . '/dump.sql', 'drill_1')] as $call) {
@@ -305,8 +305,19 @@ final class DrillDumpFilterTest extends TestCase
         $importer->dropSchema('drill_1');
         (new DumpImporter('mysql://drill:pw@db/home', $client))->createSchema('drill_1');
 
-        // The version query itself fails or times out.
-        foreach (['echo "ERROR 2002 (HY000): no server" >&2; exit 1' => 'ERROR 2002', 'sleep 5' => 'timed out'] as $body => $message) {
+        // ZJJ-14: a MariaDB whose version string was changed is still told by its comment or its Aria engine.
+        foreach (['8.4.13 MariaDB Server 0', '8.4.13 Source distribution 1'] as $i => $probe) {
+            $spoofed = EngineFixtures::client($this->root, 'spoofed-' . $i, 'echo "' . $probe . '"');
+            try {
+                (new DumpImporter('mysql://drill:pw@db/home', $spoofed, drillSkipBinlog: true))->createSchema('drill_1');
+                self::fail('Expected a refusal for ' . $probe);
+            } catch (InvalidArgumentException $e) {
+                self::assertStringContainsString('refused on MariaDB servers', $e->getMessage());
+            }
+        }
+
+        // The probe itself fails, times out or answers something else.
+        foreach (['echo "ERROR 2002 (HY000): no server" >&2; exit 1' => 'ERROR 2002', 'sleep 5' => 'timed out', 'echo garbage' => 'could not be identified'] as $body => $message) {
             $broken = EngineFixtures::client($this->root, 'broken-' . md5($body), $body);
             try {
                 (new DumpImporter('mysql://drill:pw@db/home', $broken, timeoutSeconds: 1, drillSkipBinlog: true))->createSchema('drill_1');
@@ -326,7 +337,7 @@ final class DrillDumpFilterTest extends TestCase
     public function testAccessDeniedNamesTheGrant(): void
     {
         // ZJJ-7: ERROR 1227 of a drill session with skip_binlog points at SESSION_VARIABLES_ADMIN.
-        $client = EngineFixtures::client($this->root, 'denied', 'case "$*" in *VERSION*) echo 9.7.4; exit 0;; esac; cat > /dev/null; echo "ERROR 1227 (42000) at line 1: Access denied; you need (at least one of) the SUPER, SYSTEM_VARIABLES_ADMIN or SESSION_VARIABLES_ADMIN privilege(s) for this operation" >&2; exit 1');
+        $client = EngineFixtures::client($this->root, 'denied', 'case "$*" in *version_comment*) echo "9.7.4 MySQL Community Server - GPL 0"; exit 0;; esac; cat > /dev/null; echo "ERROR 1227 (42000) at line 1: Access denied; you need (at least one of) the SUPER, SYSTEM_VARIABLES_ADMIN or SESSION_VARIABLES_ADMIN privilege(s) for this operation" >&2; exit 1');
         file_put_contents($this->root . '/dump.sql', "INSERT INTO `t` VALUES (1);\n");
         foreach ([true, false] as $skip) {
             $importer = new DumpImporter('mysql://drill:pw@db/home', $client, drillSkipBinlog: $skip);

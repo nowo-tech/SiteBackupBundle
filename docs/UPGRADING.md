@@ -162,7 +162,7 @@ No breaking change.
   log / GTID stream. On MySQL, `backup.drill.skip_binlog: true` with `SESSION_VARIABLES_ADMIN` on the drill account
   runs every drill session with `sql_log_bin = 0`. Without the grant the drill fails with `ERROR 1227`. Read
   [SECURITY.md](SECURITY.md#restore-drills-and-the-binary-log-backupdrillskip_binlog) first: the grant is wide, imported
-  archives and MariaDB servers are refused with the option. It does not replace `log_bin_trust_function_creators`
+  archives, unsigned remote archives and MariaDB servers are refused with the option. It does not replace `log_bin_trust_function_creators`
   for triggers and stored functions.
 - **Drill imports drop more lines** (outside routine bodies): `SQL_LOG_BIN` lines in every spelling and case,
   mysqldump's `SET @MYSQLDUMP_TEMP_LOG_BIN`, `SET @@GLOBAL.GTID_PURGED` (also over several lines),
@@ -171,7 +171,9 @@ No breaking change.
 - **Drill imports are refused when the dump holds a binary log, GTID, replication or dynamic SQL statement**
   (`GTID_NEXT`, `PREPARE` / `EXECUTE`, `SET GLOBAL`, `PURGE BINARY LOGS`, …), routine bodies included. Dumps of
   mysqldump and mariadb-dump never hold them; a database whose routines use dynamic SQL cannot be drilled any more
-  (restores are unchanged).
+  (restores are unchanged). The same holds for `sql_mode` values outside the allow-list (`ANSI_QUOTES`,
+  `NO_BACKSLASH_ESCAPES`, `ANSI`, `ORACLE`, …) and client character sets other than `utf8mb4`, `utf8mb3`, `utf8`,
+  `latin1`, `binary` and `ascii`; drill imports start with `SET NAMES utf8mb4`.
 
 ## To 1.42.0
 

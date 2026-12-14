@@ -253,11 +253,28 @@ never have).
 **The statement scan (always on, 1.43).** Before anything is imported, every drill import is refused when the
 statements the client would receive hold `GTID_NEXT`, `binlog_format`, `SQL_LOG_BIN`, `PREPARE` / `EXECUTE` /
 `DEALLOCATE`, `GLOBAL`, `PERSIST`, `PURGE`, `BINLOG`, `RESET MASTER|BINARY|REPLICA|SLAVE`,
-`CHANGE MASTER|REPLICATION`, `START|STOP SLAVE|REPLICA|GROUP_REPLICATION`, a `sql_mode` change other than the forms
-dumps write, a client command (`\d`, `\.`, …) or an unusual `DELIMITER`. It reads the dump as a small SQL lexer: row
-data and comments never match, versioned comments (`/*!80000 … */`, `/*M!100000 … */`) and routine, trigger and event
-bodies (inside `DELIMITER ;;` blocks) do. Drill imports run without `NO_BACKSLASH_ESCAPES` / `ANSI_QUOTES`
-(`DumpImporter::DRILL_INIT_SQL_MODE`), so the server reads string literals as the scan does. mysqldump and
+`CHANGE MASTER|REPLICATION`, `START|STOP SLAVE|REPLICA|GROUP_REPLICATION`, a `sql_mode` or client character set
+change other than the forms dumps write, a client command (`\d`, `\.`, …) or an unusual `DELIMITER`. It reads the
+dump as a small SQL lexer: row data and comments never match, versioned comments (`/*!80000 … */`, `/*M!100000 … */`)
+and routine, trigger and event bodies (inside `DELIMITER ;;` blocks) do.
+
+The lexer reads string literals and quoted names one way: backslash escapes on, double quotes as strings, and a client
+character set in which no multi-byte character ends with the byte of `\` or a quote. The server reads them the same
+way only because the drill pins and guards that reading:
+
+- every drill import session starts with `SET NAMES utf8mb4` (and the client's `--default-character-set=utf8mb4`), and
+  with the session `sql_mode` minus `NO_BACKSLASH_ESCAPES`, `ANSI_QUOTES` and the combination modes that imply one
+  (`DumpImporter::DRILL_INIT_SQL_MODE`);
+- the dump may set `sql_mode` only to a literal whose every mode is on `DrillStatementScanner::SQL_MODES` (never
+  `NO_BACKSLASH_ESCAPES`, `ANSI_QUOTES`, `ANSI`, `ORACLE`, `MSSQL`, `DB2`, `POSTGRESQL`, `MAXDB`), or back to a value
+  saved from `@@sql_mode` (`@OLD_SQL_MODE`, `@saved_sql_mode`);
+- the dump may switch the client character set (`SET NAMES`, `SET CHARACTER SET`, `SET CHARSET`,
+  `character_set_client`) only to `utf8mb4`, `utf8mb3`, `utf8`, `latin1`, `binary` or `ascii`, or back to a value
+  saved from `@@character_set_client` (`@OLD_CHARACTER_SET_CLIENT`, `@saved_cs_client`). In `gbk`, `sjis`, `big5`,
+  `cp932` or `gb18030`, a multi-byte character can end with the byte of `\`, so the next quote would end a literal
+  the lexer still reads as open.
+
+A database whose routines were created with one of the refused modes or character sets cannot be drilled. mysqldump and
 mariadb-dump never write these statements outside the lines drills drop (`SQL_LOG_BIN`, `GTID_PURGED`,
 `gtid_slave_pos`, `CHANGE MASTER|REPLICATION SOURCE TO`), so a dump of your own database is never refused, unless its
 routines use dynamic SQL or set those variables. The scan is best effort, like the EO-M3 / EO-R1 database scan: the
@@ -267,8 +284,9 @@ drill account's grants stay the real limit.
 
 - Enable `skip_binlog` only to drill **your own archives** (taken by this bundle on this host). **Imported archives**
   (`imported_from`, uploaded or copied in) are refused with `skip_binlog`: drill them without it.
-- Archives drilled from remote storage cannot be told apart from your own unless they are signed: sign your archives,
-  keep the remote storage write-only for other parties, or leave `skip_binlog` off.
+- **Remote drills** run with `skip_binlog` only on an archive whose signature verified (`backup.signing`, ZJJ-13):
+  an unsigned or imported remote archive is refused before anything is imported. Sign your backups, or drill remote
+  archives without `skip_binlog`.
 - Grant `SESSION_VARIABLES_ADMIN` only to the dedicated drill account, never to the live or the restore account, and
   never grant it `SUPER`, `SYSTEM_VARIABLES_ADMIN`, `BINLOG_ADMIN` or `REPLICATION_SLAVE_ADMIN`.
 - If you can, drill on a replica or a server without binary logging instead: then `skip_binlog` is not needed.
@@ -276,7 +294,8 @@ drill account's grants stay the real limit.
 **MariaDB is refused.** On MariaDB, `SET SESSION sql_log_bin` needs `BINLOG ADMIN` (or `SUPER`), which also lets the
 account run `PURGE BINARY LOGS` and change global binary-log settings (`binlog_format`, `binlog_expire_logs_seconds`).
 The bundle never asks for it: with `skip_binlog`, a drill on a MariaDB server is refused before it creates or imports
-anything (the server version is read first). Do not grant `BINLOG ADMIN` to a drill account. Drill MariaDB without
+anything. One query on the drill connection reads the version, `@@version_comment` and whether the Aria engine exists
+(MariaDB only), so a changed version string does not hide a MariaDB server. Do not grant `BINLOG ADMIN` to a drill account. Drill MariaDB without
 `skip_binlog`, on a replica or on a server without binary logging.
 
 **Without `skip_binlog`** the drill account needs no global privilege at all: the dump's `SQL_LOG_BIN` lines are

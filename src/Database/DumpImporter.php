@@ -98,12 +98,22 @@ final class DumpImporter
     public const SKIP_BINLOG_INIT_COMMAND = '--init-command=SET SESSION sql_log_bin = 0';
 
     /**
-     * 1.43 (ZJJ-2): drill imports start without `NO_BACKSLASH_ESCAPES` / `ANSI_QUOTES` (nor the combined modes that
-     * imply `ANSI_QUOTES`), so string literals are read as the statement scan reads them ({@see DrillStatementScanner});
-     * every other mode of the server is kept. The dump may then only set `sql_mode` to a string literal without them
-     * or back to a value saved from `@@sql_mode`.
+     * 1.43 (ZJJ-2, ZJJ-11): drill imports start without `NO_BACKSLASH_ESCAPES` / `ANSI_QUOTES` (nor the combined
+     * modes that imply `ANSI_QUOTES`), so string literals are read as the statement scan reads them
+     * ({@see DrillStatementScanner}); every other mode of the server is kept. The dump may then only set `sql_mode`
+     * to modes of {@see DrillStatementScanner::SQL_MODES} or back to a value saved from `@@sql_mode`.
      */
     public const DRILL_INIT_SQL_MODE = "SESSION sql_mode = TRIM(BOTH ',' FROM REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(CONCAT(',', @@SESSION.sql_mode, ','), ',NO_BACKSLASH_ESCAPES,', ','), ',ANSI_QUOTES,', ','), ',ANSI,', ','), ',ORACLE,', ','), ',MSSQL,', ','), ',DB2,', ','), ',POSTGRESQL,', ','), ',MAXDB,', ','))";
+
+    /**
+     * 1.43 (ZJJ-12): drill imports start with this client character set (`--default-character-set` and the init
+     * command), in which no multi-byte character ends with the byte of `\` or a quote. The dump may then only switch to
+     * {@see DrillStatementScanner::CHARSETS} or back to a value saved from `@@character_set_client`.
+     */
+    public const DRILL_CHARSET = 'utf8mb4';
+
+    /** 1.43 (ZJJ-1, ZJJ-14): one query, one connection: the version, its comment and the Aria engine (MariaDB only). */
+    private const SERVER_PROBE = "SELECT CONCAT_WS(' ', VERSION(), @@version_comment, (SELECT COUNT(*) FROM information_schema.ENGINES WHERE ENGINE = 'Aria'))";
 
     /** 1.43 (ZJJ-1): where the risks of `backup.drill.skip_binlog` are described. */
     private const SKIP_BINLOG_DOCS = 'see docs/SECURITY.md#restore-drills-and-the-binary-log-backupdrillskip_binlog';
@@ -243,7 +253,8 @@ final class DumpImporter
         if ($schema !== null) {
             // EO-M3: the client itself skips statements for any other database (Oracle and MariaDB clients).
             $options[] = '--one-database';
-            $options[] = '--init-command=SET ' . ($this->drillSkipBinlog ? 'SESSION sql_log_bin = 0, ' : '') . self::DRILL_INIT_SQL_MODE;
+            $options[] = '--default-character-set=' . self::DRILL_CHARSET;
+            $options[] = '--init-command=SET NAMES ' . self::DRILL_CHARSET . ', ' . ($this->drillSkipBinlog ? 'SESSION sql_log_bin = 0, ' : '') . self::DRILL_INIT_SQL_MODE;
         }
         $spec = MysqlDumpCommandFactory::clientFromDatabaseUrl((string) $this->databaseUrl, $this->skipSslVerifyServerCert, $this->clientBinary, $options, $schema);
 
@@ -331,7 +342,7 @@ final class DumpImporter
      * One piece of a drill dump: filtered like sed, then scanned for statements (1.43).
      *
      * @param array{inDelimiter: bool, inDrop: bool, inBlock: bool, startsDrop: bool, dropped: bool, delimiterEnd: bool, last: string} $filter
-     * @param array{mode: string, carry: string, k: string, v: string} $statements
+     * @param array{mode: string, carry: string, k: string, v: string, g: string} $statements
      *
      * @throws DumpFailedException
      *
@@ -467,7 +478,7 @@ final class DumpImporter
     private function assertSkipBinlogServer(): void
     {
         try {
-            $spec = MysqlDumpCommandFactory::clientFromDatabaseUrl((string) $this->databaseUrl, $this->skipSslVerifyServerCert, $this->clientBinary, ['--batch', '--skip-column-names', '--execute=SELECT VERSION()']);
+            $spec = MysqlDumpCommandFactory::clientFromDatabaseUrl((string) $this->databaseUrl, $this->skipSslVerifyServerCert, $this->clientBinary, ['--batch', '--skip-column-names', '--execute=' . self::SERVER_PROBE]);
         } catch (InvalidArgumentException $e) {
             throw new DumpFailedException('SQL import: ' . $e->getMessage(), 0, $e);
         }
@@ -475,12 +486,16 @@ final class DumpImporter
         try {
             ProcessDeadline::run($process, min(30, $this->timeout()));
         } catch (ProcessTimedOutException) {
-            throw new DumpFailedException('SELECT VERSION() timed out.');
+            throw new DumpFailedException('The server probe of backup.drill.skip_binlog timed out.');
         }
         if (!$process->isSuccessful()) {
             throw new DumpFailedException('SQL statement failed: ' . self::safeError($process->getErrorOutput()));
         }
-        if (stripos($process->getOutput(), 'mariadb') !== false) {
+        if (preg_match('/^(.+) (\d+)$/s', trim($process->getOutput()), $probe) !== 1) {
+            throw new DumpFailedException('backup.drill.skip_binlog: the server could not be identified (' . self::SKIP_BINLOG_DOCS . ').');
+        }
+        // ZJJ-14: the version string can be changed (--version); the comment and the Aria engine are MariaDB's own.
+        if (stripos($probe[1], 'mariadb') !== false || $probe[2] !== '0') {
             throw new InvalidArgumentException('backup.drill.skip_binlog is refused on MariaDB servers: it would need BINLOG ADMIN on the drill account, which lets a dump purge the binary logs and change their global settings. Drill without it, on a server without binary logging, or on a replica (' . self::SKIP_BINLOG_DOCS . ').');
         }
     }

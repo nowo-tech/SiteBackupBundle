@@ -96,6 +96,29 @@ final class RealDrillBinlogTest extends TestCase
         }
         self::assertSame($before, $this->gtidExecuted($client, $url));
         self::assertStringNotContainsString(self::FOREIGN_GTID, $this->gtidExecuted($client, $url));
+
+        // ZJJ-11 / ZJJ-12 re-audit PoCs (ANSI double-quoted name, gbk backslash): refused before the client runs.
+        $pocs = [
+            'a SQL_MODE change'             => "/*!40101 SET sql_mode='ANSI' */;\nSELECT 1 AS \"a\\\"; SET GTID_NEXT='" . self::FOREIGN_GTID . ":98'; CREATE TABLE t_ansi (id int primary key); -- \"\n",
+            'a client character set change' => "SET NAMES gbk;\nSELECT '\xbf\\'; SET GTID_NEXT='" . self::FOREIGN_GTID . ":97'; CREATE TABLE t_gbk (id int primary key); -- ';\n",
+        ];
+        foreach ($pocs as $refusal => $poc) {
+            $schema = 'beacon_rdrill_gtid_' . bin2hex(random_bytes(4));
+            $dump   = $shared . '/drill-' . $schema . '.sql';
+            file_put_contents($dump, $poc);
+            $importer->createSchema($schema);
+            try {
+                $importer->importInto($dump, $schema);
+                self::fail('Expected a refusal');
+            } catch (DumpFailedException $e) {
+                self::assertStringContainsString('The dump holds ' . $refusal, $e->getMessage());
+            } finally {
+                self::assertSame('0', $this->query($client, $url, "SELECT COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA = '" . $schema . "'"));
+                $importer->dropSchema($schema);
+                (new Filesystem())->remove($dump);
+            }
+        }
+        self::assertSame($before, $this->gtidExecuted($client, $url));
     }
 
     public function testMariaDbRefusesSkipBinlog(): void

@@ -120,6 +120,9 @@ final class RemoteRestoreDrill implements RemoteRestoreDrillInterface
 
     public const ACCOUNT_REQUIRED = 'Remote restore drills always run on backup.drill.database_url (an account granted only on the drill schemas), never on the live account: configure it.';
 
+    /** 1.43 (ZJJ-13): backup.drill.skip_binlog on a remote archive whose signature was not verified. */
+    public const SKIP_BINLOG_UNSIGNED = 'backup.drill.skip_binlog is refused for remote archives whose signature is not verified (or that were imported): its grant (SESSION_VARIABLES_ADMIN) widens what a foreign dump could do. Sign your backups (backup.signing) or drill without it (see docs/SECURITY.md).';
+
     private const CHUNK_BYTES = 1024 * 1024;
 
     private const SIDECAR_MAX_BYTES = 64 * 1024;
@@ -292,6 +295,10 @@ final class RemoteRestoreDrill implements RemoteRestoreDrillInterface
             $progress?->progress(DrillProgressInterface::DECRYPT);
             $unpacked = $this->archiver->unpackForDrill($archive, $sha256, $sidecar, $password, $work, $beat, $this->budget($work));
             $this->filesystem->remove($archive);
+            if ($this->drill->skipsBinlog() && (!$unpacked['signed'] || isset($unpacked['meta']['imported_from']))) {
+                // 1.43 (ZJJ-13): only an archive this bundle signed (verified) may run on the wider grant.
+                throw new InvalidArgumentException(self::SKIP_BINLOG_UNSIGNED);
+            }
             $expected = SnapshotTableStats::expected($unpacked['meta']);
             $report   = $this->drill->importAndCompare($unpacked['payload'] . '/database/dump.sql', $expected['stats'], $request->schema, $request->rowTolerance, $progress instanceof DrillProgressInterface ? new BeatingProgress($progress, $beat) : $beat, $started, $request->tolerateTables, $expected['unstable'], $expected['in_snapshot']);
         } finally {

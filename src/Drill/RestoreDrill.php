@@ -282,6 +282,14 @@ final class RestoreDrill
     }
 
     /**
+     * 1.43: whether the drill sessions run with `sql_log_bin = 0` (`backup.drill.skip_binlog`).
+     */
+    public function skipsBinlog(): bool
+    {
+        return $this->importer->skipsBinlog();
+    }
+
+    /**
      * Creates the throwaway schema on the drill account; it must not exist (1.41+).
      */
     public function createSchema(string $schema): void

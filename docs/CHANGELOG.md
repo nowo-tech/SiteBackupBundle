@@ -96,16 +96,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`backup.drill.skip_binlog`** (env-only bool, default `false`; Beacon/DEVOPS): keeps restore drills of your own
   archives out of the binary log / GTID stream. Every drill session (create, import and drop of the drill schema)
   starts with `SET SESSION sql_log_bin = 0` (the client's `--init-command`). The drill account needs
-  `SESSION_VARIABLES_ADMIN` (MySQL), else `ERROR 1227` (the error names the grant). Refused for imported archives
-  and on MariaDB servers, where it would need `BINLOG ADMIN` (audit ZJJ-1). Not a replacement for
+  `SESSION_VARIABLES_ADMIN` (MySQL), else `ERROR 1227` (the error names the grant). Refused for imported archives,
+  for remote archives whose signature is not verified (ZJJ-13), and on MariaDB servers, where it would need
+  `BINLOG ADMIN` (ZJJ-1; detected by version, `@@version_comment` and the Aria engine, ZJJ-14). Not a replacement for
   `log_bin_trust_function_creators` (triggers and stored functions, `ERROR 1419`). See the new section of
   `docs/SECURITY.md` for the risks of the grant. `Database\DrillDumpFilter` holds the sed script and its PHP twin.
 - **Statement scan of drill imports** (`Database\DrillStatementScanner`, always on, audit ZJJ-2): a drill import is
   refused before anything is imported when the dump holds `GTID_NEXT`, `binlog_format`, `SQL_LOG_BIN`, dynamic SQL
   (`PREPARE` / `EXECUTE` / `DEALLOCATE`), `SET GLOBAL` / `@@GLOBAL.`, `PERSIST`, `PURGE`, `BINLOG`, `RESET MASTER`,
-  `CHANGE MASTER|REPLICATION`, `START|STOP SLAVE|REPLICA`, a `sql_mode` change other than the forms dumps write or a
-  client command, including inside versioned comments and routine bodies; row data and comments never match. Drill
-  imports start without `NO_BACKSLASH_ESCAPES` / `ANSI_QUOTES` (`DumpImporter::DRILL_INIT_SQL_MODE`).
+  `CHANGE MASTER|REPLICATION`, `START|STOP SLAVE|REPLICA` or a client command, including inside versioned comments
+  and routine bodies; row data and comments never match. So the server reads literals as the scan does, drill
+  imports start with `SET NAMES utf8mb4` and without `NO_BACKSLASH_ESCAPES` / `ANSI_QUOTES`
+  (`DumpImporter::DRILL_INIT_SQL_MODE`), and the dump may set `sql_mode` only to allow-listed modes (ZJJ-11) and the
+  client character set only to `utf8mb4`, `utf8mb3`, `utf8`, `latin1`, `binary` or `ascii` (ZJJ-12), or back to
+  the saved values.
 
 ### Fixed
 

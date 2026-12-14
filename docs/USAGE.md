@@ -388,7 +388,8 @@ drops the schema. Exit 0 when the drill passes, 1 when tables differ, 2 on error
   - 1.43: the **statement scan** refuses a drill import, before anything is imported, when the dump still holds a
     binary log, GTID, replication or dynamic SQL statement (`GTID_NEXT`, `binlog_format`, `PREPARE` / `EXECUTE`,
     `SET GLOBAL`, `PURGE BINARY LOGS`, …), anywhere: versioned comments and routine bodies included, row data
-    excluded. Real dumps never hold them; routines that use dynamic SQL are refused too. See
+    excluded. Real dumps never hold them; routines that use dynamic SQL are refused too. So are `sql_mode` and client
+    character set changes other than the forms dumps write (drill imports start with `SET NAMES utf8mb4`). See
     [SECURITY.md](SECURITY.md#restore-drills-and-the-binary-log-backupdrillskip_binlog).
 
   **Keeping drills out of the binary log (`backup.drill.skip_binlog`, 1.43).** With binary logging on, everything
@@ -404,7 +405,8 @@ drops the schema. Exit 0 when the drill passes, 1 when tables differ, 2 on error
   writes anything (the error names the grant). **That grant is wide**: it lets a dump set any restricted session
   variable, `gtid_next` included (errant GTIDs on the production server). Read
   [SECURITY.md](SECURITY.md#restore-drills-and-the-binary-log-backupdrillskip_binlog) before enabling it, and enable it
-  only to drill your own archives: **imported archives are refused** with `skip_binlog`, and so are **MariaDB
+  only to drill your own archives: **imported archives are refused** with `skip_binlog`, so are **remote archives
+  whose signature is not verified**, and so are **MariaDB
   servers** (there it would need `BINLOG ADMIN`, which can purge the binary logs: never grant it). It only affects the
   drill's own sessions: restores, imports and the live database are binlogged as before. It is **not** a replacement
   for `log_bin_trust_function_creators`: MySQL checks that setting whenever binary logging is on, even in a session
