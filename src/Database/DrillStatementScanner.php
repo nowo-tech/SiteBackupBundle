@@ -8,11 +8,13 @@ use function array_pop;
 use function explode;
 use function in_array;
 use function preg_match;
+use function preg_match_all;
 use function preg_replace;
 use function preg_replace_callback;
 use function rtrim;
 use function str_contains;
 use function str_replace;
+use function str_starts_with;
 use function stripos;
 use function strlen;
 use function strpos;
@@ -37,6 +39,8 @@ use function trim;
  *   a saved name only from its own `@@variable`, and restored only after that save (the caller-held state records
  *   it);
  * - (ZJJ-16) a quoted or non-ASCII user variable name (`` @`x` ``, `@'x'`, `@"x"`).
+ * - (ZJJ-21) anything that would make the server or the mysql client end a literal or comment elsewhere than the
+ *   scan ({@see self::walk()}).
  * - (ZJJ-19) a statement cut at {@see self::STATEMENT_MAX} that names a guarded setting before the cut, and any
  *   `SET` statement longer than that.
  *
@@ -63,10 +67,13 @@ final class DrillStatementScanner
     /** System variable names (also quoted). */
     private const VARIABLES = '/\b(?:GTID_NEXT|BINLOG_FORMAT|SQL_LOG_BIN)\b/i';
 
-    /** A `DELIMITER` line: the client command; only `;`, `;;`, `//`, `$$` are accepted (a quote would desync the scan). */
+    /**
+     * A `DELIMITER` line: the client command; only `;`, `;;`, `//` are accepted (a quote would desync the scan; `$$`
+     * would read as a dollar-quoted string, ZJJ-21).
+     */
     private const DELIMITER = '/^\s*DELIMITER\b(?:[ \t]+(\S*))?/i';
 
-    private const SAFE_DELIMITER = '/^(?:;|;;|\/\/|\$\$)$/';
+    private const SAFE_DELIMITER = '/^(?:;|;;|\/\/)$/';
 
     /** Client commands that change the delimiter (`\d`) are refused. */
     private const CLIENT_DELIMITER = '/^\s*\\\\d/';
@@ -94,16 +101,30 @@ final class DrillStatementScanner
     private const BLOCK_COMMENT = '\/\*(?!M?!)(?:[^*]++|\*(?!\/))*+\*\/';
 
     /** `#` and `-- ` (MySQL: `--` then a space or a control character) up to the end of the line. */
-    private const LINE_COMMENT = '#[^\n]*+\n|--(?:\n|[\x00-\x09\x0b-\x20][^\n]*+\n)';
+    private const LINE_COMMENT = '#[^\n]*+\n|--(?:\n|[\x00-\x09\x0b-\x20\x7f][^\n]*+\n)';
 
     /** The opening of a versioned comment (its content is code). */
     private const VERSIONED = '\/\*M?!\d*';
 
     /** Code up to the first literal or comment that does not end in the piece. */
-    private const CODE_RUN = '/\G(?:[^\'"`#\/-]++|' . self::SQ . '|' . self::DQ . '|' . self::BQ . '|' . self::BLOCK_COMMENT . '|' . self::LINE_COMMENT . '|-(?!-[\x00-\x20])|\/(?!\*)|' . self::VERSIONED . ')*+/';
+    private const CODE_RUN = '/\G(?:[^\'"`#\/-]++|' . self::SQ . '|' . self::DQ . '|' . self::BQ . '|' . self::BLOCK_COMMENT . '|' . self::LINE_COMMENT . '|-(?!-[\x00-\x20\x7f])|\/(?!\*)|' . self::VERSIONED . ')*+/';
 
     /** Literals and comments of a run of code, in lexical order. */
     private const CONSTRUCTS = '/' . self::BQ . '|' . self::DQ . '|' . self::SQ . '|' . self::BLOCK_COMMENT . '|' . self::LINE_COMMENT . '/';
+
+    /**
+     * ZJJ-21: the tokens of a run of code that the versioned comment checks walk, in lexical order: versioned comment
+     * openings and closings, literals, quoted names, comments and the client delimiters.
+     */
+    private const WALK = '/' . self::VERSIONED . '|\*\/|' . self::SQ . '|' . self::DQ . '|' . self::BQ . '|' . self::BLOCK_COMMENT . '|' . self::LINE_COMMENT . '|;;?|\/\//';
+
+    /** `--` then a control character the server reads as a comment and the mysql client as code (ZJJ-21). */
+    private const SPLIT_DASHES = '/^--[\x00-\x08\x0e-\x1f\x7f]/';
+
+    /** A dollar-quoted string opening (`$$`, `$tag$`): MySQL 9 reads it in stored program bodies (ZJJ-21). */
+    private const DOLLAR_QUOTE = '/(?<![\w$])\$[A-Za-z0-9_]*\$/';
+
+    private const UNCLOSED = 'a versioned comment that is not closed before its statement ends';
 
     /** Versioned comment marks become blanks. */
     private const MARKS = '/' . self::VERSIONED . '|\*\//';
@@ -188,11 +209,11 @@ final class DrillStatementScanner
     private const CHARSET_WORD = '(?:ascii|binary|latin1|utf8mb3|utf8mb4|utf8)';
 
     /**
-     * @return array{mode: string, carry: string, k: string, v: string, g: string, s: string, n: string}
+     * @return array{mode: string, carry: string, k: string, v: string, g: string, s: string, n: string, c: string, d: string, b: string}
      */
     public static function start(): array
     {
-        return ['mode' => 'code', 'carry' => '', 'k' => '', 'v' => '', 'g' => '', 's' => ' ', 'n' => ''];
+        return ['mode' => 'code', 'carry' => '', 'k' => '', 'v' => '', 'g' => '', 's' => ' ', 'n' => '', 'c' => '', 'd' => ';', 'b' => '1'];
     }
 
     /**
@@ -206,7 +227,7 @@ final class DrillStatementScanner
             return 'the client command \\d';
         }
         if (preg_match(self::DELIMITER, $line, $m) === 1 && preg_match(self::SAFE_DELIMITER, $m[1] ?? '') !== 1) {
-            return 'a DELIMITER other than ;, ;;, // or $$';
+            return 'a DELIMITER other than ;, ;; or //';
         }
 
         return null;
@@ -215,15 +236,21 @@ final class DrillStatementScanner
     /**
      * Scans one piece the client receives. $endOfLine: the piece ends its line (nothing is carried).
      *
-     * @param array{mode: string, carry: string, k: string, v: string, g: string, s: string, n: string} $state updated
+     * @param array{mode: string, carry: string, k: string, v: string, g: string, s: string, n: string, c: string, d: string, b: string} $state updated
      *
      * @return string|null the statement found (refusal), or null
      */
     public static function scan(array &$state, string $piece, bool $endOfLine): ?string
     {
+        if (str_contains($piece, "\0")) {
+            // ZJJ-21: dumps escape NUL (`\0`); the clients cut or refuse a raw one.
+            return 'a NUL byte';
+        }
         $chunk          = $state['carry'] . $piece;
         $state['carry'] = '';
-        $hold           = '';
+        // A run of code that starts the line (a `DELIMITER` line is read there, ZJJ-21).
+        $lineStart = $state['b'] === '1' && $state['mode'] === 'code';
+        $hold      = '';
         if (!$endOfLine) {
             $kept  = rtrim($chunk, self::CUT_TAIL);
             $hold  = substr($chunk, strlen($kept));
@@ -233,7 +260,11 @@ final class DrillStatementScanner
         $pos = 0;
         while ($pos < $n) {
             if ($state['mode'] !== 'code') {
-                $end = self::closing($state, $chunk, $pos);
+                $end   = self::closing($state, $chunk, $pos);
+                $found = self::open($state, substr($chunk, $pos, ($end ?? $n) - $pos));
+                if ($found !== null) {
+                    return $found;
+                }
                 if ($end === null) {
                     break;
                 }
@@ -245,8 +276,9 @@ final class DrillStatementScanner
                 // A PCRE limit (backtrack / JIT stack): refused rather than read wrongly.
                 return 'a line the scan cannot read';
             }
-            $stop  = $pos + strlen($run[0]);
-            $found = self::code($state, $run[0]);
+            $stop      = $pos + strlen($run[0]);
+            $found     = self::code($state, $run[0], $lineStart);
+            $lineStart = false;
             if ($found !== null) {
                 return $found;
             }
@@ -258,7 +290,11 @@ final class DrillStatementScanner
                 break;
             }
             // An unterminated literal or comment starts here and runs to the end of this piece.
-            $opener        = $chunk[$stop];
+            $opener = $chunk[$stop];
+            $found  = self::opening($state, substr($chunk, $stop, 3));
+            if ($found !== null) {
+                return $found;
+            }
             $state['mode'] = $opener === '-' || $opener === '#' ? 'line' : ($opener === '/' ? 'block' : $opener);
             $state['k'] .= ' ';
             $state['v'] .= ' ';
@@ -271,6 +307,7 @@ final class DrillStatementScanner
             return 'a line of more than 1 MiB of quotes, backslashes or dashes';
         }
         $state['carry'] = $hold;
+        $state['b']     = $endOfLine ? '1' : '';
 
         return null;
     }
@@ -278,7 +315,7 @@ final class DrillStatementScanner
     /**
      * End of the file: scans what is still carried.
      *
-     * @param array{mode: string, carry: string, k: string, v: string, g: string, s: string, n: string} $state updated
+     * @param array{mode: string, carry: string, k: string, v: string, g: string, s: string, n: string, c: string, d: string, b: string} $state updated
      */
     public static function finish(array &$state): ?string
     {
@@ -287,13 +324,18 @@ final class DrillStatementScanner
         $flagged    = $state['n'];
         $state['g'] = $state['n'] = '';
 
+        if ($found === null && $state['c'] !== '') {
+            // ZJJ-21: a versioned comment still open at the end of the dump.
+            $found = self::UNCLOSED;
+        }
+
         return $found ?? ($flagged !== '' ? $flagged : self::statement($state, $last));
     }
 
     /**
      * Where the literal or comment the scan is in closes in $chunk (from $pos), or null when it runs to the end.
      *
-     * @param array{mode: string, carry: string, k: string, v: string, g: string, s: string, n: string} $state
+     * @param array{mode: string, carry: string, k: string, v: string, g: string, s: string, n: string, c: string, d: string, b: string} $state
      */
     private static function closing(array &$state, string $chunk, int $pos): ?int
     {
@@ -325,14 +367,22 @@ final class DrillStatementScanner
      * Normalises a run of code (literals and plain comments become a blank, versioned comment marks too) and looks
      * for the statements, across the tail kept from the previous run.
      *
-     * @param array{mode: string, carry: string, k: string, v: string, g: string, s: string, n: string} $state
+     * @param array{mode: string, carry: string, k: string, v: string, g: string, s: string, n: string, c: string, d: string, b: string} $state
      */
-    private static function code(array &$state, string $run): ?string
+    private static function code(array &$state, string $run, bool $lineStart): ?string
     {
         if ($run === '') {
             return null;
         }
-        $normal    = (string) preg_replace('/\s+/', ' ', (string) preg_replace(self::MARKS, ' ', (string) preg_replace(self::CONSTRUCTS, ' ', $run)));
+        $normal = (string) preg_replace('/\s+/', ' ', (string) preg_replace(self::MARKS, ' ', (string) preg_replace(self::CONSTRUCTS, ' ', $run)));
+        if ($lineStart && preg_match(self::DELIMITER, $run, $delimiter) === 1) {
+            // ZJJ-21: a `DELIMITER` line (its value checked by lineStart()) sets the client delimiter.
+            if ($state['c'] !== '') {
+                return self::UNCLOSED;
+            }
+            $state['d'] = $delimiter[1] ?? '';
+            $normal     = (string) preg_replace('/^\s*DELIMITER\b/i', ' ', $normal);
+        }
         $keywords  = (string) preg_replace('/\s+/', ' ', $state['k'] . $normal);
         $variables = (string) preg_replace('/\s+/', ' ', $state['v'] . preg_replace(self::MARKS, ' ', (string) preg_replace(self::CONSTRUCTS, ' $1$2 ', $run)));
 
@@ -343,12 +393,120 @@ final class DrillStatementScanner
         if (preg_match(self::KEYWORDS, $keywords, $m) === 1 || preg_match(self::VARIABLES, $variables, $m) === 1) {
             return strtoupper((string) preg_replace('/\s+/', ' ', $m[0]));
         }
+        if (preg_match('/\bDELIMITER\b/i', $keywords) === 1) {
+            // ZJJ-21: the mysql client runs `delimiter …` anywhere in a line, not only at its start.
+            return 'a DELIMITER inside a line';
+        }
+        if (preg_match(self::DOLLAR_QUOTE, $keywords) === 1) {
+            return 'a dollar-quoted string';
+        }
+        $found = self::walk($state, $run);
+        if ($found !== null) {
+            return $found;
+        }
         $found = self::statements($state, self::guardStream($run));
         if ($found !== null) {
             return $found;
         }
         $state['k'] = substr($keywords, -self::TAIL);
         $state['v'] = substr(str_replace(['``', '""'], ['`', '"'], $variables), -self::TAIL);
+
+        return null;
+    }
+
+    /**
+     * ZJJ-21: the checks that keep the server's reading of literals and comments the scan's, whatever the server does
+     * with a versioned comment (it runs its content, or skips it to the first `*\/` when the version is above its own;
+     * MySQL always skips `/*M!`). Inside a versioned comment: no comment (`--`, `#`, `/*`), no nested versioned comment,
+     * no literal or quoted name holding `*\/`, no client delimiter; anywhere: no optimizer hint (`/*+`, which the
+     * mysql client reads quotes in), no backslash in a quoted name (the client reads it as an escape), no `--` then a
+     * control character the client reads as code.
+     *
+     * @param array{mode: string, carry: string, k: string, v: string, g: string, s: string, n: string, c: string, d: string, b: string} $state
+     */
+    private static function walk(array &$state, string $run): ?string
+    {
+        if ($state['c'] === '' && !str_contains($run, '/*') && !str_contains($run, '--') && (!str_contains($run, '`') || !str_contains($run, '\\'))) {
+            return null;
+        }
+        preg_match_all(self::WALK, $run, $tokens);
+        foreach ($tokens[0] as $token) {
+            $found = self::walkToken($state, $token);
+            if ($found !== null) {
+                return $found;
+            }
+        }
+
+        return null;
+    }
+
+    /**
+     * One token of {@see self::WALK}.
+     *
+     * @param array{mode: string, carry: string, k: string, v: string, g: string, s: string, n: string, c: string, d: string, b: string} $state
+     */
+    private static function walkToken(array &$state, string $token): ?string
+    {
+        $inside = $state['c'] !== '';
+        if (preg_match('/^\/\*M?!/', $token) === 1) {
+            if ($inside) {
+                return 'a comment inside a versioned comment';
+            }
+            $state['c'] = '1';
+
+            return null;
+        }
+        if ($token === '*/') {
+            $state['c'] = '';
+
+            return null;
+        }
+        if (in_array($token[0], ["'", '"', '`'], true)) {
+            return self::open($state, $token, $token[0]);
+        }
+        if ($token[0] === ';' || $token === '//') {
+            return $inside && ($token === $state['d'] || $state['d'] === ';') ? self::UNCLOSED : null;
+        }
+
+        return self::opening($state, $token);
+    }
+
+    /**
+     * A comment opening (or a whole comment): refused inside a versioned comment, as an optimizer hint, or as `--`
+     * followed by a control character the client reads as code.
+     *
+     * @param array{mode: string, carry: string, k: string, v: string, g: string, s: string, n: string, c: string, d: string, b: string} $state
+     */
+    private static function opening(array $state, string $comment): ?string
+    {
+        if (str_starts_with($comment, '/*+')) {
+            return 'an optimizer hint comment';
+        }
+        if (preg_match(self::SPLIT_DASHES, $comment) === 1) {
+            return 'a -- comment the client reads as code';
+        }
+        if ($state['c'] !== '' && $comment[0] !== "'" && $comment[0] !== '"' && $comment[0] !== '`') {
+            return 'a comment inside a versioned comment';
+        }
+
+        return null;
+    }
+
+    /**
+     * A literal or quoted name (or the part of one in a piece): a quoted name may not hold a backslash, and inside a
+     * versioned comment nothing may hold `*\/`.
+     *
+     * @param array{mode: string, carry: string, k: string, v: string, g: string, s: string, n: string, c: string, d: string, b: string} $state
+     */
+    private static function open(array $state, string $text, ?string $quote = null): ?string
+    {
+        $quote ??= $state['mode'];
+        if ($quote === '`' && str_contains($text, '\\')) {
+            return 'a backslash in a quoted name';
+        }
+        if ($state['c'] !== '' && in_array($quote, ["'", '"', '`'], true) && str_contains($text, '*/')) {
+            return 'a literal holding */ inside a versioned comment';
+        }
 
         return null;
     }
@@ -399,7 +557,7 @@ final class DrillStatementScanner
      * Adds a run of the guard stream to the current statement and checks each statement it ends (`;`). A statement
      * longer than {@see self::STATEMENT_MAX} keeps its end only, once it is known not to touch a guarded setting.
      *
-     * @param array{mode: string, carry: string, k: string, v: string, g: string, s: string, n: string} $state
+     * @param array{mode: string, carry: string, k: string, v: string, g: string, s: string, n: string, c: string, d: string, b: string} $state
      */
     private static function statements(array &$state, string $stream): ?string
     {
@@ -441,7 +599,7 @@ final class DrillStatementScanner
      * Checks one statement of the guard stream: quoted or non-ASCII user variable names are refused; a statement
      * that touches a guarded setting must have an exact form.
      *
-     * @param array{mode: string, carry: string, k: string, v: string, g: string, s: string, n: string} $state updated (saved names)
+     * @param array{mode: string, carry: string, k: string, v: string, g: string, s: string, n: string, c: string, d: string, b: string} $state updated (saved names)
      */
     private static function statement(array &$state, string $statement): ?string
     {
@@ -486,7 +644,7 @@ final class DrillStatementScanner
      * - `its_variable = @saved`, for a saved name already saved (the restore);
      * - `sql_mode = '<modes of SQL_MODES>'`, `character_set_client = <charset>`, `NAMES <charset>` (bare charset).
      *
-     * @param array{mode: string, carry: string, k: string, v: string, g: string, s: string, n: string} $state updated
+     * @param array{mode: string, carry: string, k: string, v: string, g: string, s: string, n: string, c: string, d: string, b: string} $state updated
      */
     private static function exact(array &$state, string $statement): bool
     {

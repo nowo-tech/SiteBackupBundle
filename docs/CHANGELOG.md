@@ -115,7 +115,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   variable names (`` @`x` ``, `@'x'`, `@"x"`) are refused anywhere. With `skip_binlog` and no signature verification
   key, remote drills are refused before the approval token is spent or the escrow read (ZJJ-18). ZJJ-19: a statement
   longer than the 4 KiB the scan keeps is flagged when it names a guarded setting before the cut, and a `SET`
-  statement longer than 4 KiB is refused.
+  statement longer than 4 KiB is refused. ZJJ-21: versioned comments must be self-contained (no comment, nested
+  comment, `*/` in a literal or client delimiter inside, closed in their statement), so the server ends them at the
+  same `*/` whether it runs or skips them; optimizer hints, a backslash in a quoted name, `--` before a control
+  character, raw NUL bytes, `delimiter` inside a line and dollar-quoted strings (`DELIMITER $$` too) are refused.
+  `docs/SECURITY.md` lists every place the server, the client and the scan could end a literal apart.
 
 ### Fixed
 
