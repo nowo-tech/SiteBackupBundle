@@ -14,6 +14,7 @@
 - [Logging](#logging)
 - [Dependency and updates](#dependency-and-updates)
 - [Firewall / `access_control` (host app)](#firewall--access_control-host-app)
+- [Restore drills and the binary log (`backup.drill.skip_binlog`)](#restore-drills-and-the-binary-log-backupdrillskip_binlog)
 - [Release security checklist (12.4.1)](#release-security-checklist-1241)
 
 ## Scope
@@ -227,6 +228,123 @@ security:
 - `/_setup` — setup wizard routes. Restrict similarly; prefer disabling or blocking after setup completes. See [INSTALLATION.md](INSTALLATION.md) and [SETUP-WIZARD.md](SETUP-WIZARD.md).
 
 Progress JSON used by the restore loading UI may need to stay reachable during an active restore — do not open the full panel anonymously for that reason.
+
+## Restore drills and the binary log (`backup.drill.skip_binlog`)
+
+Restore drills import an archive into a throwaway schema with a restricted account (`backup.drill.database_url`,
+`ALL` on the drill prefix only; see [USAGE.md](USAGE.md#restore-drill-129)). On a server with binary logging on,
+everything a drill does is written to the binary log and, with GTIDs on, to the GTID stream. `backup.drill.skip_binlog`
+(1.43, env-only, default `false`) starts every drill session (create, import and drop of the drill schema) with
+`SET SESSION sql_log_bin = 0`, so drills stay out of binlog incrementals and replicas.
+
+**The grant.** It needs `SESSION_VARIABLES_ADMIN` on the drill account (MySQL 8.0+). That privilege is global: it lets
+the account set **every** restricted session variable, not only `sql_log_bin`. A dump drilled with it could:
+
+- set `gtid_next` and commit under a GTID of its choice: an **errant GTID** on the production server, which breaks
+  GTID auto-positioning of replicas and fail-overs (`gtid_next` and `sql_log_bin` are session variables: the
+  statements a drill runs are the only ones affected, but the GTIDs they leave in `gtid_executed` are global);
+- set the session `binlog_format`, `sql_log_bin` and other restricted session variables, also through dynamic SQL
+  (`PREPARE` / `EXECUTE` of a string built at run time).
+
+It does **not** allow `SET GLOBAL`, `SET PERSIST`, `PURGE BINARY LOGS`, `RESET MASTER` or `CHANGE REPLICATION SOURCE`
+(those need `SYSTEM_VARIABLES_ADMIN`, `BINLOG_ADMIN`, `REPLICATION_SLAVE_ADMIN` or `SUPER`, which the drill account must
+never have).
+
+**The statement scan (always on, 1.43).** Before anything is imported, every drill import is refused when the
+statements the client would receive hold `GTID_NEXT`, `binlog_format`, `SQL_LOG_BIN`, `PREPARE` / `EXECUTE` /
+`DEALLOCATE`, `GLOBAL`, `PERSIST`, `PURGE`, `BINLOG`, `RESET MASTER|BINARY|REPLICA|SLAVE`,
+`CHANGE MASTER|REPLICATION`, `START|STOP SLAVE|REPLICA|GROUP_REPLICATION`, a `sql_mode` or client character set
+change other than the forms dumps write, a client command (`\d`, `\.`, …) or an unusual `DELIMITER`. It reads the
+dump as a small SQL lexer: row data and comments never match, versioned comments (`/*!80000 … */`, `/*M!100000 … */`)
+and routine, trigger and event bodies (inside `DELIMITER ;;` blocks) do.
+
+The lexer reads string literals and quoted names one way: backslash escapes on, double quotes as strings, and a client
+character set in which no multi-byte character ends with the byte of `\` or a quote. The server reads them the same
+way only because the drill pins and guards that reading:
+
+- every drill import session starts with `SET NAMES utf8mb4` (and the client's `--default-character-set=utf8mb4`), and
+  with the session `sql_mode` minus `NO_BACKSLASH_ESCAPES`, `ANSI_QUOTES` and the combination modes that imply one
+  (`DumpImporter::DRILL_INIT_SQL_MODE`);
+- (1.43, ZJJ-16) a statement that writes `sql_mode` or `character_set_client` (any scope, quoted or not), holds
+  `NAMES`, `CHARSET` or `CHARACTER SET` after `SET` or a comma, or names a saved variable is accepted only in the exact
+  forms mysqldump and mariadb-dump write: `SET item[, item…]`, alone or wrapped whole in one versioned comment
+  (`/*!40101 … */;`, `/*!50003 … */ ;`, `… */ ;;` in routine blocks), each item one of:
+  - `sql_mode = '<modes>'`, every mode on `DrillStatementScanner::SQL_MODES` (never `NO_BACKSLASH_ESCAPES`,
+    `ANSI_QUOTES`, `ANSI`, `ORACLE`, `MSSQL`, `DB2`, `POSTGRESQL`, `MAXDB`);
+  - `character_set_client = <charset>` or `NAMES <charset>`, the character set written bare and one of `utf8mb4`,
+    `utf8mb3`, `utf8`, `latin1`, `binary`, `ascii`. In `gbk`, `sjis`, `big5`, `cp932` or `gb18030`, a multi-byte
+    character can end with the byte of `\`, so the next quote would end a literal the lexer still reads as open;
+  - the save `@saved = @@variable` and the restore `variable = @saved`. Each saved name has one variable:
+    `@OLD_SQL_MODE` and `@saved_sql_mode` → `sql_mode`; `@OLD_CHARACTER_SET_CLIENT` and `@saved_cs_client` →
+    `character_set_client`; `@OLD_CHARACTER_SET_RESULTS` and `@saved_cs_results` → `character_set_results`;
+    `@OLD_COLLATION_CONNECTION` and `@saved_col_connection` → `collation_connection` (names compare case
+    insensitively). A saved name is never written any other way (a literal, another variable, `:=`, `SELECT … INTO`,
+    an assignment inside `SELECT`), and a restore is accepted only after its save. The save form is recorded wherever
+    it appears, inside routine, trigger and event bodies too (ZJJ-20): whether such a save ever runs does not matter,
+    because every write the scan accepts copies the saved name's own variable, so a restore can only read a value
+    that variable already had, which these rules keep safe (or NULL, which the server refuses).
+
+  Anything else is refused: `SET SESSION sql_mode`, `SET NAMES … COLLATE`, a quoted character set,
+  `SET CHARACTER SET`, `SET STATEMENT sql_mode = … FOR`, a versioned comment around part of a statement;
+- (1.43, ZJJ-19) the scan keeps at most 4 KiB of a statement (blanks collapsed, literals as one token). When a longer
+  statement is cut, a statement that names a guarded setting before the cut (`sql_mode`, `character_set_client`,
+  `NAMES`, `CHARSET`, `CHARACTER SET`, a saved variable; the `=` may come later) is flagged and refused at its end,
+  and the end it keeps is flattened (no versioned comment marks), so a name or a `SET` / `,` cut in two stays whole.
+  A `SET` statement longer than 4 KiB is refused outright: dumps never write one;
+- (1.43, ZJJ-16) a user variable name is `@` and a plain ASCII name: a quoted name (`` @`x` ``, `@'x'`, `@"x"`), a
+  blank or comment between `@` and the name, and a non-ASCII name (the server compares names case and accent
+  insensitively) are refused anywhere. Dumps never write one (the drill filter strips `DEFINER=user@host`).
+
+**Where literals and comments end (1.43, ZJJ-21).** The scan is only right if the server, and the mysql client that
+splits the file into statements, end every literal and comment where the scan does. Each place they could disagree,
+under the pinned `sql_mode` and `utf8mb4`:
+
+| Case | Server / client | Drill scan |
+|---|---|---|
+| Versioned comment `/*!NNNNN … */`, `/*M!NNNNNN … */` | the server runs the content, or skips it to the first `*/` (version above its own; MySQL always skips `/*M!`) | the content must be self-contained, so both readings end at the same `*/`: no `--`, `#` or `/*` inside it, no nested versioned comment, no literal or quoted name holding `/*` or `*/` (a skipping server nests at `/*`, ZJJ-22), no client delimiter inside it (it must close in its own statement), and it must be closed by the end of the dump |
+| Optimizer hint `/*+ … */` | the server ends it at `*/`; the mysql client reads quotes inside it | refused |
+| Plain comment `/* … */` | both end at the first `*/` (no nesting) | the same |
+| Backslash in a quoted name `` `a\` `` | the server reads it as a plain byte, the client as an escape | refused |
+| Backslash in a string, `\Z`, `\0`, backslash before a line end | an escape pair for the server, the client and the scan (a client that drops a trailing backslash still ends the string at the same quote) | the same |
+| Doubled quotes `''`, `""`, ``` `` ``` | an escaped quote everywhere | the same |
+| `--` then a space, tab, CR or line end | a comment for both | a comment |
+| `--` then another control character (`\x01` to `\x08`, vertical tab, form feed, `\x0e` to `\x1f`, DEL) | a comment for the server, code for the client (vertical tab and form feed: refused fail safe, ZJJ-22) | refused |
+| `--` at the end of the file, `#` | a comment for both | a comment |
+| Raw NUL byte | the clients cut the line or refuse it | refused (dumps write `\0`) |
+| `delimiter …` | the mysql client runs it anywhere in a line | only at a line start, with `;`, `;;` or `//` |
+| `$$`, `$tag$` | a dollar-quoted string in MySQL 9 stored program bodies | refused (`DELIMITER $$` too) |
+| Client character set | the client reads `utf8mb4`, the server one of the ASCII-safe sets: no multi-byte character holds a quote or `\` | the same |
+
+mysqldump and mariadb-dump write balanced versioned content. A trigger, event or view whose own body holds a comment,
+or `/*` or `*/` inside a literal, is refused for drills.
+
+A database whose routines were created with one of the refused modes or character sets cannot be drilled. mysqldump and
+mariadb-dump never write these statements outside the lines drills drop (`SQL_LOG_BIN`, `GTID_PURGED`,
+`gtid_slave_pos`, `CHANGE MASTER|REPLICATION SOURCE TO`), so a dump of your own database is never refused, unless its
+routines use dynamic SQL or set those variables. The scan is best effort, like the EO-M3 / EO-R1 database scan: the
+drill account's grants stay the real limit.
+
+**Recommendations.**
+
+- Enable `skip_binlog` only to drill **your own archives** (taken by this bundle on this host). **Imported archives**
+  (`imported_from`, uploaded or copied in) are refused with `skip_binlog`: drill them without it.
+- **Remote drills** run with `skip_binlog` only on an archive whose signature verified (`backup.signing`, ZJJ-13):
+  an unsigned or imported remote archive is refused before anything is imported. Without a verification key
+  configured, every remote drill with `skip_binlog` is refused at once, before the approval token is spent, the
+  escrow read or the schema created (ZJJ-18). Sign your backups, or drill remote archives without `skip_binlog`.
+- Grant `SESSION_VARIABLES_ADMIN` only to the dedicated drill account, never to the live or the restore account, and
+  never grant it `SUPER`, `SYSTEM_VARIABLES_ADMIN`, `BINLOG_ADMIN` or `REPLICATION_SLAVE_ADMIN`.
+- If you can, drill on a replica or a server without binary logging instead: then `skip_binlog` is not needed.
+
+**MariaDB is refused.** On MariaDB, `SET SESSION sql_log_bin` needs `BINLOG ADMIN` (or `SUPER`), which also lets the
+account run `PURGE BINARY LOGS` and change global binary-log settings (`binlog_format`, `binlog_expire_logs_seconds`).
+The bundle never asks for it: with `skip_binlog`, a drill on a MariaDB server is refused before it creates or imports
+anything. One query on the drill connection reads the version, `@@version_comment` and whether the Aria engine exists
+(MariaDB only), so a changed version string does not hide a MariaDB server. Do not grant `BINLOG ADMIN` to a drill account. Drill MariaDB without
+`skip_binlog`, on a replica or on a server without binary logging.
+
+**Without `skip_binlog`** the drill account needs no global privilege at all: the dump's `SQL_LOG_BIN` lines are
+dropped, and the statement scan still refuses the statements above.
 
 ## Release security checklist (12.4.1)
 

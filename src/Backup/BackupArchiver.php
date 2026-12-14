@@ -632,6 +632,15 @@ final class BackupArchiver
     }
 
     /**
+     * 1.43 (ZJJ-18): whether a signature verification key is configured (`backup.signing`), so a remote archive can
+     * prove it was signed by this bundle.
+     */
+    public function canVerifySignatures(): bool
+    {
+        return $this->signer instanceof BackupSigner && $this->signer->canVerify();
+    }
+
+    /**
      * Remote restore drill (1.41+): checks the signature of a downloaded archive against its remote sidecar (EO-M2,
      * `backup.signing.required`), then decrypts and extracts it into `$workDir/payload` with the import guards (zip
      * slip, links, secret paths, extraction limits, MANIFEST checksums). Stores nothing; the caller removes $workDir.

@@ -26,9 +26,9 @@ use function hrtime;
 use function implode;
 use function json_encode;
 use function max;
+use function min;
 use function mt_rand;
 use function mt_srand;
-use function sort;
 use function sprintf;
 use function str_repeat;
 use function str_replace;
@@ -36,6 +36,7 @@ use function strpos;
 use function substr;
 
 use const DATE_ATOM;
+use const INF;
 use const JSON_THROW_ON_ERROR;
 
 /**
@@ -261,27 +262,28 @@ final class BinlogLinearTimeTest extends TestCase
         self::assertLessThan(self::GUARD_SECONDS, $seconds, sprintf('100k events took %.2f s', $seconds));
     }
 
-    public function testDoublingTheEventsRoughlyDoublesTheTime(): void
+    /**
+     * 1.43 (ZJJ-17): eight times the events, compared by the fastest of seven interleaved runs. Linear is about 8,
+     * quadratic about 64; the bound (24) leaves room for a slow runner (forward PHP jobs measured 3.1 per doubling,
+     * 30 over eight times) without letting a quadratic cursor through. Noise only ever adds time: the minimum is the
+     * stable measure, a median of five runs over twice the events was not.
+     */
+    public function testEightTimesTheEventsStayWellBelowQuadraticTime(): void
     {
-        [$smallPaths, $small] = BinlogStreamGenerator::write($this->dir, 'small', [24000]);
+        [$smallPaths, $small] = BinlogStreamGenerator::write($this->dir, 'small', [6000]);
         [$largePaths, $large] = BinlogStreamGenerator::write($this->dir, 'large', [48000]);
 
-        // One warm-up run each (opcache, allocator, page cache), then five interleaved runs (so a slow phase of the
-        // runner hits both sizes alike) compared by their medians: scheduling noise only ever adds time.
+        // One warm-up run each (opcache, allocator, page cache), then interleaved runs (a slow phase of the runner
+        // hits both sizes alike).
         $this->timed($smallPaths, $small);
         $this->timed($largePaths, $large);
-        $smallRuns = $largeRuns = [];
-        for ($run = 0; $run < 5; ++$run) {
-            $smallRuns[] = $this->timed($smallPaths, $small);
-            $largeRuns[] = $this->timed($largePaths, $large);
+        $smallSeconds = $largeSeconds = INF;
+        for ($run = 0; $run < 7; ++$run) {
+            $smallSeconds = min($smallSeconds, $this->timed($smallPaths, $small));
+            $largeSeconds = min($largeSeconds, $this->timed($largePaths, $large));
         }
-        sort($smallRuns);
-        sort($largeRuns);
-        $smallSeconds = $smallRuns[2];
-        $largeSeconds = $largeRuns[2];
 
-        // Linear: about 2; quadratic: about 4 (whole transactions: no group left open).
-        self::assertLessThan(3.0, $largeSeconds / max($smallSeconds, 0.001), sprintf('24k events: %.3f s, 48k events: %.3f s', $smallSeconds, $largeSeconds));
+        self::assertLessThan(24.0, $largeSeconds / max($smallSeconds, 0.001), sprintf('6k events: %.3f s, 48k events: %.3f s', $smallSeconds, $largeSeconds));
     }
 
     public function testALongMultiLineEventAndPilesOfHeaderlessPositionsStayLinear(): void

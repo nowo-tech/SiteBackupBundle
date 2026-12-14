@@ -418,6 +418,8 @@ These 121 `src/` files were added by releases after the last review. Each row ma
 | `Setup/Storage/SetupProgressFallbackWarning.php` | FR-SETUP-002 |
 | `Setup/Storage/SetupTableDdl.php` | FR-SETUP-002, FR-DI-003 |
 | `Database/AccountFallback.php` | FR-CG-007 (1.39.1; 010 FR-010 ZFJ-I1..I3) |
+| `Database/DrillDumpFilter.php` | FR-CG-007 (1.43; 012 FR-008, FR-010) |
+| `Database/DrillStatementScanner.php` | FR-CG-007 (1.43; 012 FR-011) |
 | `Settings/SiteBackupConfigProviderInterface.php` | 010 FR-001, FR-004 (1.40, REQ-RUNTIME-004) |
 | `Settings/SiteBackupConfig.php` | 010 FR-003, FR-007, FR-009 |
 | `Settings/ConfiguredSiteBackupConfigProvider.php` | 010 FR-002, FR-003 |

@@ -115,6 +115,10 @@ final class RestoreDrill
         if (!$this->restrictedAccount && isset($artifact->getMeta()['imported_from'])) {
             throw new InvalidArgumentException('Drilling an imported archive needs backup.drill.database_url (an account granted only on the drill schema): with the live account a hostile dump could write to the live database.');
         }
+        if ($this->importer->skipsBinlog() && isset($artifact->getMeta()['imported_from'])) {
+            // 1.43 (ZJJ-2): the grant skip_binlog needs (SESSION_VARIABLES_ADMIN) widens what a hostile dump can do.
+            throw new InvalidArgumentException('backup.drill.skip_binlog is refused for imported archives: its grant (SESSION_VARIABLES_ADMIN) widens what a foreign dump could do. Drill imported archives without it (see docs/SECURITY.md).');
+        }
         $expected = SnapshotTableStats::expected($artifact->getMeta());
 
         $started = hrtime(true);
@@ -275,6 +279,14 @@ final class RestoreDrill
         }
 
         return false;
+    }
+
+    /**
+     * 1.43: whether the drill sessions run with `sql_log_bin = 0` (`backup.drill.skip_binlog`).
+     */
+    public function skipsBinlog(): bool
+    {
+        return $this->importer->skipsBinlog();
     }
 
     /**

@@ -63,6 +63,7 @@ use Symfony\Component\Lock\LockFactory;
 use function array_map;
 use function bin2hex;
 use function count;
+use function file_get_contents;
 use function file_put_contents;
 use function fileperms;
 use function fopen;
@@ -478,6 +479,56 @@ final class RemoteDrillTest extends TestCase
         self::assertFalse($this->remoteDrill(restricted: true, signer: $verifier)->drill(new RemoteDrillRequest('ops', backupId: $unsigned->getId(), schema: 'drill_cr'))->signatureVerified);
     }
 
+    /**
+     * 1.43 (ZJJ-13): backup.drill.skip_binlog runs a remote drill only on an archive whose signature verified.
+     */
+    public function testSkipBinlogNeedsAVerifiedSignature(): void
+    {
+        $keys     = BackupSigner::generateKeyPair();
+        $signer   = new BackupSigner($keys['secret_key']);
+        $signed   = $this->publishBackup(signer: $signer);
+        $unsigned = $this->publishBackup();
+        $verifier = new BackupSigner(publicKeys: ['default' => $keys['public_key']], required: false);
+
+        $this->stats('drill_sb', ['user' => [3, '111']]);
+        $result = $this->remoteDrill(restricted: true, signer: $signer, skipBinlog: true)->drill(new RemoteDrillRequest('ops', backupId: $signed->getId(), schema: 'drill_sb'));
+        self::assertTrue($result->report->passed);
+        self::assertTrue($result->signatureVerified);
+
+        (new Filesystem())->remove([$this->root . '/statements', $this->root . '/imported-drill_sb.sql']);
+        try {
+            $this->remoteDrill(restricted: true, signer: $verifier, skipBinlog: true)->drill(new RemoteDrillRequest('ops', backupId: $unsigned->getId(), schema: 'drill_sb'));
+            self::fail('Expected InvalidArgumentException');
+        } catch (InvalidArgumentException $e) {
+            self::assertSame(RemoteRestoreDrill::SKIP_BINLOG_UNSIGNED, $e->getMessage());
+        }
+        self::assertFileDoesNotExist($this->root . '/imported-drill_sb.sql', 'nothing imported');
+        self::assertStringContainsString('DROP DATABASE', (string) file_get_contents($this->root . '/statements'));
+        self::assertSame([], glob($this->root . '/work/*') ?: []);
+    }
+
+    /**
+     * ZJJ-18: with skip_binlog and no verification key, refused before the token, the escrow and the schema.
+     */
+    public function testSkipBinlogWithoutAVerificationKeyFailsBeforeTheTokenIsSpent(): void
+    {
+        $artifact = $this->publishBackup();
+        $gate     = new FixedGate(null);
+        $escrow   = new RecordingEscrow(bin2hex(random_bytes(12)));
+        foreach ([null, new BackupSigner()] as $withoutKey) {
+            try {
+                $this->remoteDrill(restricted: true, gate: $gate, escrow: $escrow, signer: $withoutKey, skipBinlog: true)->drill(new RemoteDrillRequest('ops', backupId: $artifact->getId(), schema: 'drill_sb'), approvalToken: 'tk-18');
+                self::fail('Expected InvalidArgumentException');
+            } catch (InvalidArgumentException $e) {
+                self::assertSame(RemoteRestoreDrill::SKIP_BINLOG_UNSIGNED, $e->getMessage());
+            }
+        }
+        self::assertSame([], $gate->tokens);
+        self::assertSame([], $escrow->released);
+        self::assertFileDoesNotExist($this->root . '/statements', 'no schema created');
+        self::assertSame([], glob($this->root . '/work/*') ?: []);
+    }
+
     public function testArchiveChecksBeforeDecryption(): void
     {
         $artifact = $this->publishBackup();
@@ -772,9 +823,10 @@ final class RemoteDrillTest extends TestCase
         int $maxBytes = RemoteRestoreDrill::DEFAULT_MAX_ARCHIVE_BYTES,
         ?Closure $freeSpace = null,
         ?LockFactory $lockFactory = null,
+        bool $skipBinlog = false,
     ): RemoteRestoreDrillInterface {
         return new RemoteRestoreDrill(
-            new RestoreDrill($this->archiver($signer), $this->importer(), $this->collector(), $this->root . '/work', restrictedAccount: $restricted),
+            new RestoreDrill($this->archiver($signer), $this->importer($skipBinlog), $this->collector(), $this->root . '/work', restrictedAccount: $restricted),
             $this->archiver($signer),
             $resolver ?? new ConfiguredRemoteDrillSourceResolver($this->target, 'backups/'),
             $gate ?? new FixedGate(null),
@@ -799,9 +851,9 @@ final class RemoteDrillTest extends TestCase
         return new TableStatsCollector(self::URL, $this->client());
     }
 
-    private function importer(): DumpImporter
+    private function importer(bool $skipBinlog = false): DumpImporter
     {
-        return new DumpImporter(self::URL, $this->client());
+        return new DumpImporter(self::URL, $this->client(), drillSkipBinlog: $skipBinlog);
     }
 
     /**
@@ -843,6 +895,7 @@ final class RemoteDrillTest extends TestCase
             case "\$sql" in
               "CREATE DATABASE"*) if [ -f "{$root}/fail-create" ]; then echo "ERROR 1007 (HY000) at line 1: database exists" >&2; exit 1; fi; if [ -f "{$root}/deny-create" ]; then echo "ERROR 1044 (42000) at line 1: access denied" >&2; exit 1; fi; echo "\$sql" >> "{$root}/statements";;
               "DROP DATABASE"*) echo "\$sql" >> "{$root}/statements";;
+              *version_comment*) echo "8.4.13 MySQL Community Server - GPL 0";;
               *information_schema*) cat "{$root}/stats/\$db.names" 2>/dev/null;;
               *"UNION ALL"*|"SELECT '"*) sort "{$root}/stats/\$db.counts" 2>/dev/null;;
               "CHECKSUM TABLE"*) cat "{$root}/stats/\$db.checksums" 2>/dev/null;;

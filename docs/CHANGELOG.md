@@ -91,6 +91,51 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **`backup.drill.skip_binlog`** (env-only bool, default `false`; Beacon/DEVOPS): keeps restore drills of your own
+  archives out of the binary log / GTID stream. Every drill session (create, import and drop of the drill schema)
+  starts with `SET SESSION sql_log_bin = 0` (the client's `--init-command`). The drill account needs
+  `SESSION_VARIABLES_ADMIN` (MySQL), else `ERROR 1227` (the error names the grant). Refused for imported archives,
+  for remote archives whose signature is not verified (ZJJ-13), and on MariaDB servers, where it would need
+  `BINLOG ADMIN` (ZJJ-1; detected by version, `@@version_comment` and the Aria engine, ZJJ-14). Not a replacement for
+  `log_bin_trust_function_creators` (triggers and stored functions, `ERROR 1419`). See the new section of
+  `docs/SECURITY.md` for the risks of the grant. `Database\DrillDumpFilter` holds the sed script and its PHP twin.
+- **Statement scan of drill imports** (`Database\DrillStatementScanner`, always on, audit ZJJ-2): a drill import is
+  refused before anything is imported when the dump holds `GTID_NEXT`, `binlog_format`, `SQL_LOG_BIN`, dynamic SQL
+  (`PREPARE` / `EXECUTE` / `DEALLOCATE`), `SET GLOBAL` / `@@GLOBAL.`, `PERSIST`, `PURGE`, `BINLOG`, `RESET MASTER`,
+  `CHANGE MASTER|REPLICATION`, `START|STOP SLAVE|REPLICA` or a client command, including inside versioned comments
+  and routine bodies; row data and comments never match. So the server reads literals as the scan does, drill
+  imports start with `SET NAMES utf8mb4` and without `NO_BACKSLASH_ESCAPES` / `ANSI_QUOTES`
+  (`DumpImporter::DRILL_INIT_SQL_MODE`), and the dump may set `sql_mode` only to allow-listed modes (ZJJ-11) and the
+  client character set only to `utf8mb4`, `utf8mb3`, `utf8`, `latin1`, `binary` or `ascii` (ZJJ-12), or back to
+  the saved values. ZJJ-16: statements that touch `sql_mode`, `character_set_client`, `NAMES` / `CHARSET` or a saved
+  variable (`@OLD_SQL_MODE`, `@saved_cs_client`, …) are accepted only in the exact forms mysqldump and mariadb-dump
+  write (a saved name only from its own `@@variable`, restored only after that save), and quoted or non-ASCII user
+  variable names (`` @`x` ``, `@'x'`, `@"x"`) are refused anywhere. With `skip_binlog` and no signature verification
+  key, remote drills are refused before the approval token is spent or the escrow read (ZJJ-18). ZJJ-19: a statement
+  longer than the 4 KiB the scan keeps is flagged when it names a guarded setting before the cut, and a `SET`
+  statement longer than 4 KiB is refused. ZJJ-21: versioned comments must be self-contained (no comment, nested
+  comment, `/*` or `*/` in a literal (ZJJ-22) or client delimiter inside, closed in their statement), so the server ends them at the
+  same `*/` whether it runs or skips them; optimizer hints, a backslash in a quoted name, `--` before a control
+  character (vertical tab and form feed included), raw NUL bytes, `delimiter` inside a line and dollar-quoted strings (`DELIMITER $$` too) are refused.
+  `docs/SECURITY.md` lists every place the server, the client and the scan could end a literal apart.
+
+### Fixed
+
+- **Drills on binlog-ON servers were written to the binary log (1.42.0 regression).** 1.42.0 dropped the dump's
+  `SET @@SESSION.SQL_LOG_BIN= 0;`, so a drill (about 439 tables on Beacon production) and the drop of its schema went
+  into the binary log / GTID stream that binlog incrementals keep. Hosts opt back out with `backup.drill.skip_binlog`.
+- **Drill imports drop `SET @@GLOBAL.GTID_PURGED`, `SET GLOBAL gtid_slave_pos` and, audit ZJJ-3, `CHANGE MASTER TO` /
+  `CHANGE REPLICATION SOURCE TO`**, including the `/*!80000 '+'*/` form and a GTID set over several lines (dropped up
+  to the line ending with `;`, by sed and by the scan alike).
+- **`SQL_LOG_BIN` lines are matched case-insensitively and in every spelling** (`SET SQL_LOG_BIN`, `SET SESSION|LOCAL
+  sql_log_bin`, `SET @@LOCAL.…`, mysqldump's `SET @MYSQLDUMP_TEMP_LOG_BIN`) and always dropped (ZJJ-4).
+- **The binlog linear-time test no longer flakes on slow runners** (ZJJ-17): it compares 6k and 48k events by the
+  fastest of seven interleaved runs, against a bound far from both linear (8) and quadratic (64) time.
+- **Routine, trigger and event bodies are kept byte for byte** (audit ZJJ-5): the drill filter drops no line inside
+  `DELIMITER ;;` … `DELIMITER ;` blocks (only `DEFINER=` clauses are removed there, as before).
+
 ## [1.42.0] - 2026-12-13
 
 ### Added

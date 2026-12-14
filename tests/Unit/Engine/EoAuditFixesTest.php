@@ -205,7 +205,7 @@ final class EoAuditFixesTest extends TestCase
         $client   = EngineFixtures::client($this->root . '/bin', 'mysql-args', 'echo "$*" > "' . $this->root . '/argv"; cat >/dev/null');
         $importer = new DumpImporter('mysql://app:pw@db/app', $client);
         $importer->importInto($this->root . '/in/ok.sql', 'drill_1');
-        self::assertStringContainsString('--one-database -- drill_1', (string) file_get_contents($this->root . '/argv'));
+        self::assertStringContainsString('--one-database --default-character-set=utf8mb4 --init-command=SET NAMES utf8mb4, ' . DumpImporter::DRILL_INIT_SQL_MODE . ' -- drill_1', (string) file_get_contents($this->root . '/argv'));
 
         (new Filesystem())->remove($this->root . '/argv');
         try {

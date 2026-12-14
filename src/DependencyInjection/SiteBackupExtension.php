@@ -670,7 +670,9 @@ final class SiteBackupExtension extends Extension implements PrependExtensionInt
             ->setArgument('$skipSslVerifyServerCert', $skipSsl)
             ->setArgument('$timeoutSeconds', $timeout)
             ->setArgument('$operationLock', new Reference(BackupOperationLock::class))
-            ->setArgument('$settings', $this->settingsReference());
+            ->setArgument('$settings', $this->settingsReference())
+            // 1.43: only the drill methods (drill schema create / import / drop) read it.
+            ->setArgument('$drillSkipBinlog', (bool) $backup['drill']['skip_binlog']);
 
         if ($database['dumper'] === 'builtin') {
             BuiltinMysqlDumper::assertExtraOptions(array_values($database['extra_options']));
@@ -720,7 +722,7 @@ final class SiteBackupExtension extends Extension implements PrependExtensionInt
         $drillUrl = $backup['drill']['database_url'];
         $container->register('nowo_site_backup.drill.importer', DumpImporter::class)
             ->setFactory([DrillAccount::class, 'importer'])
-            ->setArguments([$drillUrl, $url, new Reference(DumpImporter::class), (string) $database['client_binary'], $skipSsl, $timeout, $this->settingsReference()]);
+            ->setArguments([$drillUrl, $url, new Reference(DumpImporter::class), (string) $database['client_binary'], $skipSsl, $timeout, $this->settingsReference(), (bool) $backup['drill']['skip_binlog']]);
         $container->register('nowo_site_backup.drill.stats', TableStatsCollector::class)
             ->setFactory([DrillAccount::class, 'collector'])
             ->setArguments([$drillUrl, $url, new Reference(TableStatsCollector::class), (string) $database['client_binary'], $skipSsl, $timeout, $statsLockWait, $this->settingsReference()]);

@@ -374,10 +374,48 @@ drops the schema. Exit 0 when the drill passes, 1 when tables differ, 2 on error
     owns them. **Never grant `SET_ANY_DEFINER`** (or `SET_USER_ID`, `SET USER`, `SUPER`) to the drill account: it
     would let a hostile dump create objects that run with the rights of another user (the app user, root) on the
     live schemas, which defeats the restricted account.
-  - `SET @@SESSION.SQL_LOG_BIN` lines (dumps taken with GTIDs on: `mysqldump --set-gtid-purged=AUTO|ON`, a custom
-    `database_dump_command`) are dropped, so `SESSION_VARIABLES_ADMIN` is not needed either. Grant it only if a dump
-    of yours still needs it for another statement, and know that it lets the account keep its writes out of the
-    binary log.
+  - `SET @@SESSION.SQL_LOG_BIN` lines (dumps taken with GTIDs on: `mysqldump --set-gtid-purged=AUTO|ON|COMMENTED`,
+    a custom `database_dump_command`) are dropped, so `SESSION_VARIABLES_ADMIN` is not needed either. 1.43: every
+    spelling is matched, whatever the case (`SET SQL_LOG_BIN`, `SET SESSION sql_log_bin`, `SET @@LOCAL.…`), and
+    mysqldump's `SET @MYSQLDUMP_TEMP_LOG_BIN = …` too. To keep the drill out of the binary log instead, see
+    `backup.drill.skip_binlog` below.
+  - 1.43: `SET @@GLOBAL.GTID_PURGED = …` (mysqldump with GTIDs on, including the `/*!80000 '+'*/` form and a GTID
+    set spread over several lines), `SET GLOBAL gtid_slave_pos = …` (mariadb-dump `--gtid --master-data=1`) and
+    `CHANGE MASTER TO …` / `CHANGE REPLICATION SOURCE TO …` (`--master-data=1` / `--source-data=1`) are dropped. The
+    commented forms (`--set-gtid-purged=COMMENTED`, `--master-data=2`) are comments and pass unchanged.
+  - 1.43: none of these lines is dropped inside `DELIMITER ;;` … `DELIMITER ;` blocks: routine, trigger and event
+    bodies reach the drill byte for byte (only `DEFINER=` clauses are removed).
+  - 1.43: the **statement scan** refuses a drill import, before anything is imported, when the dump still holds a
+    binary log, GTID, replication or dynamic SQL statement (`GTID_NEXT`, `binlog_format`, `PREPARE` / `EXECUTE`,
+    `SET GLOBAL`, `PURGE BINARY LOGS`, …), anywhere: versioned comments and routine bodies included, row data
+    excluded. Real dumps never hold them; routines that use dynamic SQL are refused too. So are `sql_mode` and client
+    character set changes other than the forms dumps write (drill imports start with `SET NAMES utf8mb4`). See
+    [SECURITY.md](SECURITY.md#restore-drills-and-the-binary-log-backupdrillskip_binlog).
+
+  **Keeping drills out of the binary log (`backup.drill.skip_binlog`, 1.43).** With binary logging on, everything
+  a drill does (create the drill schema, import every table, drop the schema) is written to the binary log and, with
+  GTIDs on, to the GTID stream: binlog incrementals then carry it, and replicas replay it. 1.41 avoided this only
+  when the dump held `SET @@SESSION.SQL_LOG_BIN= 0;`; 1.42.0 dropped that line. Set `backup.drill.skip_binlog: true`
+  (env-only, default `false`) and:
+  every drill session (create, import and drop of the drill schema) starts with `SET SESSION sql_log_bin = 0` (the
+  client's `--init-command`), so dumps with or without their own `SQL_LOG_BIN` lines (`--set-gtid-purged=OFF`, the
+  built-in dumper) are covered alike. The dump's `SQL_LOG_BIN` lines are dropped either way.
+
+  It needs `SESSION_VARIABLES_ADMIN` on the drill account; without it every drill fails with `ERROR 1227` before it
+  writes anything (the error names the grant). **That grant is wide**: it lets a dump set any restricted session
+  variable, `gtid_next` included (errant GTIDs on the production server). Read
+  [SECURITY.md](SECURITY.md#restore-drills-and-the-binary-log-backupdrillskip_binlog) before enabling it, and enable it
+  only to drill your own archives: **imported archives are refused** with `skip_binlog`, so are **remote archives
+  whose signature is not verified** (without a verification key, every remote drill with it is refused before the
+  approval token is spent), and so are **MariaDB
+  servers** (there it would need `BINLOG ADMIN`, which can purge the binary logs: never grant it). It only affects the
+  drill's own sessions: restores, imports and the live database are binlogged as before. It is **not** a replacement
+  for `log_bin_trust_function_creators`: MySQL checks that setting whenever binary logging is on, even in a session
+  with `sql_log_bin = 0`, so triggers and stored functions still need it (next paragraph).
+
+  ```sql
+  GRANT SESSION_VARIABLES_ADMIN ON *.* TO 'drill'@'%';   -- MySQL only, only with backup.drill.skip_binlog: true
+  ```
 
   **Triggers and stored functions with binary logging on (host choice).** On MySQL and on MariaDB with binary
   logging on, an account without `SUPER` cannot create triggers or stored functions (`ERROR 1419`) unless the server
