@@ -406,7 +406,8 @@ drops the schema. Exit 0 when the drill passes, 1 when tables differ, 2 on error
   variable, `gtid_next` included (errant GTIDs on the production server). Read
   [SECURITY.md](SECURITY.md#restore-drills-and-the-binary-log-backupdrillskip_binlog) before enabling it, and enable it
   only to drill your own archives: **imported archives are refused** with `skip_binlog`, so are **remote archives
-  whose signature is not verified**, and so are **MariaDB
+  whose signature is not verified** (without a verification key, every remote drill with it is refused before the
+  approval token is spent), and so are **MariaDB
   servers** (there it would need `BINLOG ADMIN`, which can purge the binary logs: never grant it). It only affects the
   drill's own sessions: restores, imports and the live database are binlogged as before. It is **not** a replacement
   for `log_bin_trust_function_creators`: MySQL checks that setting whenever binary logging is on, even in a session

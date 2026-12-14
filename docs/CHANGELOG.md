@@ -109,7 +109,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   imports start with `SET NAMES utf8mb4` and without `NO_BACKSLASH_ESCAPES` / `ANSI_QUOTES`
   (`DumpImporter::DRILL_INIT_SQL_MODE`), and the dump may set `sql_mode` only to allow-listed modes (ZJJ-11) and the
   client character set only to `utf8mb4`, `utf8mb3`, `utf8`, `latin1`, `binary` or `ascii` (ZJJ-12), or back to
-  the saved values.
+  the saved values. ZJJ-16: statements that touch `sql_mode`, `character_set_client`, `NAMES` / `CHARSET` or a saved
+  variable (`@OLD_SQL_MODE`, `@saved_cs_client`, …) are accepted only in the exact forms mysqldump and mariadb-dump
+  write (a saved name only from its own `@@variable`, restored only after that save), and quoted or non-ASCII user
+  variable names (`` @`x` ``, `@'x'`, `@"x"`) are refused anywhere. With `skip_binlog` and no signature verification
+  key, remote drills are refused before the approval token is spent or the escrow read (ZJJ-18).
 
 ### Fixed
 
@@ -121,6 +125,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   to the line ending with `;`, by sed and by the scan alike).
 - **`SQL_LOG_BIN` lines are matched case-insensitively and in every spelling** (`SET SQL_LOG_BIN`, `SET SESSION|LOCAL
   sql_log_bin`, `SET @@LOCAL.…`, mysqldump's `SET @MYSQLDUMP_TEMP_LOG_BIN`) and always dropped (ZJJ-4).
+- **The binlog linear-time test no longer flakes on slow runners** (ZJJ-17): it compares 6k and 48k events by the
+  fastest of seven interleaved runs, against a bound far from both linear (8) and quadratic (64) time.
 - **Routine, trigger and event bodies are kept byte for byte** (audit ZJJ-5): the drill filter drops no line inside
   `DELIMITER ;;` … `DELIMITER ;` blocks (only `DEFINER=` clauses are removed there, as before).
 

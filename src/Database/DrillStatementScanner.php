@@ -4,18 +4,22 @@ declare(strict_types=1);
 
 namespace Nowo\SiteBackupBundle\Database;
 
+use function array_pop;
 use function explode;
 use function in_array;
 use function preg_match;
 use function preg_replace;
 use function preg_replace_callback;
 use function rtrim;
+use function str_contains;
 use function str_replace;
+use function stripos;
 use function strlen;
 use function strpos;
 use function strtolower;
 use function strtoupper;
 use function substr;
+use function trim;
 
 /**
  * 1.43 (audit ZJJ-2, ZJJ-3): the statement scan of drill imports, always on. It refuses a dump, before anything is
@@ -26,14 +30,13 @@ use function substr;
  * - `PREPARE` / `EXECUTE` / `DEALLOCATE` (dynamic SQL hides any statement), `GLOBAL` (`SET GLOBAL`,
  *   `SET @@GLOBAL.`), `PERSIST` / `PERSIST_ONLY`, `PURGE` (binary logs), `BINLOG`, `RESET MASTER|BINARY|REPLICA|SLAVE`,
  *   `CHANGE MASTER|REPLICATION`, `START|STOP SLAVE|REPLICA|GROUP_REPLICATION`;
- * - (ZJJ-11) a `sql_mode` change other than the forms dumps write: a string literal whose every mode is on
- *   {@see self::SQL_MODES} (never `NO_BACKSLASH_ESCAPES`, `ANSI_QUOTES` or a combination mode such as `ANSI`,
- *   `ORACLE`, `MSSQL`, `DB2`, `POSTGRESQL`, `MAXDB`), or a value saved from `@@sql_mode` (`@OLD_SQL_MODE`,
- *   `@saved_sql_mode`);
- * - (ZJJ-12) a change of the client character set (`SET NAMES`, `SET CHARACTER SET`, `SET CHARSET`,
- *   `character_set_client`) to anything but {@see self::CHARSETS} (ASCII-safe: a multi-byte character never ends with
- *   the byte of `\` or a quote), or a value saved from `@@character_set_client` (`@OLD_CHARACTER_SET_CLIENT`,
- *   `@saved_cs_client`).
+ * - (ZJJ-11, ZJJ-12, ZJJ-16) a statement that touches `sql_mode`, the client character set (`SET NAMES`,
+ *   `SET CHARACTER SET`, `SET CHARSET`, `character_set_client`) or a saved variable (`@OLD_SQL_MODE`,
+ *   `@saved_cs_client`, …) in any other form than the exact ones dumps write ({@see self::exact()}): `sql_mode` only
+ *   to a literal list of {@see self::SQL_MODES}, the client character set only to a bare {@see self::CHARSETS} name,
+ *   a saved name only from its own `@@variable`, and restored only after that save (the caller-held state records
+ *   it);
+ * - (ZJJ-16) a quoted or non-ASCII user variable name (`` @`x` ``, `@'x'`, `@"x"`).
  *
  * The last two keep the lexer right: drill imports start with `SET NAMES utf8mb4` and without
  * `NO_BACKSLASH_ESCAPES` / `ANSI_QUOTES` ({@see DumpImporter::DRILL_INIT_SQL_MODE}), and the dump may not leave that
@@ -122,40 +125,62 @@ final class DrillStatementScanner
     /** ZJJ-12: the client character sets a dump may set (no multi-byte character ends with the byte of `\`, `'` or `"`). */
     public const CHARSETS = ['ascii', 'binary', 'latin1', 'utf8', 'utf8mb3', 'utf8mb4'];
 
-    /** Bytes of the guard stream kept between two runs of code. */
-    private const GUARD_TAIL = 256;
+    /** Bytes of a statement kept in the guard stream; a longer statement keeps its end only. */
+    private const STATEMENT_MAX = 4096;
 
-    /** A bare (or backtick-quoted) allowed charset in the guard stream. */
-    private const CHARSET_WORD = '(?:ascii|binary|latin1|utf8mb3|utf8mb4|utf8)(?![\w$])';
+    /** Bytes kept from the end of a statement cut at {@see self::STATEMENT_MAX}. */
+    private const STATEMENT_TAIL = 256;
 
-    /** The value of a guarded setting is followed by the end of the statement or of a SET item. */
-    private const VALUE_END = '(?=\s*(?:[,;]|FOR\b|COLLATE\b|$))';
+    /** Marks a statement whose start was cut: it may not touch a guarded setting. */
+    private const CUT = "\x01";
+
+    /** mariadb-dump's first line: a comment for every server (version 999999), never part of a statement. */
+    private const SANDBOX = '/*M!999999\\- enable the sandbox mode */';
+
+    /** Versioned comment marks in the guard stream. */
+    private const GUARD_MARKS = '/\/\*!|\*\//';
 
     /**
-     * Guarded settings in the guard stream: [pattern up to the value, allowed value, refusal]. A pattern that matches
-     * with nothing after it yet is checked again when the next run of code comes.
-     *
-     * @var list<array{string, string, string}>
+     * ZJJ-16.1: a user variable name is `@` and a plain name (`[A-Za-z0-9_$.]`, ASCII). A quoted name (`` @`x` ``,
+     * `@'x'`, `@"x"`), a blank or comment after `@`, and a non-ASCII name (names compare case and accent insensitively)
+     * are refused: dumps never write one. `$` closes the pattern at the end of a cut statement (the rest comes later).
      */
-    private const GUARDS = [
-        // sql_mode written (a read such as `@OLD_SQL_MODE=@@SQL_MODE` is not followed by `=`).
-        ['(?<![\w@$.])(?:@@(?:SESSION\.|LOCAL\.)?)?sql_mode\s*:?=', "(?:'M'|@saved_sql_mode(?![\w$])|@old_sql_mode(?![\w$]))", 'a SQL_MODE change'],
-        ['@(?:saved_sql_mode|old_sql_mode)\s*:?=', '@@(?:SESSION\.)?sql_mode(?![\w$])', 'a SQL_MODE change'],
-        ['(?<![\w@$.])(?:@@(?:SESSION\.|LOCAL\.)?)?character_set_client\s*:?=', "(?:'C'|" . self::CHARSET_WORD . '|@saved_cs_client(?![\w$])|@old_character_set_client(?![\w$]))', 'a client character set change'],
-        ['@(?:saved_cs_client|old_character_set_client)\s*:?=', '@@(?:SESSION\.)?character_set_client(?![\w$])', 'a client character set change'],
-        ['(?<![\w@$.])NAMES(?![\w$])', "(?:'C'|" . self::CHARSET_WORD . ')', 'a client character set change'],
-        ['(?:(?<![\w@$.])SET|,)\s*(?:CHARACTER\s+SET|CHARSET)(?![\w$])(?!\s*[=(])', "(?:'C'|" . self::CHARSET_WORD . ')', 'a client character set change'],
+    private const UNSAFE_NAME = '/@(?![A-Za-z0-9_$@.]|$)|@[\w$.]*[\x80-\xff]/';
+
+    /**
+     * ZJJ-16.2: the saved names a dump writes, each with the only system variable it may be saved from and restored
+     * to. A statement naming one is accepted only in the exact forms of {@see self::exact()}.
+     */
+    private const SAVED = [
+        'old_sql_mode'              => 'sql_mode',
+        'saved_sql_mode'            => 'sql_mode',
+        'old_character_set_client'  => 'character_set_client',
+        'saved_cs_client'           => 'character_set_client',
+        'old_character_set_results' => 'character_set_results',
+        'saved_cs_results'          => 'character_set_results',
+        'old_collation_connection'  => 'collation_connection',
+        'saved_col_connection'      => 'collation_connection',
     ];
 
-    /** The saved values may only be written by `SET` from the session value, never `SELECT … INTO`. */
-    private const SAVED_INTO = '/\bINTO\b[^;]*@(?:saved_sql_mode|old_sql_mode|saved_cs_client|old_character_set_client)(?![\w$])/i';
+    /**
+     * ZJJ-16.3: a statement touches a guarded setting when (blanks, comments and versioned comment marks aside) it
+     * writes `sql_mode` or `character_set_client` (any scope, quoted or not), holds `NAMES`, `CHARSET` or
+     * `CHARACTER SET` after `SET` or a comma (not `CHARSET=`, `CHARSET(`), or names a saved variable.
+     */
+    private const TOUCHES = '/(?<![\w$])`?(?:sql_mode|character_set_client)`?\s*:?=|(?:\bSET|,)\s*(?:NAMES|CHARSET|CHARACTER\s+SET)(?![\w$])(?!\s*[=(])|@(?:old_sql_mode|saved_sql_mode|old_character_set_client|saved_cs_client|old_character_set_results|saved_cs_results|old_collation_connection|saved_col_connection)(?![\w$.])/i';
+
+    /** The exact statement shape: `SET items`, alone or wrapped whole in one versioned comment. */
+    private const EXACT = '/^\s*(?:\/\*!\s*SET\s+([^\/*]+?)\s*\*\/|SET\s+([^\/*]+?))\s*$/i';
+
+    /** An allowed client character set, written bare. */
+    private const CHARSET_WORD = '(?:ascii|binary|latin1|utf8mb3|utf8mb4|utf8)';
 
     /**
-     * @return array{mode: string, carry: string, k: string, v: string, g: string}
+     * @return array{mode: string, carry: string, k: string, v: string, g: string, s: string}
      */
     public static function start(): array
     {
-        return ['mode' => 'code', 'carry' => '', 'k' => '', 'v' => '', 'g' => ''];
+        return ['mode' => 'code', 'carry' => '', 'k' => '', 'v' => '', 'g' => '', 's' => ' '];
     }
 
     /**
@@ -178,7 +203,7 @@ final class DrillStatementScanner
     /**
      * Scans one piece the client receives. $endOfLine: the piece ends its line (nothing is carried).
      *
-     * @param array{mode: string, carry: string, k: string, v: string, g: string} $state updated
+     * @param array{mode: string, carry: string, k: string, v: string, g: string, s: string} $state updated
      *
      * @return string|null the statement found (refusal), or null
      */
@@ -225,7 +250,8 @@ final class DrillStatementScanner
             $state['mode'] = $opener === '-' || $opener === '#' ? 'line' : ($opener === '/' ? 'block' : $opener);
             $state['k'] .= ' ';
             $state['v'] .= ' ';
-            $state['g'] .= ' ';
+            // A literal joins the guard stream when it closes (`@` then a quote stays visible); a comment is a blank.
+            $state['g'] .= in_array($opener, ['-', '#', '/'], true) ? ' ' : '';
             $pos = $stop + ($opener === '-' || $opener === '/' ? 2 : 1);
         }
 
@@ -240,17 +266,21 @@ final class DrillStatementScanner
     /**
      * End of the file: scans what is still carried.
      *
-     * @param array{mode: string, carry: string, k: string, v: string, g: string} $state updated
+     * @param array{mode: string, carry: string, k: string, v: string, g: string, s: string} $state updated
      */
     public static function finish(array &$state): ?string
     {
-        return self::scan($state, '', true);
+        $found      = self::scan($state, '', true);
+        $last       = $state['g'];
+        $state['g'] = '';
+
+        return $found ?? self::statement($state, $last);
     }
 
     /**
      * Where the literal or comment the scan is in closes in $chunk (from $pos), or null when it runs to the end.
      *
-     * @param array{mode: string, carry: string, k: string, v: string, g: string} $state
+     * @param array{mode: string, carry: string, k: string, v: string, g: string, s: string} $state
      */
     private static function closing(array &$state, string $chunk, int $pos): ?int
     {
@@ -273,7 +303,7 @@ final class DrillStatementScanner
             $state['v'] .= ' ' . ($m[1] ?? '') . ' ';
         }
         // A literal over several pieces is never an allowed value; a quoted name is kept.
-        $state['g'] .= $mode === '`' ? ' ' . ($m[1] ?? '') . ' ' : " 'X' ";
+        $state['g'] .= self::token($mode, $mode === '`' ? ($m[1] ?? '') : "\x00");
 
         return $pos + strlen($m[0]);
     }
@@ -282,7 +312,7 @@ final class DrillStatementScanner
      * Normalises a run of code (literals and plain comments become a blank, versioned comment marks too) and looks
      * for the statements, across the tail kept from the previous run.
      *
-     * @param array{mode: string, carry: string, k: string, v: string, g: string} $state
+     * @param array{mode: string, carry: string, k: string, v: string, g: string, s: string} $state
      */
     private static function code(array &$state, string $run): ?string
     {
@@ -300,12 +330,10 @@ final class DrillStatementScanner
         if (preg_match(self::KEYWORDS, $keywords, $m) === 1 || preg_match(self::VARIABLES, $variables, $m) === 1) {
             return strtoupper((string) preg_replace('/\s+/', ' ', $m[0]));
         }
-        $guards = (string) preg_replace('/\s+/', ' ', $state['g'] . self::guardStream($run));
-        $found  = self::guarded($guards);
+        $found = self::statements($state, self::guardStream($run));
         if ($found !== null) {
             return $found;
         }
-        $state['g'] = self::guardTail($guards);
         $state['k'] = substr($keywords, -self::TAIL);
         $state['v'] = substr(str_replace(['``', '""'], ['`', '"'], $variables), -self::TAIL);
 
@@ -314,30 +342,33 @@ final class DrillStatementScanner
 
     /**
      * The guard stream of a run of code: string literals become `'M'` (a list of {@see self::SQL_MODES}), `'C'` (one
-     * of {@see self::CHARSETS}) or `'X'`, quoted names their name, comments and versioned comment marks a blank.
+     * of {@see self::CHARSETS}) or `'X'`, double-quoted strings `"X"`, quoted names `` `name` `` (bytes other than
+     * `[A-Za-z0-9_$]` as `?`), comments a blank, versioned comment marks `/*!` and `*\/`.
      */
     private static function guardStream(string $run): string
     {
         $code = (string) preg_replace_callback(self::CONSTRUCTS, static function (array $m): string {
             $quote = $m[0][0];
-            if ($quote === '`') {
-                return ' ' . ($m[1] ?? '') . ' ';
-            }
-            if ($quote !== "'" && $quote !== '"') {
-                return ' ';
-            }
 
-            return ' ' . self::literal(substr($m[0], 1, -1)) . ' ';
-        }, $run);
+            return in_array($quote, ['`', "'", '"'], true)
+                ? self::token($quote, $quote === '`' ? ($m[1] ?? '') : substr($m[0], 1, -1))
+                : ' ';
+        }, str_replace(self::SANDBOX, ' ', $run));
 
-        return (string) preg_replace(self::MARKS, ' ', $code);
+        return (string) preg_replace('/' . self::VERSIONED . '/', ' /*! ', str_replace('*/', ' */ ', $code));
     }
 
-    private static function literal(string $text): string
+    /**
+     * The guard token of a literal or quoted name (no blank around it: `@'x'` stays a quoted user variable name).
+     */
+    private static function token(string $quote, string $text): string
     {
-        if (preg_match('/^[A-Za-z0-9_,]*$/', $text) !== 1) {
-            // Escapes, doubled quotes, blanks: never an allowed value.
-            return "'X'";
+        if ($quote === '`') {
+            return '`' . preg_replace('/[^A-Za-z0-9_$]/', '?', $text) . '`';
+        }
+        if ($quote === '"' || preg_match('/^[A-Za-z0-9_,]*$/', $text) !== 1) {
+            // Double quotes, escapes, doubled quotes, blanks: never an allowed value.
+            return $quote . 'X' . $quote;
         }
         if (in_array(strtolower($text), self::CHARSETS, true)) {
             return "'C'";
@@ -352,33 +383,113 @@ final class DrillStatementScanner
     }
 
     /**
-     * The refusal for the first guarded setting written with a value that is not allowed, or null.
+     * Adds a run of the guard stream to the current statement and checks each statement it ends (`;`). A statement
+     * longer than {@see self::STATEMENT_MAX} keeps its end only, once it is known not to touch a guarded setting.
+     *
+     * @param array{mode: string, carry: string, k: string, v: string, g: string, s: string} $state
      */
-    private static function guarded(string $guards): ?string
+    private static function statements(array &$state, string $stream): ?string
     {
-        if (preg_match(self::SAVED_INTO, $guards) === 1) {
-            return 'a SQL_MODE or client character set change';
-        }
-        foreach (self::GUARDS as [$setting, $value, $refusal]) {
-            // Refused: the setting, then a value that is not an allowed one (nothing yet: checked with the next run).
-            if (preg_match('/' . $setting . '\s*(?=\S)(?!' . $value . self::VALUE_END . ')/i', $guards) === 1) {
-                return $refusal;
+        $parts      = explode(';', (string) preg_replace('/\s+/', ' ', $state['g'] . $stream));
+        $state['g'] = array_pop($parts);
+        foreach ($parts as $statement) {
+            $found = self::statement($state, $statement);
+            if ($found !== null) {
+                return $found;
             }
         }
+        $current = $state['g'];
+        if (strlen($current) <= self::STATEMENT_MAX) {
+            return null;
+        }
+        $found = self::touched($current, true);
+        if ($found !== null) {
+            return $found;
+        }
+        $state['g'] = self::CUT . ' ' . self::guardTail($current);
 
         return null;
     }
 
     /**
-     * The end of the guard stream, cut between two tokens.
+     * Checks one statement of the guard stream: quoted or non-ASCII user variable names are refused; a statement
+     * that touches a guarded setting must have an exact form.
+     *
+     * @param array{mode: string, carry: string, k: string, v: string, g: string, s: string} $state updated (saved names)
+     */
+    private static function statement(array &$state, string $statement): ?string
+    {
+        $found = self::touched($statement, false);
+        if ($found === '') {
+            return self::exact($state, $statement)
+                ? null
+                : (stripos($statement, 'sql_mode') !== false ? 'a SQL_MODE change' : 'a client character set change');
+        }
+
+        return $found;
+    }
+
+    /**
+     * Null when the statement neither holds an unsafe user variable name nor touches a guarded setting, '' when it
+     * touches one (the exact form decides), or the refusal. $cut: the statement goes on (a touch is refused).
+     */
+    private static function touched(string $statement, bool $cut): ?string
+    {
+        $flat = (string) preg_replace(self::GUARD_MARKS, ' ', $statement);
+        if (preg_match(self::UNSAFE_NAME, $flat) === 1) {
+            return 'a quoted or non-ASCII user variable name';
+        }
+        if (preg_match(self::TOUCHES, $flat) !== 1) {
+            return null;
+        }
+        if ($cut) {
+            return stripos($flat, 'sql_mode') !== false ? 'a SQL_MODE change' : 'a client character set change';
+        }
+
+        return '';
+    }
+
+    /**
+     * ZJJ-16.2 / 16.3: the forms mysqldump and mariadb-dump write, and only those: `SET item[, item…]`, alone or wrapped
+     * whole in one versioned comment, each item one of.
+     *
+     * - `@saved = @@its_variable` (the save, recorded in $state['s']);
+     * - `its_variable = @saved`, for a saved name already saved (the restore);
+     * - `sql_mode = '<modes of SQL_MODES>'`, `character_set_client = <charset>`, `NAMES <charset>` (bare charset).
+     *
+     * @param array{mode: string, carry: string, k: string, v: string, g: string, s: string} $state updated
+     */
+    private static function exact(array &$state, string $statement): bool
+    {
+        if (preg_match(self::EXACT, $statement, $m) !== 1) {
+            return false;
+        }
+        foreach (explode(',', $m[1] . ($m[2] ?? '')) as $item) {
+            $item = trim($item);
+            if (preg_match('/^@(\w+)\s*=\s*@@(\w+)$/', $item, $save) === 1) {
+                $name = strtolower($save[1]);
+                if ((self::SAVED[$name] ?? null) !== strtolower($save[2])) {
+                    return false;
+                }
+                $state['s'] .= $name . ' ';
+            } elseif (preg_match('/^(\w+)\s*=\s*@(\w+)$/', $item, $restore) === 1) {
+                $name = strtolower($restore[2]);
+                if ((self::SAVED[$name] ?? null) !== strtolower($restore[1]) || !str_contains($state['s'], ' ' . $name . ' ')) {
+                    return false;
+                }
+            } elseif (preg_match("/^(?:sql_mode\\s*=\\s*'M'|character_set_client\\s*=\\s*" . self::CHARSET_WORD . '|NAMES\\s+' . self::CHARSET_WORD . ')$/i', $item) !== 1) {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    /**
+     * The end of a statement of the guard stream, cut between two tokens.
      */
     private static function guardTail(string $guards): string
     {
-        $cut = strlen($guards) - self::GUARD_TAIL;
-        if ($cut <= 0) {
-            return $guards;
-        }
-
-        return (string) preg_replace('/^[\w@$.\x80-\xff]+(?=[^\w@$.\x80-\xff])/', '', substr($guards, $cut));
+        return (string) preg_replace('/^[\w@$.\x80-\xff]+(?=[^\w@$.\x80-\xff])/', '', substr($guards, -self::STATEMENT_TAIL));
     }
 }

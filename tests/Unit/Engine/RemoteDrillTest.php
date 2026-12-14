@@ -507,6 +507,28 @@ final class RemoteDrillTest extends TestCase
         self::assertSame([], glob($this->root . '/work/*') ?: []);
     }
 
+    /**
+     * ZJJ-18: with skip_binlog and no verification key, refused before the token, the escrow and the schema.
+     */
+    public function testSkipBinlogWithoutAVerificationKeyFailsBeforeTheTokenIsSpent(): void
+    {
+        $artifact = $this->publishBackup();
+        $gate     = new FixedGate(null);
+        $escrow   = new RecordingEscrow(bin2hex(random_bytes(12)));
+        foreach ([null, new BackupSigner()] as $withoutKey) {
+            try {
+                $this->remoteDrill(restricted: true, gate: $gate, escrow: $escrow, signer: $withoutKey, skipBinlog: true)->drill(new RemoteDrillRequest('ops', backupId: $artifact->getId(), schema: 'drill_sb'), approvalToken: 'tk-18');
+                self::fail('Expected InvalidArgumentException');
+            } catch (InvalidArgumentException $e) {
+                self::assertSame(RemoteRestoreDrill::SKIP_BINLOG_UNSIGNED, $e->getMessage());
+            }
+        }
+        self::assertSame([], $gate->tokens);
+        self::assertSame([], $escrow->released);
+        self::assertFileDoesNotExist($this->root . '/statements', 'no schema created');
+        self::assertSame([], glob($this->root . '/work/*') ?: []);
+    }
+
     public function testArchiveChecksBeforeDecryption(): void
     {
         $artifact = $this->publishBackup();

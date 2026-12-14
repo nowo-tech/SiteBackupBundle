@@ -265,14 +265,28 @@ way only because the drill pins and guards that reading:
 - every drill import session starts with `SET NAMES utf8mb4` (and the client's `--default-character-set=utf8mb4`), and
   with the session `sql_mode` minus `NO_BACKSLASH_ESCAPES`, `ANSI_QUOTES` and the combination modes that imply one
   (`DumpImporter::DRILL_INIT_SQL_MODE`);
-- the dump may set `sql_mode` only to a literal whose every mode is on `DrillStatementScanner::SQL_MODES` (never
-  `NO_BACKSLASH_ESCAPES`, `ANSI_QUOTES`, `ANSI`, `ORACLE`, `MSSQL`, `DB2`, `POSTGRESQL`, `MAXDB`), or back to a value
-  saved from `@@sql_mode` (`@OLD_SQL_MODE`, `@saved_sql_mode`);
-- the dump may switch the client character set (`SET NAMES`, `SET CHARACTER SET`, `SET CHARSET`,
-  `character_set_client`) only to `utf8mb4`, `utf8mb3`, `utf8`, `latin1`, `binary` or `ascii`, or back to a value
-  saved from `@@character_set_client` (`@OLD_CHARACTER_SET_CLIENT`, `@saved_cs_client`). In `gbk`, `sjis`, `big5`,
-  `cp932` or `gb18030`, a multi-byte character can end with the byte of `\`, so the next quote would end a literal
-  the lexer still reads as open.
+- (1.43, ZJJ-16) a statement that writes `sql_mode` or `character_set_client` (any scope, quoted or not), holds
+  `NAMES`, `CHARSET` or `CHARACTER SET` after `SET` or a comma, or names a saved variable is accepted only in the exact
+  forms mysqldump and mariadb-dump write: `SET item[, item…]`, alone or wrapped whole in one versioned comment
+  (`/*!40101 … */;`, `/*!50003 … */ ;`, `… */ ;;` in routine blocks), each item one of:
+  - `sql_mode = '<modes>'`, every mode on `DrillStatementScanner::SQL_MODES` (never `NO_BACKSLASH_ESCAPES`,
+    `ANSI_QUOTES`, `ANSI`, `ORACLE`, `MSSQL`, `DB2`, `POSTGRESQL`, `MAXDB`);
+  - `character_set_client = <charset>` or `NAMES <charset>`, the character set written bare and one of `utf8mb4`,
+    `utf8mb3`, `utf8`, `latin1`, `binary`, `ascii`. In `gbk`, `sjis`, `big5`, `cp932` or `gb18030`, a multi-byte
+    character can end with the byte of `\`, so the next quote would end a literal the lexer still reads as open;
+  - the save `@saved = @@variable` and the restore `variable = @saved`. Each saved name has one variable:
+    `@OLD_SQL_MODE` and `@saved_sql_mode` → `sql_mode`; `@OLD_CHARACTER_SET_CLIENT` and `@saved_cs_client` →
+    `character_set_client`; `@OLD_CHARACTER_SET_RESULTS` and `@saved_cs_results` → `character_set_results`;
+    `@OLD_COLLATION_CONNECTION` and `@saved_col_connection` → `collation_connection` (names compare case
+    insensitively). A saved name is never written any other way (a literal, another variable, `:=`, `SELECT … INTO`,
+    an assignment inside `SELECT`, a routine body), and a restore is accepted only after its save. A saved value is
+    therefore always one the session already had, which these rules keep safe.
+
+  Anything else is refused: `SET SESSION sql_mode`, `SET NAMES … COLLATE`, a quoted character set,
+  `SET CHARACTER SET`, `SET STATEMENT sql_mode = … FOR`, a versioned comment around part of a statement;
+- (1.43, ZJJ-16) a user variable name is `@` and a plain ASCII name: a quoted name (`` @`x` ``, `@'x'`, `@"x"`), a
+  blank or comment between `@` and the name, and a non-ASCII name (the server compares names case and accent
+  insensitively) are refused anywhere. Dumps never write one (the drill filter strips `DEFINER=user@host`).
 
 A database whose routines were created with one of the refused modes or character sets cannot be drilled. mysqldump and
 mariadb-dump never write these statements outside the lines drills drop (`SQL_LOG_BIN`, `GTID_PURGED`,
@@ -285,8 +299,9 @@ drill account's grants stay the real limit.
 - Enable `skip_binlog` only to drill **your own archives** (taken by this bundle on this host). **Imported archives**
   (`imported_from`, uploaded or copied in) are refused with `skip_binlog`: drill them without it.
 - **Remote drills** run with `skip_binlog` only on an archive whose signature verified (`backup.signing`, ZJJ-13):
-  an unsigned or imported remote archive is refused before anything is imported. Sign your backups, or drill remote
-  archives without `skip_binlog`.
+  an unsigned or imported remote archive is refused before anything is imported. Without a verification key
+  configured, every remote drill with `skip_binlog` is refused at once, before the approval token is spent, the
+  escrow read or the schema created (ZJJ-18). Sign your backups, or drill remote archives without `skip_binlog`.
 - Grant `SESSION_VARIABLES_ADMIN` only to the dedicated drill account, never to the live or the restore account, and
   never grant it `SUPER`, `SYSTEM_VARIABLES_ADMIN`, `BINLOG_ADMIN` or `REPLICATION_SLAVE_ADMIN`.
 - If you can, drill on a replica or a server without binary logging instead: then `skip_binlog` is not needed.

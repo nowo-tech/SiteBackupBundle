@@ -16,6 +16,7 @@ use function file_put_contents;
 use function ini_get;
 use function ini_set;
 use function str_repeat;
+use function strlen;
 use function substr;
 
 /**
@@ -79,7 +80,7 @@ final class DrillStatementScannerTest extends TestCase
         yield 'sql_mode from an expression' => ["SET sql_mode = CONCAT('NO_BACKSLASH', '_ESCAPES');\n", 'a SQL_MODE change', 1];
         yield 'sql_mode from a literal then more' => ["SET sql_mode = 'STRICT_ALL_TABLES' 'x';\n", 'a SQL_MODE change', 1];
         yield 'saved sql_mode overwritten' => ["SET @saved_sql_mode = 'NO_BACKSLASH_ESCAPES';\n", 'a SQL_MODE change', 1];
-        yield 'saved sql_mode selected into' => ["SELECT 'NO_BACKSLASH_ESCAPES' INTO @old_sql_mode;\n", 'a SQL_MODE or client character set change', 1];
+        yield 'saved sql_mode selected into' => ["SELECT 'NO_BACKSLASH_ESCAPES' INTO @old_sql_mode;\n", 'a SQL_MODE change', 1];
         // ZJJ-11: modes outside the allow-list, combination modes that imply ANSI_QUOTES included (re-audit PoC p04).
         yield 'PoC p04: ANSI hides a statement in a double-quoted name' => [self::P04, 'a SQL_MODE change', 1];
         yield 'PoC p06: TRADITIONAL,ANSI' => ["SET sql_mode='TRADITIONAL,ANSI';\nSELECT 1;\n", 'a SQL_MODE change', 1];
@@ -107,10 +108,53 @@ final class DrillStatementScannerTest extends TestCase
         yield 'SET @@character_set_client' => ["/*!50003 SET @@session.character_set_client = 'gbk' */;\n", 'a client character set change', 1];
         yield 'character_set_client from another variable' => ["SET character_set_client = @x;\n", 'a client character set change', 1];
         yield 'saved charset from a literal' => ["SET @saved_cs_client = 'gbk';\nSET character_set_client = @saved_cs_client;\n", 'a client character set change', 1];
-        yield 'saved charset selected into' => ["SELECT 'gbk' INTO @OLD_CHARACTER_SET_CLIENT;\n", 'a SQL_MODE or client character set change', 1];
+        yield 'saved charset selected into' => ["SELECT 'gbk' INTO @OLD_CHARACTER_SET_CLIENT;\n", 'a client character set change', 1];
         yield 'SET NAMES and the value on the next line' => ["SET NAMES\n gbk;\n", 'a client character set change', 2];
         yield 'SET NAMES and a literal over several pieces' => ["SET NAMES '" . str_repeat('x', 70000) . "';\n", 'a client character set change', 1];
         yield 'SET STATEMENT sql_mode' => ["SET STATEMENT sql_mode = 'NO_BACKSLASH_ESCAPES' FOR SELECT 1;\n", 'a SQL_MODE change', 1];
+        // ZJJ-16.1: quoted (or non-ASCII) user variable names (re-audit PoCs q10-q13, MySQL 9.7.4).
+        yield 'PoC q10: backticked saved charset' => ["SET @`saved_cs_client` = 'gbk';\nSET character_set_client = @saved_cs_client;\n", 'a quoted or non-ASCII user variable name', 1];
+        yield 'PoC q11: single-quoted saved sql_mode' => ["SET @'OLD_SQL_MODE' = 'ANSI';\nSET sql_mode = @OLD_SQL_MODE;\n", 'a quoted or non-ASCII user variable name', 1];
+        yield 'PoC q12: SELECT INTO a backticked name' => ["SELECT 'ANSI' INTO @`OLD_SQL_MODE`;\nSET sql_mode = @OLD_SQL_MODE;\n", 'a quoted or non-ASCII user variable name', 1];
+        yield 'PoC q13: double-quoted saved charset' => ["SET @\"saved_cs_client\" = 'sjis';\nSET NAMES utf8mb4;\nSET character_set_client = @saved_cs_client;\n", 'a quoted or non-ASCII user variable name', 1];
+        yield 'quoted name assigned in SELECT' => ["SELECT @'x':='ANSI';\n", 'a quoted or non-ASCII user variable name', 1];
+        yield 'quoted name, mixed case' => ["sElEcT 'gbk' InTo @`Saved_CS_Client`;\n", 'a quoted or non-ASCII user variable name', 1];
+        yield 'quoted name after blanks' => ["SET @ \t `OLD_SQL_MODE` = 'ANSI';\n", 'a quoted or non-ASCII user variable name', 1];
+        yield 'quoted name after a comment' => ["SET @/* x */'OLD_SQL_MODE' = 'ANSI';\n", 'a quoted or non-ASCII user variable name', 1];
+        yield 'quoted name in a versioned comment' => ["SET @/*!50000 'OLD_SQL_MODE' */ = 'ANSI';\n", 'a quoted or non-ASCII user variable name', 1];
+        yield 'quoted name over two lines' => ["SET @\n'OLD_SQL_MODE' = 'ANSI';\n", 'a quoted or non-ASCII user variable name', 2];
+        yield 'quoted system variable' => ["SET @@'sql_mode' = 'ANSI';\n", 'a quoted or non-ASCII user variable name', 1];
+        yield 'quoted user and host' => ["GRANT SELECT ON *.* TO 'u'@'%';\n", 'a quoted or non-ASCII user variable name', 1];
+        yield 'non-ASCII name (accent-insensitive compare)' => ["SET @OLD_SQL_MOD\xc3\x89 = 'ANSI';\nSET @OLD_SQL_MODE = @@SQL_MODE;\n", 'a quoted or non-ASCII user variable name', 1];
+        // ZJJ-16.2: saved names are written only from their own variable, and restored only once saved.
+        yield 'saved name from a literal, mixed case' => ["SET @Old_Sql_Mode = 'ANSI';\n", 'a SQL_MODE change', 1];
+        yield 'saved name from another variable' => ["SET @OLD_SQL_MODE = @x;\n", 'a SQL_MODE change', 1];
+        yield 'saved name with :=' => ["SET @saved_cs_client := @@character_set_client;\n", 'a client character set change', 1];
+        yield 'saved name from another system variable' => ["SET @saved_cs_client = @@character_set_results;\n", 'a client character set change', 1];
+        yield 'saved name from a session-scoped variable' => ["SET @saved_sql_mode = @@SESSION.sql_mode;\n", 'a SQL_MODE change', 1];
+        yield 'saved name assigned in SELECT' => ["SELECT 1, @saved_cs_client := 'gbk';\n", 'a client character set change', 1];
+        yield 'saved name read into another' => ["SET @x = @saved_cs_client;\n", 'a client character set change', 1];
+        yield 'saved name written in a routine body' => ["DELIMITER ;;\nCREATE PROCEDURE `p`() BEGIN SET @OLD_SQL_MODE = 'ANSI'; END ;;\nDELIMITER ;\n", 'a SQL_MODE change', 2];
+        yield 'restore before the save' => ["SET sql_mode = @saved_sql_mode;\n", 'a SQL_MODE change', 1];
+        yield 'restore from a name of another variable' => ["SET @saved_cs_results = @@character_set_results;\nSET character_set_client = @saved_cs_results;\n", 'a client character set change', 2];
+        yield 'results restored before the save' => ["SET character_set_results = @OLD_CHARACTER_SET_RESULTS;\n", 'a client character set change', 1];
+        // ZJJ-16.3: only the exact forms dumps write.
+        yield 'SET NAMES with COLLATE' => ["SET NAMES utf8mb4 COLLATE utf8mb4_0900_ai_ci;\n", 'a client character set change', 1];
+        yield 'SET NAMES quoted allowed charset' => ["SET NAMES 'binary';\n", 'a client character set change', 1];
+        yield 'SET CHARACTER SET allowed charset' => ["SET CHARACTER SET ascii;\n", 'a client character set change', 1];
+        yield 'SET CHARSET backticked allowed charset' => ["SET CHARSET `utf8mb3`;\n", 'a client character set change', 1];
+        yield 'character_set_client quoted' => ["/*!50003 SET character_set_client  = 'latin1' */ ;\n", 'a client character set change', 1];
+        yield 'sql_mode double-quoted' => ["SET sql_mode = \"TRADITIONAL\";\n", 'a SQL_MODE change', 1];
+        yield 'sql_mode with SET STATEMENT' => ["SET STATEMENT sql_mode = 'STRICT_TRANS_TABLES' FOR SELECT 1;\n", 'a SQL_MODE change', 1];
+        yield 'sql_mode with SESSION' => ["SET SESSION sql_mode = 'STRICT_ALL_TABLES';\n", 'a SQL_MODE change', 1];
+        yield 'sql_mode backticked' => ["SET `sql_mode` = 'ANSI';\n", 'a SQL_MODE change', 1];
+        yield 'sql_mode after another item' => ["SET @a = 1, sql_mode = 'STRICT_ALL_TABLES';\n", 'a SQL_MODE change', 1];
+        yield 'half of a statement in a versioned comment' => ["SET character_set_client = /*!99999 utf8mb4, character_set_results = */ @saved_cs_results;\n", 'a client character set change', 1];
+        yield 'two versioned comments' => ["/*!40101 SET NAMES utf8mb4 */ /*!40101 , NAMES gbk */;\n", 'a client character set change', 1];
+        yield 'a statement over a DELIMITER //' => ["DELIMITER //\nSET NAMES utf8mb4 //\nDELIMITER ;\n", 'a client character set change', 3];
+        yield 'sql_mode at the end of a long statement' => ['SELECT ' . str_repeat('1, ', 3000) . "1;\nINSERT INTO `t` VALUES (" . str_repeat("'a',", 2000) . "@x := 1), (@saved_sql_mode := 'ANSI');\n", 'a SQL_MODE change', 2];
+        yield 'sql_mode at the start of a long statement' => ["SET sql_mode = 'STRICT_ALL_TABLES', @x = CONCAT(" . str_repeat("'a',", 20000) . "'b');\n", 'a SQL_MODE change', 1];
+        yield 'unterminated statement at the end' => ['SET NAMES gbk', 'a client character set change', 1];
         yield 'client delimiter command' => ["\\d '\nSELECT 1'\n", 'the client command \\d', 1];
         yield 'client command inside a line' => ["SELECT 1 \\. /etc/passwd\n", 'the client command \\.', 1];
         yield 'quote as delimiter' => ["DELIMITER '\n", 'a DELIMITER other than', 1];
@@ -158,10 +202,14 @@ final class DrillStatementScannerTest extends TestCase
         yield 'MariaDB sandbox line' => ["/*M!999999\\- enable the sandbox mode */ \nSELECT 1;\n"];
         yield 'dash and slash in code' => ["SELECT 1-1, 4/2, 3--1;\n"];
         yield 'no newline at the end' => ['SELECT 1'];
-        yield 'dump charset forms' => ["/*!40101 SET @OLD_CHARACTER_SET_CLIENT=@@CHARACTER_SET_CLIENT */;\n/*!50503 SET NAMES utf8mb4 */;\n/*!40101 SET @saved_cs_client     = @@character_set_client */;\n/*!40101 SET character_set_client = utf8mb4 */;\n/*!50003 SET character_set_client  = 'latin1' */ ;\n/*!40101 SET character_set_client = @saved_cs_client */;\n/*!40101 SET CHARACTER_SET_CLIENT=@OLD_CHARACTER_SET_CLIENT */;\nSET NAMES utf8mb4 COLLATE utf8mb4_0900_ai_ci;\nSET NAMES 'binary', CHARACTER SET ascii;\nSET CHARSET `utf8mb3`;\n"];
+        yield 'dump charset forms' => ["/*!40101 SET @OLD_CHARACTER_SET_CLIENT=@@CHARACTER_SET_CLIENT */;\n/*!40101 SET @OLD_CHARACTER_SET_RESULTS=@@CHARACTER_SET_RESULTS */;\n/*!40101 SET @OLD_COLLATION_CONNECTION=@@COLLATION_CONNECTION */;\n/*!50503 SET NAMES utf8mb4 */;\n/*!40101 SET @saved_cs_client     = @@character_set_client */;\n/*!40101 SET character_set_client = utf8mb4 */;\n/*!50003 SET character_set_client  = latin1 */ ;\n/*!40101 SET character_set_client = @saved_cs_client */;\n/*!40101 SET CHARACTER_SET_CLIENT=@OLD_CHARACTER_SET_CLIENT */;\n/*!40101 SET CHARACTER_SET_RESULTS=@OLD_CHARACTER_SET_RESULTS */;\n/*!40101 SET COLLATION_CONNECTION=@OLD_COLLATION_CONNECTION */;\nSET NAMES binary;\n"];
+        yield 'routine and trigger forms (ZJJ-16)' => ["/*!50003 SET @saved_cs_client      = @@character_set_client */ ;\n/*!50003 SET @saved_cs_results     = @@character_set_results */ ;\n/*!50003 SET @saved_col_connection = @@collation_connection */ ;\n/*!50003 SET character_set_client  = utf8mb4 */ ;\n/*!50003 SET character_set_results = gbk */ ;\n/*!50003 SET collation_connection  = utf8mb4_0900_ai_ci */ ;\n/*!50003 SET @saved_sql_mode       = @@sql_mode */ ;\n/*!50003 SET sql_mode              = 'STRICT_TRANS_TABLES' */ ;\nDELIMITER ;;\nCREATE PROCEDURE `p`() BEGIN SELECT 1; END ;;\n/*!50003 SET sql_mode              = @saved_sql_mode */ ;;\nDELIMITER ;\n/*!50003 SET character_set_client  = @saved_cs_client */ ;\n/*!50003 SET character_set_results = @saved_cs_results */ ;\n/*!50003 SET collation_connection  = @saved_col_connection */ ;\n"];
+        yield 'mariadb-dump sandbox line, then the header' => ["/*M!999999\\- enable the sandbox mode */ \n-- MariaDB dump\n\n/*!40101 SET @OLD_CHARACTER_SET_CLIENT=@@CHARACTER_SET_CLIENT */;\n/*!40101 SET NAMES utf8mb4 */;\n"];
+        yield 'other user variables' => ["SET @OLD_TIME_ZONE=@@TIME_ZONE, TIME_ZONE='+00:00';\nSET @a.b\$c = 1, @x := @y;\nSELECT @@sql_mode, @@character_set_client INTO @m, @c;\nCREATE TABLE `t` (`sql_mode` int, `names` int);\nINSERT INTO `t` (`sql_mode`, `names`) VALUES (1, 2);\n"];
         yield 'charsets of tables and functions' => ["CREATE TABLE `t` (`a` varchar(5) CHARACTER SET gbk, `b` set('x','y') CHARACTER SET sjis, `c` enum('a') CHARSET big5) DEFAULT CHARSET=gbk;\nSELECT CHARSET(`a`), CHARSET(`b`), CONVERT(`a` USING gbk) FROM `t`;\n"];
-        yield 'empty and real sql_mode lists' => ["SET sql_mode = '';\nSET STATEMENT sql_mode = 'STRICT_TRANS_TABLES' FOR SELECT 1;\n/*!50003 SET sql_mode = 'STRICT_TRANS_TABLES,ERROR_FOR_DIVISION_BY_ZERO,NO_AUTO_CREATE_USER,NO_ENGINE_SUBSTITUTION' */ ;\nSET sql_mode = \"TRADITIONAL\";\n"];
+        yield 'empty and real sql_mode lists' => ["SET sql_mode = '';\n/*!50003 SET sql_mode = 'STRICT_TRANS_TABLES,ERROR_FOR_DIVISION_BY_ZERO,NO_AUTO_CREATE_USER,NO_ENGINE_SUBSTITUTION' */ ;\nSET sql_mode = 'TRADITIONAL';\n"];
         yield 'long code (the guard stream is cut between tokens)' => ['INSERT INTO `t` VALUES ' . str_repeat("(1,'abc',NULL,`x`),", 400) . "(2,'d');\nSET NAMES utf8mb4;\n"];
+        yield 'long statement then an exact form on the same line' => ['SELECT ' . str_repeat('1, ', 3000) . "1; SET NAMES utf8mb4;\n"];
     }
 
     #[DataProvider('accepted')]
@@ -253,6 +301,23 @@ final class DrillStatementScannerTest extends TestCase
         $state = DrillStatementScanner::start();
         self::assertNull(DrillStatementScanner::scan($state, 'SET NAMES ', false));
         self::assertNull(DrillStatementScanner::scan($state, "utf8mb4;\n", true));
+        // ZJJ-16: a statement longer than the guard buffer keeps its end; a guarded setting in it is refused.
+        $state = DrillStatementScanner::start();
+        self::assertNull(DrillStatementScanner::scan($state, 'SELECT ' . str_repeat('1, ', 3000), false));
+        self::assertStringStartsWith("\x01 ", $state['g']);
+        self::assertLessThan(300, strlen($state['g']));
+        self::assertSame('a client character set change', DrillStatementScanner::scan($state, "1, NAMES utf8mb4;\n", true));
+        $state = DrillStatementScanner::start();
+        self::assertNull(DrillStatementScanner::scan($state, 'SELECT ' . str_repeat('1, ', 3000), false));
+        self::assertNull(DrillStatementScanner::scan($state, "1; SET NAMES utf8mb4; SET @saved_cs_client = @@character_set_client;\n", true));
+        self::assertSame(' saved_cs_client ', $state['s']);
+        self::assertNull(DrillStatementScanner::finish($state));
+        $state = DrillStatementScanner::start();
+        self::assertSame('a SQL_MODE change', DrillStatementScanner::scan($state, 'SET sql_mode = 4, @x = ' . str_repeat('1 + ', 2000), false));
+        // The last statement, without a delimiter, is checked by finish().
+        $state = DrillStatementScanner::start();
+        self::assertNull(DrillStatementScanner::scan($state, 'SET NAMES gbk', true));
+        self::assertSame('a client character set change', DrillStatementScanner::finish($state));
         // The guard stream keeps a quoted name of a literal over several pieces.
         $state = DrillStatementScanner::start();
         self::assertNull(DrillStatementScanner::scan($state, 'SET NAMES `' . str_repeat('g', 1000), false));

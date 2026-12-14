@@ -162,12 +162,17 @@ No breaking change.
   log / GTID stream. On MySQL, `backup.drill.skip_binlog: true` with `SESSION_VARIABLES_ADMIN` on the drill account
   runs every drill session with `sql_log_bin = 0`. Without the grant the drill fails with `ERROR 1227`. Read
   [SECURITY.md](SECURITY.md#restore-drills-and-the-binary-log-backupdrillskip_binlog) first: the grant is wide, imported
-  archives, unsigned remote archives and MariaDB servers are refused with the option. It does not replace `log_bin_trust_function_creators`
+  archives, unsigned remote archives and MariaDB servers are refused with the option; without a signature verification
+  key (`backup.signing`) every remote drill is refused with it, before the approval token is spent. It does not replace `log_bin_trust_function_creators`
   for triggers and stored functions.
 - **Drill imports drop more lines** (outside routine bodies): `SQL_LOG_BIN` lines in every spelling and case,
   mysqldump's `SET @MYSQLDUMP_TEMP_LOG_BIN`, `SET @@GLOBAL.GTID_PURGED` (also over several lines),
   `SET GLOBAL gtid_slave_pos` and `CHANGE MASTER|REPLICATION SOURCE TO`. A drill of a `--set-gtid-purged=ON|AUTO` or
   `--master-data=1` dump no longer needs `SYSTEM_VARIABLES_ADMIN` or a replication privilege. Restores are unchanged.
+- **Drill imports accept `sql_mode` and client character set statements only in the exact forms mysqldump and
+  mariadb-dump write** (ZJJ-16), and refuse quoted or non-ASCII user variable names (`` @`x` ``, `@'x'`). Dumps
+  hand-edited with `SET NAMES … COLLATE`, `SET CHARACTER SET`, a quoted character set or `SET SESSION sql_mode` are
+  refused for drills (restores are unchanged).
 - **Drill imports are refused when the dump holds a binary log, GTID, replication or dynamic SQL statement**
   (`GTID_NEXT`, `PREPARE` / `EXECUTE`, `SET GLOBAL`, `PURGE BINARY LOGS`, …), routine bodies included. Dumps of
   mysqldump and mariadb-dump never hold them; a database whose routines use dynamic SQL cannot be drilled any more
