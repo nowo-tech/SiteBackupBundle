@@ -301,22 +301,22 @@ under the pinned `sql_mode` and `utf8mb4`:
 
 | Case | Server / client | Drill scan |
 |---|---|---|
-| Versioned comment `/*!NNNNN … */`, `/*M!NNNNNN … */` | the server runs the content, or skips it to the first `*/` (version above its own; MySQL always skips `/*M!`) | the content must be self-contained, so both readings end at the same `*/`: no `--`, `#` or `/*` inside it, no nested versioned comment, no literal or quoted name holding `*/`, no client delimiter inside it (it must close in its own statement), and it must be closed by the end of the dump |
+| Versioned comment `/*!NNNNN … */`, `/*M!NNNNNN … */` | the server runs the content, or skips it to the first `*/` (version above its own; MySQL always skips `/*M!`) | the content must be self-contained, so both readings end at the same `*/`: no `--`, `#` or `/*` inside it, no nested versioned comment, no literal or quoted name holding `/*` or `*/` (a skipping server nests at `/*`, ZJJ-22), no client delimiter inside it (it must close in its own statement), and it must be closed by the end of the dump |
 | Optimizer hint `/*+ … */` | the server ends it at `*/`; the mysql client reads quotes inside it | refused |
 | Plain comment `/* … */` | both end at the first `*/` (no nesting) | the same |
 | Backslash in a quoted name `` `a\` `` | the server reads it as a plain byte, the client as an escape | refused |
-| Backslash in a string, `\Z`, ` `, backslash before a line end | an escape pair for the server, the client and the scan (a client that drops a trailing backslash still ends the string at the same quote) | the same |
+| Backslash in a string, `\Z`, `\0`, backslash before a line end | an escape pair for the server, the client and the scan (a client that drops a trailing backslash still ends the string at the same quote) | the same |
 | Doubled quotes `''`, `""`, ``` `` ``` | an escaped quote everywhere | the same |
 | `--` then a space, tab, CR or line end | a comment for both | a comment |
-| `--` then another control character (``, DEL…) | a comment for the server, code for the client | refused |
+| `--` then another control character (`\x01` to `\x08`, vertical tab, form feed, `\x0e` to `\x1f`, DEL) | a comment for the server, code for the client (vertical tab and form feed: refused fail safe, ZJJ-22) | refused |
 | `--` at the end of the file, `#` | a comment for both | a comment |
-| Raw NUL byte | the clients cut the line or refuse it | refused (dumps write ` `) |
+| Raw NUL byte | the clients cut the line or refuse it | refused (dumps write `\0`) |
 | `delimiter …` | the mysql client runs it anywhere in a line | only at a line start, with `;`, `;;` or `//` |
 | `$$`, `$tag$` | a dollar-quoted string in MySQL 9 stored program bodies | refused (`DELIMITER $$` too) |
 | Client character set | the client reads `utf8mb4`, the server one of the ASCII-safe sets: no multi-byte character holds a quote or `\` | the same |
 
-mysqldump and mariadb-dump write balanced versioned content. A trigger, event or view whose own body holds a comment
-or the text `*/` in a literal is refused for drills.
+mysqldump and mariadb-dump write balanced versioned content. A trigger, event or view whose own body holds a comment,
+or `/*` or `*/` inside a literal, is refused for drills.
 
 A database whose routines were created with one of the refused modes or character sets cannot be drilled. mysqldump and
 mariadb-dump never write these statements outside the lines drills drop (`SQL_LOG_BIN`, `GTID_PURGED`,

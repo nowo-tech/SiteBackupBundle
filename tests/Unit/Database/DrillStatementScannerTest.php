@@ -163,15 +163,15 @@ final class DrillStatementScannerTest extends TestCase
         yield 'versioned SET statement longer than 4 KiB' => ['/*!40101 SET @a = 0' . str_repeat(', @p = 1', 700) . " */;\n", 'a SET statement longer than 4 KiB', 1];
         yield 'unterminated statement at the end' => ['SET NAMES gbk', 'a client character set change', 1];
         // ZJJ-21: versioned comments the server may skip to their first */ (re-audit PoCs v40-v45, MySQL 9.7.4).
-        yield 'PoC v40: quote in a skipped versioned comment' => ["/*!99999 ' */ SET @s=0x53; PREPARE st FROM @s; EXECUTE st; -- '\nSELECT 1;\n", 'a literal holding */ inside a versioned comment', 1];
+        yield 'PoC v40: quote in a skipped versioned comment' => ["/*!99999 ' */ SET @s=0x53; PREPARE st FROM @s; EXECUTE st; -- '\nSELECT 1;\n", 'a literal holding /* or */ inside a versioned comment', 1];
         yield 'PoC v41: -- in a versioned comment' => ["/*!99999 -- */ SET @s=0x53; PREPARE st FROM @s;\nSELECT 1;\n", 'a comment inside a versioned comment', 1];
         yield 'PoC v42: # in a versioned comment' => ["/*!99999 # */ SET @s=0x53; PREPARE st FROM @s;\nSELECT 1;\n", 'a comment inside a versioned comment', 1];
-        yield 'PoC v43: double quote in a versioned comment' => ["/*!99999 \" */ SET @s=0x53; PREPARE st FROM @s; -- \"\nSELECT 1;\n", 'a literal holding */ inside a versioned comment', 1];
-        yield 'PoC v44: backtick in a versioned comment' => ["/*!99999 ` */ SET @s=0x53; PREPARE st FROM @s; -- `\nSELECT 1;\n", 'a literal holding */ inside a versioned comment', 1];
-        yield 'PoC v45: quote in a MariaDB versioned comment' => ["/*M!999999 ' */ SET @s=0x53; PREPARE st FROM @s; -- '\nSELECT 1;\n", 'a literal holding */ inside a versioned comment', 1];
-        yield 'quote in an executed versioned comment' => ["/*!50000 ' */ SET @s=0x53; PREPARE st FROM @s; -- '\nSELECT 1;\n", 'a literal holding */ inside a versioned comment', 1];
-        yield 'balanced literal holding */ in a versioned comment' => ["/*!50000 SELECT '*/' */;\n", 'a literal holding */ inside a versioned comment', 1];
-        yield 'literal over pieces holding */ in a versioned comment' => ["/*!50000 SELECT '" . str_repeat('x', 70000) . "*/' */;\n", 'a literal holding */ inside a versioned comment', 1];
+        yield 'PoC v43: double quote in a versioned comment' => ["/*!99999 \" */ SET @s=0x53; PREPARE st FROM @s; -- \"\nSELECT 1;\n", 'a literal holding /* or */ inside a versioned comment', 1];
+        yield 'PoC v44: backtick in a versioned comment' => ["/*!99999 ` */ SET @s=0x53; PREPARE st FROM @s; -- `\nSELECT 1;\n", 'a literal holding /* or */ inside a versioned comment', 1];
+        yield 'PoC v45: quote in a MariaDB versioned comment' => ["/*M!999999 ' */ SET @s=0x53; PREPARE st FROM @s; -- '\nSELECT 1;\n", 'a literal holding /* or */ inside a versioned comment', 1];
+        yield 'quote in an executed versioned comment' => ["/*!50000 ' */ SET @s=0x53; PREPARE st FROM @s; -- '\nSELECT 1;\n", 'a literal holding /* or */ inside a versioned comment', 1];
+        yield 'balanced literal holding */ in a versioned comment' => ["/*!50000 SELECT '*/' */;\n", 'a literal holding /* or */ inside a versioned comment', 1];
+        yield 'literal over pieces holding */ in a versioned comment' => ["/*!50000 SELECT '" . str_repeat('x', 70000) . "*/' */;\n", 'a literal holding /* or */ inside a versioned comment', 1];
         yield 'plain comment in a versioned comment' => ["/*!50000 SELECT 1 /* x */ */;\n", 'a comment inside a versioned comment', 1];
         yield 'nested versioned comment' => ["/*!50000 SELECT /*!50000 1 */ */;\n", 'a comment inside a versioned comment', 1];
         yield 'unterminated comment in a versioned comment' => ['/*!50000 SELECT 1 -- ' . str_repeat('x', 70000) . "\n */;\n", 'a comment inside a versioned comment', 1];
@@ -180,6 +180,14 @@ final class DrillStatementScannerTest extends TestCase
         yield 'versioned comment over // in a DELIMITER block' => ["DELIMITER //\n/*!50003 SELECT 1// SELECT 2 */;//\nDELIMITER ;\n", 'a versioned comment that is not closed', 2];
         yield 'versioned comment open at a DELIMITER line' => ["/*!50003 SELECT 1\nDELIMITER ;;\n*/;\n", 'a versioned comment that is not closed', 2];
         yield 'versioned comment open at the end' => ["/*!50003 SELECT 1\n", 'a versioned comment that is not closed', 1];
+        // ZJJ-22: a /* inside a literal of versioned content opens a nested comment for a server that skips it.
+        yield 'PoC v50: /* in a literal of a skipped versioned comment' => ["/*!99999 SELECT '/*' */ SELECT ' */ SET @s=0x53; PREPARE st FROM @s; EXECUTE st; -- '\nSELECT 1;\n", 'a literal holding /* or */ inside a versioned comment', 1];
+        yield 'PoC v51: double-quoted variant' => ["/*!99999 SELECT \"/*\" */ SELECT \" */ SET @s=0x53; PREPARE st FROM @s; EXECUTE st; -- \"\nSELECT 1;\n", 'a literal holding /* or */ inside a versioned comment', 1];
+        yield 'PoC v52: backticked variant' => ["/*!99999 SELECT `/*` */ SELECT ` */ SET @s=0x53; PREPARE st FROM @s; EXECUTE st; -- `\nSELECT 1;\n", 'a literal holding /* or */ inside a versioned comment', 1];
+        yield 'PoC v53: MariaDB variant' => ["/*M!999999 SELECT '/*' */ SELECT ' */ SET @s=0x31; PREPARE st FROM @s; EXECUTE st; -- '\nSELECT 1;\n", 'a literal holding /* or */ inside a versioned comment', 1];
+        yield 'bare /* in a versioned comment' => ["/*!99999 SELECT 1 /* */ SELECT 2;\n", 'a comment inside a versioned comment', 1];
+        yield 'd07: -- then a vertical tab' => ["SELECT 1; --\x0b CREATE TABLE d07_0b (id int);\nSELECT 2;\n", 'a -- comment the client reads as code', 1];
+        yield 'd07: -- then a form feed' => ["SELECT 1; --\x0c CREATE TABLE d07_0c (id int);\nSELECT 2;\n", 'a -- comment the client reads as code', 1];
         // ZJJ-21 self-audit: other places where the mysql client and the server could read a literal's end apart.
         yield 'optimizer hint' => ["SELECT /*+ ' */ 1; SELECT 'x; PREPARE st FROM @s; -- ';\n", 'an optimizer hint comment', 1];
         yield 'unterminated optimizer hint' => ['SELECT /*+ ' . str_repeat('x', 70000) . " */ 1;\n", 'an optimizer hint comment', 1];
@@ -246,6 +254,13 @@ final class DrillStatementScannerTest extends TestCase
         yield 'words in identifiers' => ["CREATE TABLE `global` (`execute` int, `purge` int, `binlog` int, `persist` int);\n"];
         yield 'similar words' => ["CREATE TABLE `t` (`id` int) STATS_PERSISTENT=0;\nSET @MYSQLDUMP_TEMP_LOG_BIN_X = 1;\nSELECT executed, globally FROM t;\n"];
         yield 'dump sql_mode forms' => ["/*!40101 SET @OLD_SQL_MODE=@@SQL_MODE, SQL_MODE='NO_AUTO_VALUE_ON_ZERO' */;\n/*!50003 SET @saved_sql_mode       = @@sql_mode */ ;\n/*!50003 SET sql_mode              = 'ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES' */ ;\n/*!50003 SET sql_mode              = @saved_sql_mode */ ;\n/*!40101 SET SQL_MODE=@OLD_SQL_MODE */;\nCREATE TABLE `t` (`sql_mode` varchar(8));\n"];
+        // ZJJ-22 controls: read alike by the server, the client and the scan.
+        yield 'd03: /* inside a plain comment' => ["/* /* */ SELECT ' */ CREATE TABLE d03 (id int); -- ';\nSELECT 1;\n"];
+        yield 'd05: backslash before a line end' => ["SELECT 'a\\\nb';\n"];
+        yield 'd05b: escaped quote' => ["SELECT 'a\\' b';\n"];
+        yield 'd06: doubled quotes' => ["SELECT 'a''b', \"c\"\"d\", `e``f`;\n"];
+        yield 'd07: -- then a tab or a CR' => ["SELECT 1; --\t x\nSELECT 2; --\r x\nSELECT 3;\n"];
+        yield 's40: ;; inside a literal of a DELIMITER block' => ["DELIMITER ;;\nSELECT ';;' ;;\nCREATE TABLE d_semi (id int) ;;\nDELIMITER ;\n"];
         yield 'safe delimiters' => ["DELIMITER ;;\nSELECT 1;;\nDELIMITER //\nSELECT 1//\n  delimiter ;\n"];
         yield 'versioned comments as dumps write them (ZJJ-21)' => ["/*!50003 CREATE*/ /*!50017 */ /*!50003 TRIGGER `t` BEFORE INSERT ON `x` FOR EACH ROW SET NEW.a = 'a;b', NEW.b = \"c\" */;\nDELIMITER ;;\n/*!50003 CREATE*/ /*!50003 TRIGGER `t2` BEFORE INSERT ON `x` FOR EACH ROW BEGIN\nSET NEW.a = 1; SET NEW.`b``c` = 2;\nEND */;;\nDELIMITER ;\n/*!50001 VIEW `v` AS select 'x' AS `a`, \"y\" AS `b` */;\n/*M!100616 SET @OLD_NOTE_VERBOSITY=@@NOTE_VERBOSITY, NOTE_VERBOSITY=0 */;\nSELECT 1 /* plain ' \" ` */, '*/', `a*/b` -- \x7f is fine in a comment\n;\nSELECT 2 -- \tx\n, 3 --\r\n;\nSELECT 'a\\\\', 'b\\'', 'c''d', \"e\"\"f\", `g``h`, a\$b, \$1, @x\$;\n"];
         yield 'MariaDB sandbox line' => ["/*M!999999\\- enable the sandbox mode */ \nSELECT 1;\n"];

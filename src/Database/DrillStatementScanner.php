@@ -118,8 +118,11 @@ final class DrillStatementScanner
      */
     private const WALK = '/' . self::VERSIONED . '|\*\/|' . self::SQ . '|' . self::DQ . '|' . self::BQ . '|' . self::BLOCK_COMMENT . '|' . self::LINE_COMMENT . '|;;?|\/\//';
 
-    /** `--` then a control character the server reads as a comment and the mysql client as code (ZJJ-21). */
-    private const SPLIT_DASHES = '/^--[\x00-\x08\x0e-\x1f\x7f]/';
+    /**
+     * `--` then a control character other than a tab, a line end or a CR: the server reads a comment, the mysql client
+     * code (ZJJ-21); a vertical tab or form feed too, fail safe (ZJJ-22, dumps never write one).
+     */
+    private const SPLIT_DASHES = '/^--[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/';
 
     /** A dollar-quoted string opening (`$$`, `$tag$`): MySQL 9 reads it in stored program bodies (ZJJ-21). */
     private const DOLLAR_QUOTE = '/(?<![\w$])\$[A-Za-z0-9_]*\$/';
@@ -494,7 +497,7 @@ final class DrillStatementScanner
 
     /**
      * A literal or quoted name (or the part of one in a piece): a quoted name may not hold a backslash, and inside a
-     * versioned comment nothing may hold `*\/`.
+     * versioned comment nothing may hold `/*` or `*\/` (ZJJ-22).
      *
      * @param array{mode: string, carry: string, k: string, v: string, g: string, s: string, n: string, c: string, d: string, b: string} $state
      */
@@ -504,8 +507,9 @@ final class DrillStatementScanner
         if ($quote === '`' && str_contains($text, '\\')) {
             return 'a backslash in a quoted name';
         }
-        if ($state['c'] !== '' && in_array($quote, ["'", '"', '`'], true) && str_contains($text, '*/')) {
-            return 'a literal holding */ inside a versioned comment';
+        if ($state['c'] !== '' && in_array($quote, ["'", '"', '`'], true) && (str_contains($text, '*/') || str_contains($text, '/*'))) {
+            // ZJJ-22: a server that skips the content ends it at the first `*/` and nests at a `/*`, quotes or not.
+            return 'a literal holding /* or */ inside a versioned comment';
         }
 
         return null;
