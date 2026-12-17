@@ -92,6 +92,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **Tests:** the "killed holder frees the lock" race on `PdoStore` (MySQL, MariaDB, PostgreSQL) no longer sleeps a
+  fixed 2.5 s: it waits on the database clock until the killed holder's row expires, and asserts the row expires
+  within its TTL + 1 s. symfony/lock 7.4.26+ rounds the stored expiry up to the next whole second, so a 2 s TTL
+  expires 2–3 s after the acquire and the fixed sleep failed about half the time. Test-only; no runtime change.
+
 ## [1.43.0] - 2026-12-14
 
 ### Added

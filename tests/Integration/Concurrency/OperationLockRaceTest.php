@@ -30,11 +30,14 @@ use function file_get_contents;
 use function file_put_contents;
 use function getenv;
 use function glob;
+use function hash;
 use function is_file;
 use function is_string;
 use function json_decode;
 use function json_encode;
+use function max;
 use function microtime;
+use function min;
 use function str_starts_with;
 use function sys_get_temp_dir;
 use function touch;
@@ -213,8 +216,8 @@ final class OperationLockRaceTest extends TestCase
         $process->signal(9);
         $process->wait();
         if (str_starts_with($store, 'pdo:')) {
-            // A database store row outlives the process: it is free once its TTL passed.
-            usleep(2_500_000);
+            // A database store row outlives the process: it is free once its TTL passed on the DATABASE clock.
+            $this->waitForDatabaseExpiry($store, 2.0);
         }
 
         $this->lock($store, 2.0)->acquire()->release();
@@ -342,6 +345,38 @@ final class OperationLockRaceTest extends TestCase
         $pdo->exec(str_starts_with((string) ($job['pdo_dsn'] ?? ''), 'pgsql:') ? "SET lock_timeout = '5s'" : 'SET SESSION innodb_lock_wait_timeout = 5');
 
         return $pdo;
+    }
+
+    /**
+     * Waits until the killed holder's row is expired by the database's own clock (the one PdoStore compares with),
+     * never longer than the TTL allows. symfony/lock 7.4.26+ rounds the stored expiry UP to the next whole second
+     * (integer column), so a row saved with a TTL of 2 s expires anywhere in (2 s, 3 s] after the acquire: a fixed PHP
+     * sleep of 2.5 s lost that race about half the time.
+     *
+     * Asserts the row exists and its remaining lifetime is within TTL + 1 s (a wrong, longer TTL would fail here
+     * instead of hiding behind a generous wait).
+     */
+    private function waitForDatabaseExpiry(string $store, float $ttl): void
+    {
+        $job = $this->pdoJob($store);
+        $pdo = self::pdo($job);
+        $now = match ($pdo->getAttribute(PDO::ATTR_DRIVER_NAME)) {
+            'pgsql' => 'CAST(EXTRACT(epoch FROM statement_timestamp()) AS DOUBLE PRECISION)',
+            default => 'UNIX_TIMESTAMP() + MICROSECOND(NOW(6)) / 1e6',
+        };
+        $stmt = $pdo->prepare('SELECT key_expiration - (' . $now . ') FROM ' . self::PDO_TABLE . ' WHERE key_id = :id');
+        $stmt->execute(['id' => hash('sha256', $this->key)]);
+        $remaining = $stmt->fetchColumn();
+        self::assertNotFalse($remaining, 'The killed holder left no lock row.');
+        self::assertLessThanOrEqual($ttl + 1.0, (float) $remaining, 'The lock row outlives its TTL (rounded up to the next second).');
+
+        $deadline = microtime(true) + $ttl + 5.0;
+        while ((float) $remaining > 0.0) {
+            self::assertLessThan($deadline, microtime(true), 'The killed holder\'s lock row never expired on the database clock.');
+            usleep(min(200_000, max(10_000, (int) ((float) $remaining * 1_000_000))));
+            $stmt->execute(['id' => hash('sha256', $this->key)]);
+            $remaining = $stmt->fetchColumn();
+        }
     }
 
     private function assertLockFree(string $store): void
