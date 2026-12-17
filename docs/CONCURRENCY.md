@@ -134,7 +134,8 @@ is ephemeral (the markers are lost on redeploy), a database outage then looks li
   failure (the binary, or a SIGKILL that `posix_kill()` refuses) goes to the **PHP error log**: the bundle's process
   runners have no logger.
 - **Crash**: `flock()` and a `FlockStore` are freed by the kernel when the process dies. A Redis / database key
-  expires at its TTL; until then new operations get 409. A restore whose process died leaves "running" progress that
+  expires at its TTL (symfony/lock 7.4.26+ `PdoStore` / `DoctrineDbalStore` round it up to the next whole second
+  of the database clock); until then new operations get 409. A restore whose process died leaves "running" progress that
   stops counting after `restore.stale_after_seconds`.
 
 ## Scheduled and manual runs
