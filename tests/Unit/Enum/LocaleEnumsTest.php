@@ -23,7 +23,7 @@ final class LocaleEnumsTest extends TestCase
 
     public function testUnlocalizedLocaleModeValues(): void
     {
-        self::assertSame('serve', UnlocalizedLocaleMode::Serve->value);
-        self::assertSame('redirect', UnlocalizedLocaleMode::Redirect->value);
+        self::assertSame(UnlocalizedLocaleMode::Serve, UnlocalizedLocaleMode::from('serve'));
+        self::assertSame(UnlocalizedLocaleMode::Redirect, UnlocalizedLocaleMode::from('redirect'));
     }
 }
