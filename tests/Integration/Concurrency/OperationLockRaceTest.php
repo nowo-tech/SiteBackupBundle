@@ -38,10 +38,13 @@ use function json_encode;
 use function max;
 use function microtime;
 use function min;
+use function str_contains;
 use function str_starts_with;
 use function sys_get_temp_dir;
 use function touch;
+use function trim;
 use function uniqid;
+use function unlink;
 use function usleep;
 
 use const JSON_THROW_ON_ERROR;
@@ -63,6 +66,9 @@ final class OperationLockRaceTest extends TestCase
     private const CHILD_TIMEOUT = 60.0;
 
     public const PDO_TABLE = 'sbb_race_lock_keys';
+
+    /** 1.44+: the DB matrix (SQLite file, MySQL 8.4 / 9.7, MariaDB 11.4, PostgreSQL 16): "dsn|user|password". */
+    private const PDO_STORES = ['sqlite' => 'SBB_RACE_SQLITE', 'mysql' => 'SBB_RACE_MYSQL', 'mysql 9.7' => 'SBB_RACE_MYSQL97', 'mariadb' => 'SBB_RACE_MARIADB', 'pgsql' => 'SBB_RACE_PGSQL'];
 
     private string $key;
 
@@ -92,7 +98,7 @@ final class OperationLockRaceTest extends TestCase
     {
         yield 'flock fallback' => ['flock'];
         yield 'symfony FlockStore' => ['flock_store'];
-        foreach (['mysql' => 'SBB_RACE_MYSQL', 'mariadb' => 'SBB_RACE_MARIADB', 'pgsql' => 'SBB_RACE_PGSQL'] as $name => $env) {
+        foreach (self::PDO_STORES as $name => $env) {
             yield 'symfony PdoStore ' . $name => ['pdo:' . $env];
         }
     }
@@ -102,7 +108,7 @@ final class OperationLockRaceTest extends TestCase
      */
     public static function expiringStores(): iterable
     {
-        foreach (['mysql' => 'SBB_RACE_MYSQL', 'mariadb' => 'SBB_RACE_MARIADB', 'pgsql' => 'SBB_RACE_PGSQL'] as $name => $env) {
+        foreach (self::PDO_STORES as $name => $env) {
             yield 'symfony PdoStore ' . $name => ['pdo:' . $env];
         }
     }
@@ -239,6 +245,91 @@ final class OperationLockRaceTest extends TestCase
     }
 
     /**
+     * 1.44+ (LH-PURGE-HOOKS): two retention runs at once under an instance hold delete nothing; the loser never ran.
+     */
+    #[DataProvider('stores')]
+    public function testTwoRetentionRunsUnderAHoldDeleteNothing(string $store): void
+    {
+        $seeded = [$this->seedBackup(), $this->seedBackup()];
+        touch($this->root . '/hold');
+        $results = $this->race($store, [['op' => 'create', 'retention' => true], ['op' => 'create', 'retention' => true, 'delay' => 0.5]]);
+
+        self::assertSame(['locked' => 1, 'won' => 1], $this->outcomes($results), $this->describe($results));
+        self::assertCount(3, $this->archives(), 'both seeded backups and the new one are kept');
+        foreach ($seeded as $id) {
+            self::assertNotSame([], array_filter($this->archives(), static fn (string $f): bool => str_contains($f, $id)), $id . ' was deleted under a hold');
+        }
+        self::assertSame([], $this->history('delete'));
+        self::assertCount(1, $this->asks(), 'asked once, by the run that held the lock');
+        $this->assertLockFree($store);
+    }
+
+    /**
+     * 1.44+: the hold is placed while a backup runs (before its retention). The retention asks inside the same
+     * operation lock, after the backup, so it sees the hold: nothing is deleted. A cached or early answer would delete.
+     */
+    #[DataProvider('stores')]
+    public function testAHoldPlacedDuringARunIsSeenByItsRetention(string $store): void
+    {
+        $this->seedBackup();
+        $this->seedBackup();
+        $results = $this->race($store, [['op' => 'create', 'retention' => true], ['op' => 'set_hold', 'delay' => 0.5]]);
+
+        self::assertSame(['won' => 2], $this->outcomes($results), $this->describe($results));
+        self::assertLessThan($results[0]['end'], $results[1]['end'], 'the hold was placed before the backup finished');
+        self::assertCount(3, $this->archives(), 'the retention saw the hold placed mid-run');
+        $asks = $this->asks();
+        self::assertCount(1, $asks);
+        self::assertSame('held', $asks[0][1]);
+        self::assertGreaterThan($results[1]['end'], $asks[0][0], 'asked after the hold, inside the run');
+
+        // Lifted: the next run asks again and prunes as before.
+        unlink($this->root . '/hold');
+        $after = $this->race($store, [['op' => 'create', 'retention' => true]]);
+        self::assertSame('won', $after[0]['outcome']);
+        self::assertCount(1, $this->archives());
+    }
+
+    /**
+     * 1.44+: a manual delete racing a retention run under a hold: the delete waits for nothing and deletes nothing
+     * (refused, or locked out while the backup runs); every seeded backup stays.
+     */
+    #[DataProvider('stores')]
+    public function testDeletesRacingARetentionRunUnderAHoldDeleteNothing(string $store): void
+    {
+        $seeded = [$this->seedBackup(), $this->seedBackup()];
+        touch($this->root . '/hold');
+        $results = $this->race($store, [
+            ['op' => 'create', 'retention' => true],
+            ['op' => 'delete', 'backup_id' => $seeded[0], 'delay' => 0.5],
+            ['op' => 'delete', 'backup_id' => $seeded[1], 'delay' => 3.0],
+        ]);
+
+        self::assertSame('won', $results[0]['outcome'], $this->describe($results));
+        self::assertSame('locked', $results[1]['outcome'], $this->describe($results));
+        self::assertSame('refused', $results[2]['outcome'], $this->describe($results));
+        self::assertCount(3, $this->archives());
+        self::assertSame([], $this->history('delete'));
+        $this->assertLockFree($store);
+    }
+
+    /**
+     * @return list<array{float, string}> time and answer of every hook call
+     */
+    private function asks(): array
+    {
+        $asks = [];
+        foreach (explode("\n", trim((string) @file_get_contents($this->root . '/asks.log'))) as $line) {
+            if ($line !== '') {
+                $parts  = explode(' ', $line);
+                $asks[] = [(float) $parts[1], $parts[2]];
+            }
+        }
+
+        return $asks;
+    }
+
+    /**
      * @param list<array<string, mixed>> $jobs
      *
      * @return list<array{outcome: string, start: float, end: float, id: ?string, error: ?string}>
@@ -293,6 +384,8 @@ final class OperationLockRaceTest extends TestCase
             'delay'        => 0.0,
             'setup_dir'    => $this->root . '/setup',
             'setup_log'    => $this->root . '/setup/steps.log',
+            'hold_file'    => $this->root . '/hold',
+            'asks_log'     => $this->root . '/asks.log',
         ] + $this->pdoJob($store) + [];
         $job  = $overrides + $job;
         $file = $this->root . '/job-' . $index . '.json';
@@ -342,7 +435,12 @@ final class OperationLockRaceTest extends TestCase
     {
         $pdo = new PDO((string) ($job['pdo_dsn'] ?? ''), $job['pdo_user'] ?? null, $job['pdo_password'] ?? null, [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION]);
         // A hang fails fast instead of holding the machine.
-        $pdo->exec(str_starts_with((string) ($job['pdo_dsn'] ?? ''), 'pgsql:') ? "SET lock_timeout = '5s'" : 'SET SESSION innodb_lock_wait_timeout = 5');
+        $dsn = (string) ($job['pdo_dsn'] ?? '');
+        $pdo->exec(match (true) {
+            str_starts_with($dsn, 'pgsql:')  => "SET lock_timeout = '5s'",
+            str_starts_with($dsn, 'sqlite:') => 'PRAGMA busy_timeout = 5000',
+            default                          => 'SET SESSION innodb_lock_wait_timeout = 5',
+        });
 
         return $pdo;
     }
@@ -361,8 +459,9 @@ final class OperationLockRaceTest extends TestCase
         $job = $this->pdoJob($store);
         $pdo = self::pdo($job);
         $now = match ($pdo->getAttribute(PDO::ATTR_DRIVER_NAME)) {
-            'pgsql' => 'CAST(EXTRACT(epoch FROM statement_timestamp()) AS DOUBLE PRECISION)',
-            default => 'UNIX_TIMESTAMP() + MICROSECOND(NOW(6)) / 1e6',
+            'pgsql'  => 'CAST(EXTRACT(epoch FROM statement_timestamp()) AS DOUBLE PRECISION)',
+            'sqlite' => "(julianday('now') - 2440587.5) * 86400.0",
+            default  => 'UNIX_TIMESTAMP() + MICROSECOND(NOW(6)) / 1e6',
         };
         $stmt = $pdo->prepare('SELECT key_expiration - (' . $now . ') FROM ' . self::PDO_TABLE . ' WHERE key_id = :id');
         $stmt->execute(['id' => hash('sha256', $this->key)]);

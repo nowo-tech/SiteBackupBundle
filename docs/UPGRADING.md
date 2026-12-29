@@ -3,6 +3,7 @@
 ## Table of contents
 
 - [Unreleased](#unreleased)
+- [To 1.44.0](#to-1440)
 - [To 1.43.0](#to-1430)
 - [To 1.42.0](#to-1420)
 - [To 1.41.1](#to-1411)
@@ -146,6 +147,27 @@
   - [Breaking changes](#breaking-changes-1)
 
 ## Unreleased
+
+## To 1.44.0
+
+From **1.43.0**:
+
+```bash
+composer update nowo-tech/site-backup-bundle
+```
+
+No breaking change, no configuration change and no database change.
+
+- **Retention suspension (opt-in).** Alias `Nowo\SiteBackupBundle\Contract\RetentionSuspensionInterface` to your
+  service to suspend the local retention, the remote prune and manual deletes. See
+  [USAGE.md](USAGE.md#suspending-the-retention-144). Without an alias nothing changes. While it is suspended:
+  - `deleteBackup()` throws `BackupDeletionRefusedException`, and the panel answers 403;
+  - `PruneReport` has a new `kept` property (the constructor argument is optional).
+- **`DatabaseImportedEvent`.** Listen to it to invalidate process caches after `restoreChain()`, `db-import` or the
+  setup `sql_file` step. `DatabaseImportCommand`, `SqlFileStep` and `SetupStepFactory` take an optional event
+  dispatcher as their last constructor argument; the bundle wires it.
+- **Translations.** There is a new key, `panel.error.deletion_refused`, in every shipped locale (en, es, fr, it, pt,
+  de, nl).
 
 ## To 1.43.0
 

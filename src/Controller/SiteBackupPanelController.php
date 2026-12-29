@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Nowo\SiteBackupBundle\Controller;
 
 use Nowo\SiteBackupBundle\Exception\BackupAlreadyRunningException;
+use Nowo\SiteBackupBundle\Exception\BackupDeletionRefusedException;
 use Nowo\SiteBackupBundle\Exception\OperationLockUnavailableException;
 use Nowo\SiteBackupBundle\Exception\RestoreStillRunningException;
 use Nowo\SiteBackupBundle\Form\Panel\CreateBackupType;
@@ -102,6 +103,7 @@ final class SiteBackupPanelController
         $submittedForm   = null;
         $conflict        = null;
         $unavailable     = false;
+        $refused         = false;
 
         if ($request->isMethod('POST')) {
             $submittedAction = $request->request->getString('action');
@@ -133,6 +135,10 @@ final class SiteBackupPanelController
                         // 1.37+ (REQ-RUNTIME-003): the lock is taken before anything changes, so retrying is safe.
                         $conflict = $e;
                         $error    = $this->message('panel.error.operation_running', 'Another backup or restore is running. Nothing was changed; try again in a few minutes.');
+                    } catch (BackupDeletionRefusedException) {
+                        // 1.44+ (LH-PURGE-HOOKS): neutral on purpose, it never says why (403, nothing deleted).
+                        $refused = true;
+                        $error   = $this->message('panel.error.deletion_refused', 'This backup cannot be deleted right now. Nothing was changed.');
                     } catch (RestoreStillRunningException) {
                         $error = $this->message('panel.error.restore_still_running', 'A restore is still running; its status was not cleared.');
                     } catch (OperationLockUnavailableException) {
@@ -158,6 +164,9 @@ final class SiteBackupPanelController
         }
 
         $response = $this->renderIndex($this->messages($error, $success));
+        if ($refused) {
+            $response->setStatusCode(Response::HTTP_FORBIDDEN);
+        }
 
         return $this->answer($response, $conflict, $unavailable);
     }

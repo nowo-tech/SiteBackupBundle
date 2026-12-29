@@ -321,6 +321,14 @@ jobs:
         ports: ['127.0.0.1:3306:3306']
         options: >-
           --health-cmd="mysqladmin ping -h 127.0.0.1 -prace" --health-interval=5s --health-timeout=5s --health-retries=30
+      mysql97:
+        image: mysql:9.7
+        env:
+          MYSQL_ROOT_PASSWORD: race
+          MYSQL_DATABASE: race
+        ports: ['127.0.0.1:3308:3306']
+        options: >-
+          --health-cmd="mysqladmin ping -h 127.0.0.1 -prace" --health-interval=5s --health-timeout=5s --health-retries=30
       mariadb:
         image: mariadb:11.4
         env:
@@ -346,17 +354,19 @@ jobs:
         uses: shivammathur/setup-php@v2
         with:
           php-version: '8.4'
-          extensions: json, zip, pdo_mysql, pdo_pgsql
+          extensions: json, zip, pdo_mysql, pdo_pgsql, pdo_sqlite
           coverage: none
           tools: composer:v2
 
       - name: Install dependencies
         run: composer install --no-interaction --prefer-dist --no-progress
 
-      - name: Races on the flock fallback, FlockStore and PdoStore (MySQL 8.4, MariaDB 11.4, PostgreSQL 16)
+      - name: Races on the flock fallback, FlockStore and PdoStore (SQLite, MySQL 8.4 / 9.7, MariaDB 11.4, PostgreSQL 16)
         timeout-minutes: 10
         env:
+          SBB_RACE_SQLITE: 'sqlite:${{ runner.temp }}/sbb-race.sqlite||'
           SBB_RACE_MYSQL: 'mysql:host=127.0.0.1;port=3306;dbname=race|root|race'
+          SBB_RACE_MYSQL97: 'mysql:host=127.0.0.1;port=3308;dbname=race|root|race'
           SBB_RACE_MARIADB: 'mysql:host=127.0.0.1;port=3307;dbname=race|root|race'
           SBB_RACE_PGSQL: 'pgsql:host=127.0.0.1;port=5432;dbname=race|postgres|race'
         run: vendor/bin/phpunit --no-coverage --display-skipped --fail-on-skipped tests/Integration/Concurrency

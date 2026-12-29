@@ -9,6 +9,7 @@ use Nowo\SiteBackupBundle\Backup\BackupArchiver;
 use Nowo\SiteBackupBundle\Backup\SecretPathPolicy;
 use Nowo\SiteBackupBundle\Database\BuiltinMysqlDumper;
 use Nowo\SiteBackupBundle\Database\DumpImporter;
+use Nowo\SiteBackupBundle\Event\DatabaseImportedEvent;
 use Nowo\SiteBackupBundle\Exception\BinlogGapException;
 use Nowo\SiteBackupBundle\Exception\ChainBrokenException;
 use Nowo\SiteBackupBundle\Exception\ChainRestoreException;
@@ -33,6 +34,7 @@ use Nowo\SiteBackupBundle\Restore\RestoreOrchestrator;
 use Nowo\SiteBackupBundle\Restore\RestorePathGuard;
 use Nowo\SiteBackupBundle\Retention\RetentionPolicy;
 use Nowo\SiteBackupBundle\Service\SiteBackupManager;
+use Nowo\SiteBackupBundle\Tests\Unit\CapturingEventDispatcher;
 use Nowo\SiteBackupBundle\Tests\Unit\Engine\EngineFixtures;
 use Nowo\SiteBackupBundle\Tests\Unit\Engine\MemoryHistoryStorage;
 use Nowo\SiteBackupBundle\Tests\Unit\Engine\MemoryRestoreProgressStorage;
@@ -96,7 +98,8 @@ final class ChainBackupFlowTest extends TestCase
 
     public function testFileChainDeltasAndPointInTimeRestore(): void
     {
-        $manager = $this->manager();
+        $events  = new CapturingEventDispatcher();
+        $manager = $this->manager(dispatcher: $events);
         $full    = $manager->createBackup(new BackupOptions(includeDatabase: false, recordFileManifest: true));
         $meta    = $full->getMeta();
 
@@ -142,6 +145,13 @@ final class ChainBackupFlowTest extends TestCase
         unlink($this->project . '/public/new.txt');
         $report = $manager->restoreChain($i2->getId(), null, 'ops');
         self::assertTrue($report->complete);
+        // 1.44+: the restored database is announced once (process caches invalidate without a CLI step).
+        $imported = $events->of(DatabaseImportedEvent::class);
+        self::assertCount(1, $imported);
+        self::assertSame(DatabaseImportedEvent::SOURCE_RESTORE_CHAIN, $imported[0]->getSource());
+        self::assertSame($i2->getId(), $imported[0]->getReference());
+        self::assertFalse($imported[0]->isPartial());
+        self::assertSame('ops', $imported[0]->getActor());
         self::assertSame("a: 2\n", $this->read('config/app.yaml'));
         self::assertSame('newer', $this->read('public/new.txt'));
         self::assertFileDoesNotExist($this->project . '/config/old.yaml');
@@ -331,10 +341,16 @@ final class ChainBackupFlowTest extends TestCase
             new DumpImporter($url, $tools . '/fake-mysql-broken'),
             new BinlogReplayer($url, new MysqlBinlogTool($binlog), $tools . '/fake-mysql-broken', 30, $this->root . '/work'),
         );
+        $brokenEvents = new CapturingEventDispatcher();
         try {
-            $this->manager($archiver, $broken)->restoreChain($i2->getId());
+            $this->manager($archiver, $broken, dispatcher: $brokenEvents)->restoreChain($i2->getId());
             self::fail('a failed replay was reported as success');
         } catch (ChainRestoreException $e) {
+            // 1.44+: the dump was applied before the replay failed: the database changed, partially.
+            $partial = $brokenEvents->of(DatabaseImportedEvent::class);
+            self::assertCount(1, $partial);
+            self::assertTrue($partial[0]->isPartial());
+            self::assertNull($partial[0]->getActor());
             $status = array_map(static fn (ChainRestoreStep $s): string => $s->part . ':' . $s->status, $e->getReport()->steps);
             self::assertSame(['database_dump:applied', 'binlog:failed', 'files:not_applied', 'deletions:not_applied'], $status);
             self::assertStringNotContainsString('secret-row', $e->getMessage());
@@ -342,13 +358,15 @@ final class ChainBackupFlowTest extends TestCase
         }
 
         // Another configured database: refused before anything is applied.
-        $elsewhere = new ChainRestorer($archiver, RestorePathGuard::fromArchiver($this->project, [], $archiver), $this->project, new DumpImporter($url, $client), new BinlogReplayer('mysql://bk@127.0.0.1/other', new MysqlBinlogTool($binlog), $client));
+        $elsewhere     = new ChainRestorer($archiver, RestorePathGuard::fromArchiver($this->project, [], $archiver), $this->project, new DumpImporter($url, $client), new BinlogReplayer('mysql://bk@127.0.0.1/other', new MysqlBinlogTool($binlog), $client));
+        $refusedEvents = new CapturingEventDispatcher();
         try {
-            $this->manager($archiver, $elsewhere)->restoreChain($i2->getId());
+            $this->manager($archiver, $elsewhere, dispatcher: $refusedEvents)->restoreChain($i2->getId());
             self::fail('a replay into another database was accepted');
         } catch (ChainBrokenException $e) {
             self::assertStringContainsString('configured database differs', $e->getMessage());
         }
+        self::assertSame([], $refusedEvents->of(DatabaseImportedEvent::class), 'nothing was applied: no import event');
         // A decode failure is still "nothing changed".
         file_put_contents($tools . '/decode-error', '1');
         file_put_contents($tools . '/order', '');
@@ -536,7 +554,7 @@ final class ChainBackupFlowTest extends TestCase
             SH);
     }
 
-    private function manager(?BackupArchiver $archiver = null, ?ChainRestorer $restorer = null, ?RetentionPolicy $retention = null): SiteBackupManager
+    private function manager(?BackupArchiver $archiver = null, ?ChainRestorer $restorer = null, ?RetentionPolicy $retention = null, ?CapturingEventDispatcher $dispatcher = null): SiteBackupManager
     {
         $archiver ??= new BackupArchiver($this->project, $this->storage, ['config', 'public'], [], null, 60, clock: $this->clock, workDir: $this->root . '/work');
         $restorer ??= new ChainRestorer($archiver, RestorePathGuard::fromArchiver($this->project, [], $archiver), $this->project);
@@ -545,6 +563,7 @@ final class ChainBackupFlowTest extends TestCase
             archiver: $archiver,
             restoreOrchestrator: new RestoreOrchestrator($this->project, $archiver, new MemoryRestoreProgressStorage(), []),
             historyStorage: $this->history,
+            eventDispatcher: $dispatcher,
             clock: $this->clock,
             logger: new RecordingLogger(),
             localRetention: $retention,

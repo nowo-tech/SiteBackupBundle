@@ -84,6 +84,7 @@ panel:
     operation_running: 'Une autre sauvegarde ou restauration est en cours. Rien n''a été modifié ; réessayez dans quelques minutes.'
     restore_still_running: 'Une restauration est toujours en cours ; son état n''a pas été effacé.'
     lock_unavailable: 'Le verrou des opérations est indisponible. Rien n''a été modifié ; réessayez plus tard.'
+    deletion_refused: 'Cette sauvegarde ne peut pas être supprimée pour le moment. Rien n''a été modifié.'
     backup_not_found: 'Sauvegarde introuvable.'
   create:
     intro: 'Archive les chemins configurés et le dump de la base de données dans un .tar.gz avec sommes de contrôle.'

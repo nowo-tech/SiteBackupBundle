@@ -11,6 +11,7 @@ use Nowo\SiteBackupBundle\Command\BinlogCheckCommand;
 use Nowo\SiteBackupBundle\Command\DatabaseDumpCommand;
 use Nowo\SiteBackupBundle\Command\DatabaseImportCommand;
 use Nowo\SiteBackupBundle\Command\SetupTokenCommand;
+use Nowo\SiteBackupBundle\Contract\RetentionSuspensionInterface;
 use Nowo\SiteBackupBundle\Controller\SetupUnlocalizedLocaleRedirectController;
 use Nowo\SiteBackupBundle\Controller\SetupWizardController;
 use Nowo\SiteBackupBundle\Controller\SiteBackupPanelController;
@@ -62,6 +63,7 @@ use Nowo\SiteBackupBundle\Remote\RemoteBackupPublisher;
 use Nowo\SiteBackupBundle\Restore\ChainRestorer;
 use Nowo\SiteBackupBundle\Restore\RestoreOrchestrator;
 use Nowo\SiteBackupBundle\Restore\RestorePathGuard;
+use Nowo\SiteBackupBundle\Retention\NeverSuspendedRetention;
 use Nowo\SiteBackupBundle\Retention\RetentionPolicy;
 use Nowo\SiteBackupBundle\Routing\PanelRouteLoader;
 use Nowo\SiteBackupBundle\Routing\SetupLocales;
@@ -623,7 +625,8 @@ final class SiteBackupExtension extends Extension implements PrependExtensionInt
             $container->getDefinition(DatabaseImportCommand::class)
                 ->setArgument('$importer', new Reference(DumpImporter::class))
                 // PP-D3-L1: an import writes the database (and its binary log): it closes the chains like a restore.
-                ->setArgument('$restoreMarkerPath', rtrim((string) $config['backup']['storage_dir'], '/') . '/' . RestoreMarker::FILENAME);
+                ->setArgument('$restoreMarkerPath', rtrim((string) $config['backup']['storage_dir'], '/') . '/' . RestoreMarker::FILENAME)
+                ->setArgument('$eventDispatcher', new Reference('event_dispatcher', ContainerBuilder::IGNORE_ON_INVALID_REFERENCE));
         }
     }
 
@@ -751,7 +754,11 @@ final class SiteBackupExtension extends Extension implements PrependExtensionInt
             ->setArgument('$eventDispatcher', new Reference('event_dispatcher', ContainerBuilder::IGNORE_ON_INVALID_REFERENCE))
             ->setArgument('$signer', new Reference(BackupSigner::class))
             ->setArgument('$logger', new Reference('logger', ContainerBuilder::IGNORE_ON_INVALID_REFERENCE))
+            ->setArgument('$retentionSuspension', new Reference(RetentionSuspensionInterface::class))
             ->addTag('monolog.logger', ['channel' => 'site_backup']);
+        // 1.44+ (LH-PURGE-HOOKS): never suspended by default; the host aliases the interface to its own service.
+        $container->register(NeverSuspendedRetention::class, NeverSuspendedRetention::class);
+        $container->setAlias(RetentionSuspensionInterface::class, NeverSuspendedRetention::class)->setPublic(false);
 
         $this->configureIncremental($container, $config);
 
@@ -1299,7 +1306,8 @@ final class SiteBackupExtension extends Extension implements PrependExtensionInt
             ->setArgument('$defaultCompressionLevel', (int) $backup['compression_level'])
             ->setArgument('$chainRestorer', new Reference(ChainRestorer::class))
             ->setArgument('$defaultRecordTableStats', (bool) $backup['drill']['record_table_stats'])
-            ->setArgument('$settings', $this->settingsReference());
+            ->setArgument('$settings', $this->settingsReference())
+            ->setArgument('$retentionSuspension', new Reference(RetentionSuspensionInterface::class));
         $container->setAlias(IncrementalBackupManagerInterface::class, SiteBackupManager::class)->setPublic(false);
     }
 
@@ -1605,7 +1613,8 @@ final class SiteBackupExtension extends Extension implements PrependExtensionInt
             ->setArgument('$checkerLocator', new Reference(SetupTabCheckerLocator::class))
             ->setArgument('$dumpImporter', new Reference(DumpImporter::class))
             ->setArgument('$operationLock', new Reference(BackupOperationLock::class))
-            ->setArgument('$restoreMarkerPath', rtrim((string) $config['backup']['storage_dir'], '/') . '/' . RestoreMarker::FILENAME);
+            ->setArgument('$restoreMarkerPath', rtrim((string) $config['backup']['storage_dir'], '/') . '/' . RestoreMarker::FILENAME)
+            ->setArgument('$eventDispatcher', new Reference('event_dispatcher', ContainerBuilder::IGNORE_ON_INVALID_REFERENCE));
 
         /** @var array<string, array{steps?: list<array<string, mixed>>, tabs?: list<array<string, mixed>>, advance_mode?: string|null}> $profiles */
         $profiles      = $setup['profiles'];

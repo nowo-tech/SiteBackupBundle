@@ -6,6 +6,7 @@ namespace Nowo\SiteBackupBundle\Tests\Unit\Controller;
 
 use DateTimeImmutable;
 use Nowo\SiteBackupBundle\Controller\SiteBackupPanelController;
+use Nowo\SiteBackupBundle\Exception\BackupDeletionRefusedException;
 use Nowo\SiteBackupBundle\Model\BackupArtifact;
 use Nowo\SiteBackupBundle\Model\BackupHistoryEntry;
 use Nowo\SiteBackupBundle\Model\RestoreProgress;
@@ -226,6 +227,32 @@ final class SiteBackupPanelControllerExtendedTest extends TestCase
 
         $controller->index($request);
         self::assertSame(['success' => ['Backup created: b1 (warnings: masking policies left out)']], $contexts[0]['messages']);
+    }
+
+    public function testARefusedDeleteShowsANeutralErrorWith403(): void
+    {
+        // 1.44+ (LH-PURGE-HOOKS): the host suspended the retention; the panel never says why.
+        $manager = $this->createMock(SiteBackupManagerInterface::class);
+        $manager->method('deleteBackup')->willThrowException(new BackupDeletionRefusedException());
+        $manager->method('listBackups')->willReturn([]);
+        $manager->method('getRestoreProgress')->willReturn(new RestoreProgress());
+        $csrf = $this->createMock(CsrfTokenManagerInterface::class);
+        $csrf->method('getToken')->willReturn(new CsrfToken('id', 'token'));
+        $csrf->method('isTokenValid')->willReturn(true);
+        /** @var list<array<string, mixed>> $contexts */
+        $contexts = [];
+        $twig     = $this->createMock(Environment::class);
+        $twig->method('render')->willReturnCallback(static function (string $template, array $context) use (&$contexts): string {
+            $contexts[] = $context;
+
+            return 'html';
+        });
+        $controller = new SiteBackupPanelController($manager, new PasswordSiteBackupAccessGate(null, false), $this->createFormFactory($csrf), $twig, ['panel_index' => 'index', 'panel_login' => 'login', 'panel_history' => 'history'], '/_site_backup', $csrf);
+        $request    = Request::create('/', 'POST', ['action' => 'delete', 'backup_id' => 'b1', '_csrf_token' => 'token']);
+        $request->setSession(new Session(new MockArraySessionStorage()));
+
+        self::assertSame(403, $controller->index($request)->getStatusCode());
+        self::assertSame(['error' => ['This backup cannot be deleted right now. Nothing was changed.']], $contexts[0]['messages']);
     }
 
     public function testRestoreFailureShowsOnlyTheRedactedMessage(): void

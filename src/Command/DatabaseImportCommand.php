@@ -6,10 +6,12 @@ namespace Nowo\SiteBackupBundle\Command;
 
 use DateTimeImmutable;
 use Nowo\SiteBackupBundle\Database\DumpImporter;
+use Nowo\SiteBackupBundle\Event\DatabaseImportedEvent;
 use Nowo\SiteBackupBundle\Exception\BackupAlreadyRunningException;
 use Nowo\SiteBackupBundle\Exception\DumpFailedException;
 use Nowo\SiteBackupBundle\Incremental\RestoreMarker;
 use Nowo\SiteBackupBundle\Log\SecretRedactor;
+use Psr\EventDispatcher\EventDispatcherInterface;
 use RuntimeException;
 use Symfony\Component\Console\Attribute\AsCommand;
 use Symfony\Component\Console\Command\Command;
@@ -31,9 +33,13 @@ final class DatabaseImportCommand extends Command
     /**
      * @param string|null $restoreMarkerPath 1.36.1+ (PP-D3-L1): where restores are recorded; the import closes every
      *                                       chain taken before it (null: not recorded)
+     * @param EventDispatcherInterface|null $eventDispatcher 1.44+: receives {@see DatabaseImportedEvent} once the import ran
      */
-    public function __construct(private readonly DumpImporter $importer, private readonly ?string $restoreMarkerPath = null)
-    {
+    public function __construct(
+        private readonly DumpImporter $importer,
+        private readonly ?string $restoreMarkerPath = null,
+        private readonly ?EventDispatcherInterface $eventDispatcher = null,
+    ) {
         parent::__construct();
     }
 
@@ -63,13 +69,21 @@ final class DatabaseImportCommand extends Command
             return Command::FAILURE;
         }
 
+        $reference = basename((string) $input->getArgument('file'));
         try {
             $this->importer->import((string) $input->getArgument('file'));
-        } catch (DumpFailedException|BackupAlreadyRunningException $e) {
+        } catch (BackupAlreadyRunningException $e) {
+            $io->error(SecretRedactor::redact($e->getMessage()));
+
+            return Command::FAILURE;
+        } catch (DumpFailedException $e) {
+            // 1.44+: a failed import may have written part of the dump already.
+            $this->eventDispatcher?->dispatch(new DatabaseImportedEvent(DatabaseImportedEvent::SOURCE_DB_IMPORT, $reference, true));
             $io->error(SecretRedactor::redact($e->getMessage()));
 
             return Command::FAILURE;
         }
+        $this->eventDispatcher?->dispatch(new DatabaseImportedEvent(DatabaseImportedEvent::SOURCE_DB_IMPORT, $reference));
 
         $io->success('SQL dump imported.');
 

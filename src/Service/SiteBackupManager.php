@@ -8,19 +8,23 @@ use Closure;
 use DateTimeImmutable;
 use Nowo\SiteBackupBundle\Backup\BackupArchiver;
 use Nowo\SiteBackupBundle\Backup\VerifyFileResult;
+use Nowo\SiteBackupBundle\Contract\RetentionSuspensionInterface;
 use Nowo\SiteBackupBundle\Enum\ArchiveFormat;
 use Nowo\SiteBackupBundle\Event\BackupCreatedEvent;
 use Nowo\SiteBackupBundle\Event\BackupDeletedEvent;
 use Nowo\SiteBackupBundle\Event\BackupFailedEvent;
 use Nowo\SiteBackupBundle\Event\BackupImportedEvent;
 use Nowo\SiteBackupBundle\Event\BackupStartedEvent;
+use Nowo\SiteBackupBundle\Event\DatabaseImportedEvent;
 use Nowo\SiteBackupBundle\Event\RestoreCompletedEvent;
 use Nowo\SiteBackupBundle\Event\RestoreFailedEvent;
 use Nowo\SiteBackupBundle\Event\RestoreStartedEvent;
 use Nowo\SiteBackupBundle\Exception\BackupAlreadyRunningException;
+use Nowo\SiteBackupBundle\Exception\BackupDeletionRefusedException;
 use Nowo\SiteBackupBundle\Exception\BinlogFilterException;
 use Nowo\SiteBackupBundle\Exception\BinlogGapException;
 use Nowo\SiteBackupBundle\Exception\ChainBrokenException;
+use Nowo\SiteBackupBundle\Exception\ChainRestoreException;
 use Nowo\SiteBackupBundle\Exception\CorruptArchiveException;
 use Nowo\SiteBackupBundle\Exception\InvalidBackupOptionsException;
 use Nowo\SiteBackupBundle\Exception\RestoreStillRunningException;
@@ -46,6 +50,7 @@ use Nowo\SiteBackupBundle\Restore\RestoreOrchestrator;
 use Nowo\SiteBackupBundle\Retention\RetentionItem;
 use Nowo\SiteBackupBundle\Retention\RetentionPlanner;
 use Nowo\SiteBackupBundle\Retention\RetentionPolicy;
+use Nowo\SiteBackupBundle\Retention\RetentionSuspension;
 use Nowo\SiteBackupBundle\Settings\SiteBackupConfigProviderInterface;
 use Nowo\SiteBackupBundle\Storage\BackupHistoryStorageInterface;
 use Psr\Clock\ClockInterface;
@@ -91,6 +96,7 @@ final class SiteBackupManager implements SiteBackupManagerInterface, Incremental
         private readonly ?ChainRestorer $chainRestorer = null,
         private readonly bool $defaultRecordTableStats = false,
         private readonly ?SiteBackupConfigProviderInterface $settings = null,
+        private readonly ?RetentionSuspensionInterface $retentionSuspension = null,
     ) {
     }
 
@@ -198,6 +204,10 @@ final class SiteBackupManager implements SiteBackupManagerInterface, Incremental
     /**
      * `backup.retention` for `storage_dir` (1.28+): after a successful local backup, delete what the policy drops.
      * A failed delete is logged and left for the next run.
+     *
+     * 1.44+ (LH-PURGE-HOOKS): when the plan deletes something, the host's {@see RetentionSuspensionInterface} is asked
+     * once, under the operation lock the backup holds; while suspended (or when the hook throws) nothing is deleted and
+     * one line logs how many backups were kept.
      */
     private function applyLocalRetention(BackupArtifact $created, ?string $actor): void
     {
@@ -211,7 +221,12 @@ final class SiteBackupManager implements SiteBackupManagerInterface, Incremental
             $items[] = RetentionItem::fromArtifact($artifact);
         }
 
-        $plan   = RetentionPlanner::plan($items, $policy, $created->getId(), $this->clock->now());
+        $plan = RetentionPlanner::plan($items, $policy, $created->getId(), $this->clock->now());
+        if ($plan !== [] && RetentionSuspension::isSuspended($this->retentionSuspension, $this->logger, 'retention')) {
+            $this->logger->info('SiteBackup: retention suspended.', $this->context('retention', $created->getId()) + ['kept' => count($plan)]);
+
+            return;
+        }
         $chains = false;
         foreach ($items as $item) {
             $chains = $chains || $item->chainId !== null;
@@ -241,12 +256,18 @@ final class SiteBackupManager implements SiteBackupManagerInterface, Incremental
 
     /**
      * @throws BackupAlreadyRunningException when another backup / restore holds the operation lock
+     * @throws BackupDeletionRefusedException 1.44+: the host suspended the retention (asked under the lock)
      */
     public function deleteBackup(string $id, ?string $actor = null): void
     {
         $lock = $this->operationLock?->acquire();
 
         try {
+            if (RetentionSuspension::isSuspended($this->retentionSuspension, $this->logger, 'delete')) {
+                $this->logger->warning('SiteBackup: backup deletion refused.', $this->context('delete', $id));
+
+                throw new BackupDeletionRefusedException();
+            }
             $this->doDelete($id, $actor);
         } finally {
             $lock?->release();
@@ -513,6 +534,10 @@ final class SiteBackupManager implements SiteBackupManagerInterface, Incremental
             try {
                 $report = $this->chainRestorer->restore($chain, $until, $password, $lock instanceof BackupOperationLockHandle ? static fn () => $lock->refresh() : null, $recreateDatabase);
             } catch (Throwable $e) {
+                // 1.44+: a restore that stopped half-way has written the database already.
+                if ($e instanceof ChainRestoreException) {
+                    $this->eventDispatcher?->dispatch(new DatabaseImportedEvent(DatabaseImportedEvent::SOURCE_RESTORE_CHAIN, $headId, true, $actor));
+                }
                 // @igor-ignore - Service coordinates I/O or request-scoped work; not unsafe worker singleton state.
                 $this->historyStorage->append(new BackupHistoryEntry(
                     action: 'restore_chain_failed',
@@ -534,6 +559,8 @@ final class SiteBackupManager implements SiteBackupManagerInterface, Incremental
                 backupId: $headId,
             ));
             $this->logger->info('SiteBackup: chain restore completed.', $this->context('restore_chain', $headId));
+            // 1.44+: process caches over the database (settings, consent) invalidate without a CLI step.
+            $this->eventDispatcher?->dispatch(new DatabaseImportedEvent(DatabaseImportedEvent::SOURCE_RESTORE_CHAIN, $headId, false, $actor));
 
             // Imported (plaintext) archives are removed once restored, head first.
             foreach ($report->complete ? array_reverse($chain->artifacts) : [] as $artifact) {

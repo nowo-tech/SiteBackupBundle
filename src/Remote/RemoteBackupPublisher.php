@@ -6,6 +6,7 @@ namespace Nowo\SiteBackupBundle\Remote;
 
 use DateTimeImmutable;
 use JsonException;
+use Nowo\SiteBackupBundle\Contract\RetentionSuspensionInterface;
 use Nowo\SiteBackupBundle\Event\RemoteBackupPrunedEvent;
 use Nowo\SiteBackupBundle\Event\RemoteBackupUploadedEvent;
 use Nowo\SiteBackupBundle\Exception\RemoteTargetException;
@@ -15,6 +16,7 @@ use Nowo\SiteBackupBundle\Model\BackupArtifact;
 use Nowo\SiteBackupBundle\Retention\RetentionItem;
 use Nowo\SiteBackupBundle\Retention\RetentionPlanner;
 use Nowo\SiteBackupBundle\Retention\RetentionPolicy;
+use Nowo\SiteBackupBundle\Retention\RetentionSuspension;
 use Nowo\SiteBackupBundle\Signing\BackupSigner;
 use Psr\Clock\ClockInterface;
 use Psr\EventDispatcher\EventDispatcherInterface;
@@ -83,6 +85,7 @@ final class RemoteBackupPublisher
         private readonly ClockInterface $clock = new NativeClock(),
         private readonly ?BackupSigner $signer = null,
         private readonly ?LoggerInterface $logger = null,
+        private readonly ?RetentionSuspensionInterface $retentionSuspension = null,
     ) {
     }
 
@@ -157,6 +160,10 @@ final class RemoteBackupPublisher
      * `nowo-backup-id` metadata when present, the archive's size, a creation date not in the future, and — when
      * $requireSignature (default `backup.signing.required`) — a valid signature over the archive's sha256.
      *
+     * 1.44+ (LH-PURGE-HOOKS): when the plan deletes something, the host's {@see RetentionSuspensionInterface} is asked
+     * once; while suspended (or when the hook throws) nothing is deleted and {@see PruneReport::$kept} counts the
+     * archives the plan would have deleted.
+     *
      * @param (callable(array<string, mixed>): bool)|null $filter only sidecars it accepts are considered (e.g. one plan)
      */
     public function prune(
@@ -213,7 +220,14 @@ final class RemoteBackupPublisher
         foreach ($catalogue as [$sidecar]) {
             $hasChains = $hasChains || is_array($sidecar['chain'] ?? null);
         }
-        foreach ($blind && $hasChains ? [] : RetentionPlanner::plan($items, $policy, $justCreatedId, $this->clock->now()) as $id) {
+        $plan = $blind && $hasChains ? [] : RetentionPlanner::plan($items, $policy, $justCreatedId, $this->clock->now());
+        $kept = 0;
+        if ($plan !== [] && RetentionSuspension::isSuspended($this->retentionSuspension, $this->logger, 'prune')) {
+            $kept = count($plan);
+            $plan = [];
+            $this->logger?->info('SiteBackup: retention suspended.', ['bundle' => 'site_backup', 'action' => 'prune', 'kept' => $kept]);
+        }
+        foreach ($plan as $id) {
             $key = $keysById[$id];
             try {
                 $target->delete($key);
@@ -224,7 +238,7 @@ final class RemoteBackupPublisher
             }
         }
 
-        $report = new PruneReport($deleted, $errors);
+        $report = new PruneReport($deleted, $errors, $kept);
         $this->eventDispatcher?->dispatch(new RemoteBackupPrunedEvent($prefix, $report));
 
         return $report;

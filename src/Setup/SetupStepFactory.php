@@ -23,6 +23,7 @@ use Nowo\SiteBackupBundle\Setup\Step\SchemaUpdateStep;
 use Nowo\SiteBackupBundle\Setup\Step\SqlFileStep;
 use Nowo\SiteBackupBundle\Setup\Step\TabStep;
 use Nowo\SiteBackupBundle\Setup\Storage\SetupMarkerManager;
+use Psr\EventDispatcher\EventDispatcherInterface;
 
 use function array_filter;
 use function array_keys;
@@ -61,6 +62,7 @@ final class SetupStepFactory
         private readonly ?DumpImporter $dumpImporter = null,
         private readonly ?string $restoreMarkerPath = null,
         private readonly ?BackupOperationLock $operationLock = null,
+        private readonly ?EventDispatcherInterface $eventDispatcher = null,
     ) {
         foreach (array_keys($this->customSteps) as $type) {
             if (in_array($type, self::RESERVED_TYPES, true)) {
@@ -150,6 +152,7 @@ final class SetupStepFactory
                 $this->dumpImporter,
                 $this->restoreMarkerPath,
                 $this->operationLock,
+                $this->eventDispatcher,
             ),
             'console' => new ConsoleStep(
                 $id,

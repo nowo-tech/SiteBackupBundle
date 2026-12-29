@@ -92,6 +92,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Retention suspension hook** (LH-PURGE-HOOKS, Beacon spec 328 FR-018): this is the optional
+  `Contract\RetentionSuspensionInterface::suspended(): bool`, and its default, `Retention\NeverSuspendedRetention`,
+  is never suspended.
+  - **Asked once per run.** The local retention after a backup, `RemoteBackupPublisher::prune()` and `deleteBackup()`
+    each ask once, under the operation lock the run already holds. A run asks only when it would delete something,
+    and never keeps the answer.
+  - **While suspended.** Nothing is pruned. One `SiteBackup: retention suspended.` line carries `kept`, and
+    `PruneReport` gains `kept`. A manual delete throws `Exception\BackupDeletionRefusedException`, with a neutral
+    message. In the panel it shows as a neutral error with HTTP 403.
+  - **Fail closed.** A throwing hook counts as suspended and logs one warning with the exception class only.
+- **`Event\DatabaseImportedEvent`** (`SiteBackupEvents::DATABASE_IMPORTED`): the event fires when the bundle wrote the
+  database. Sources are `restore_chain` (`restoreChain()` and `nowo:site-backup:restore-chain`), `db_import`
+  (`nowo:site-backup:db-import`) and `setup_sql_file` (the wizard's `sql_file` step, once per run). It is also
+  dispatched, with `isPartial()`, when an import failed after it may have written something. Process caches over the
+  database, such as Instance Settings 1.27 and Cookie Consent 2.4 snapshots, can invalidate without a CLI step.
+
+### Changed
+
+- **Tests:** the lock-store races (and the new retention-under-hold races) also run on SQLite and MySQL 9.7.
+
 ### Fixed
 
 - **Tests:** the "killed holder frees the lock" race on `PdoStore` (MySQL, MariaDB, PostgreSQL) no longer sleeps a

@@ -84,6 +84,7 @@ panel:
     operation_running: 'Er loopt al een andere back-up of herstelactie. Er is niets gewijzigd; probeer het over een paar minuten opnieuw.'
     restore_still_running: 'Er loopt nog een herstelactie; de status is niet gewist.'
     lock_unavailable: 'De operatievergrendeling is niet beschikbaar. Er is niets gewijzigd; probeer het later opnieuw.'
+    deletion_refused: 'Deze back-up kan nu niet worden verwijderd. Er is niets gewijzigd.'
     backup_not_found: 'Back-up niet gevonden.'
   create:
     intro: 'Archiveert de geconfigureerde paden en de databasedump in een .tar.gz met controlesommen.'

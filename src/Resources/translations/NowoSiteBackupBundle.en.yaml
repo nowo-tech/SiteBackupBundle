@@ -84,6 +84,7 @@ panel:
     operation_running: 'Another backup or restore is running. Nothing was changed; try again in a few minutes.'
     restore_still_running: 'A restore is still running; its status was not cleared.'
     lock_unavailable: 'The operation lock is unavailable. Nothing was changed; try again later.'
+    deletion_refused: 'This backup cannot be deleted right now. Nothing was changed.'
     backup_not_found: 'Backup not found.'
   create:
     intro: 'Archives the configured paths and the database dump into a checksummed .tar.gz.'

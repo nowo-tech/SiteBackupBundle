@@ -17,6 +17,7 @@
   - [Host cron recipe](#host-cron-recipe)
   - [Messenger recipe](#messenger-recipe)
   - [Retention](#retention)
+    - [Suspending the retention (1.44+)](#suspending-the-retention-144)
   - [Large databases](#large-databases)
   - [Restore drill (1.29+)](#restore-drill-129)
     - [Statistics of the dump snapshot (1.42+)](#statistics-of-the-dump-snapshot-142)
@@ -308,6 +309,48 @@ Turn Messenger's own retry off for that message when the host has its own retry 
 call `RetentionPlanner::plan($items, new RetentionPolicy(keepLast: 7), $justCreatedId, $now)`: a pure function that
 never returns the backup just created or the newest successful one, and returns nothing when the run failed. It also
 supports daily / weekly / monthly buckets (`keepDaily`, `keepWeekly`, `keepMonthly`).
+
+#### Suspending the retention (1.44+)
+
+Alias `Nowo\SiteBackupBundle\Contract\RetentionSuspensionInterface` to your service to suspend the retention, for
+example while an instance-wide legal hold is active. `suspended(): bool` is asked once per run, and never between
+runs (worker-safe):
+
+- **Local retention.** After a backup, and only when the policy would delete something, the hook is asked under the
+  operation lock the backup holds. While it answers `true`, nothing is deleted. One `info` line,
+  `SiteBackup: retention suspended.`, carries `kept` (the number of backups the policy dropped) and `backup_id`.
+- **Remote prune.** `RemoteBackupPublisher::prune()` asks the same way. While suspended it deletes nothing, logs the
+  same line and returns `PruneReport::$kept`.
+- **Manual delete.** `SiteBackupManagerInterface::deleteBackup()` (the panel's Delete) asks after it takes the
+  operation lock. While suspended it throws `Exception\BackupDeletionRefusedException`. Its message is neutral and
+  never gives the reason. The panel shows "This backup cannot be deleted right now. Nothing was changed." with HTTP
+  403, so map it to your own wording.
+- **Fail closed.** If the hook throws, the run counts as suspended. One warning names the exception class only.
+- **No hook.** The default, `Retention\NeverSuspendedRetention`, is never suspended, so the behaviour is the same as
+  in 1.43.
+
+When the hook answers `false` again, the next run prunes as usual. Nothing is migrated or kept between runs. The
+plaintext copies of imported archives (`delete_after_restore`) are still removed after their restore, because they are
+transient copies and not retained backups.
+
+```php
+use Nowo\SiteBackupBundle\Contract\RetentionSuspensionInterface;
+
+final readonly class InstanceHoldRetentionSuspension implements RetentionSuspensionInterface
+{
+    public function __construct(private LegalHoldReader $holds) {} // your application port
+
+    public function suspended(): bool
+    {
+        return $this->holds->holdsEverything(); // read now, never cached
+    }
+}
+```
+
+```yaml
+# config/services.yaml
+Nowo\SiteBackupBundle\Contract\RetentionSuspensionInterface: '@App\Infrastructure\Kit\InstanceHoldRetentionSuspension'
+```
 
 ### Large databases
 
@@ -974,6 +1017,7 @@ implement only the framework-free ports; none of their signatures carries a Symf
 | `setup.dbal_connection` | a separate connection for the bundle's setup tables and probes |
 | `Settings\SiteBackupConfigProviderInterface` (alias it; 1.40+) | serve the runtime settings (`process_timeout`, local retention, table statistics) from your own store; return a `Settings\SiteBackupConfig` |
 | `Drill\Remote\RemoteDrillSourceResolverInterface`, `DrillApprovalGateInterface`, `ArchivePasswordEscrowInterface` (alias them; 1.41+) | the remote restore drill: locate and authorise a plan run per tenant, your owner approval step, your key escrow (see [Remote restore drill](#remote-restore-drill-141)) |
+| `Contract\RetentionSuspensionInterface` (alias it; 1.44+) | suspend the retention and refuse manual deletes, e.g. under an instance-wide legal hold (see [Suspending the retention](#suspending-the-retention-144)) |
 
 ```php
 use Nowo\SiteBackupBundle\Security\PanelAccessGateInterface;
@@ -1036,6 +1080,14 @@ final readonly class OpsVaultGate implements PanelAccessGateInterface
 - *Reacting to backups*: subscribe to the events in `Nowo\SiteBackupBundle\Event\SiteBackupEvents`
   (`BackupCreatedEvent`, `BackupFailedEvent`, `RestoreCompletedEvent`, `RestoreFailedEvent`, `RemoteBackupUploadedEvent`,
   `SetupCompletedEvent`, …) and translate them into your own notifications or audit records.
+  `DatabaseImportedEvent` (1.44+) is dispatched when the bundle wrote the database: `restoreChain()` and
+  `nowo:site-backup:restore-chain` (source `restore_chain`, reference: the head backup id),
+  `nowo:site-backup:db-import` (`db_import`, reference: the dump's basename) and the setup wizard's `sql_file` step
+  (`setup_sql_file`, reference: the step id; once per run, not once per file). It is also dispatched when the import
+  failed after it may have written something (`isPartial()`). Listen to it to invalidate process caches over the
+  database, such as Instance Settings or Cookie Consent snapshots in a FrankenPHP worker. The full restore
+  (`restore()`) does not write the database: it leaves the dump for the `sql_file` step, which dispatches the event.
+  The `bootstrap_mode` step only records the choice.
   Failure events carry a redacted, capped message (`BackupFailedEvent::getMessage()`, `RestoreFailedEvent::getError()`,
   `SetupStepFailedEvent::getError()`): forward that one. `RestoreFailedEvent::getException()` is the raw throwable for
   in-memory use only; it may quote the database password, so never persist or forward it.

@@ -84,6 +84,7 @@ panel:
     operation_running: 'Está em curso outra cópia de segurança ou restauro. Nada foi alterado; tente novamente dentro de alguns minutos.'
     restore_still_running: 'Ainda está em curso um restauro; o seu estado não foi limpo.'
     lock_unavailable: 'O bloqueio de operações não está disponível. Nada foi alterado; tente novamente mais tarde.'
+    deletion_refused: 'Esta cópia de segurança não pode ser eliminada agora. Nada foi alterado.'
     backup_not_found: 'Cópia de segurança não encontrada.'
   create:
     intro: 'Arquiva os caminhos configurados e o dump da base de dados num .tar.gz com somas de verificação.'
