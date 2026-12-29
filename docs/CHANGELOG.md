@@ -113,8 +113,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   database import. Sources are `restore_chain` (`restoreChain()` and `nowo:site-backup:restore-chain`), `db_import`
   (`nowo:site-backup:db-import`) and `setup_sql_file` (the wizard's `sql_file` step, once per run). A host application
   can invalidate its caches over the database.
-  - **Partial.** It is also dispatched, with `isPartial()`, when anything stopped the import after the client started,
-    a lost operation lock included. It is not dispatched when no database step ran or the client never started.
+  - **Partial.** It is also dispatched, with `isPartial()`, when the import stopped after the client started, a lost
+    operation lock included. `db-import` then still throws the lock error; the `sql_file` step ends as a failed step
+    (see Fixed). It is not dispatched when no database step ran or the client never started.
   - **Listener failures.** A listener that throws changes neither the result, nor the history, nor the clean-up of
     imported plaintext copies. It is logged with the exception class only.
   - **Own process only.** The CLI commands reach the listeners of their own process: write a shared version or marker
@@ -125,12 +126,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - **`RemoteBackupPublisher::prune()`** deletes the newest archive first in a prefix with chains, like the local
-  retention, so a prune that stops half-way never leaves an incremental without the backup it depends on.
+  retention, and never an archive while an incremental that depends on it is still there. Neither a hold nor a failed
+  delete during the run leaves an incremental without the backups it needs: after a failed delete they stay, reported in
+  `PruneReport::$errors` as `DependentNotDeleted`, and the next run retries.
 - **Dev dependencies:** `egulias/email-validator` 4.0.7 in `composer.lock` (GHSA-8fc8-4g95-gg3h, GHSA-gqww-hx7q-rvqm).
 - **Tests:** the lock-store races (and the new retention-under-hold races) also run on SQLite and MySQL 9.7.
 
 ### Fixed
 
+- **Setup wizard, `sql_file` with `importer: client`:** any exception during the import (a lost operation lock, a client
+  killed by a signal) is now a failed step that names the exception class only. It used to leave the wizard with HTTP
+  500 and a stored progress of "running", and the automatic mode submitted the import again.
 - **Tests:** the "killed holder frees the lock" race on `PdoStore` (MySQL, MariaDB, PostgreSQL) no longer sleeps a
   fixed 2.5 s: it waits on the database clock until the killed holder's row expires, and asserts the row expires
   within its TTL + 1 s. symfony/lock 7.4.26+ rounds the stored expiry up to the next whole second, so a 2 s TTL

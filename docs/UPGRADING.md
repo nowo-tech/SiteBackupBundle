@@ -170,7 +170,10 @@ No breaking change, no configuration change and no database change.
 - **Your own deletes.** `RetentionPlanner::plan()` and a `RemoteBackupPublisher` built by hand do not ask the hook, and
   bucket lifecycle rules are outside it. See [REMOTE-TARGETS.md](REMOTE-TARGETS.md#suspended-retention-144).
 - **Prune order.** In a prefix with chains, `RemoteBackupPublisher::prune()` now deletes the newest archive first, like
-  the local retention. `PruneReport::$deletedKeys` follows that order.
+  the local retention. `PruneReport::$deletedKeys` follows that order. When a delete fails, the backups that archive
+  depends on are kept and appear in `PruneReport::$errors` with the value `DependentNotDeleted`.
+- **Setup wizard.** An `sql_file` step with `importer: client` that loses the operation lock, or whose client is killed,
+  now ends as a failed step with an error. It used to throw and leave the stored progress "running".
 - **Translations.** There is a new key, `panel.error.deletion_refused`, in every shipped locale (en, es, fr, it, pt,
   de, nl).
 

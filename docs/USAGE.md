@@ -324,6 +324,7 @@ never kept (worker-safe):
 - **Remote prune.** `RemoteBackupPublisher::prune()` asks before **each** archive it deletes (the sidecar goes with its
   archive). Once suspended it deletes nothing more, logs the same line and returns `PruneReport::$kept`, the archives
   it would still have deleted; `$deletedKeys` lists those already gone. It holds **no** operation lock.
+  An archive kept for another reason is in `$errors`, never in `kept`.
 - **Manual delete.** `SiteBackupManagerInterface::deleteBackup()` (the panel's Delete) asks after it takes the
   operation lock. While suspended it throws `Exception\BackupDeletionRefusedException`. Its message is neutral and
   never gives the reason. The panel shows "This backup cannot be deleted right now. Nothing was changed." with HTTP
@@ -1102,9 +1103,16 @@ final readonly class OpsVaultGate implements PanelAccessGateInterface
   `nowo:site-backup:restore-chain` (source `restore_chain`, reference: the head backup id),
   `nowo:site-backup:db-import` (`db_import`, reference: the dump's basename) and the setup wizard's `sql_file` step
   (`setup_sql_file`, reference: the step id; once per run, not once per file). It is also dispatched when the import
-  stopped after the client started, whatever stopped it (`isPartial()`: a client error, a timeout, a lost operation
-  lock). It is not dispatched when the database was not touched: a chain without a dump or binary logs, a missing file,
-  a refused client or an invalid URL. A listener that throws changes nothing in the result of the import, its history or
+  stopped after the client started (`isPartial()`: a client error, a timeout, a lost operation lock, a killed client).
+  It is not dispatched when the database was not touched: a chain without a dump or binary logs, a missing file,
+  a refused client or an invalid URL. A few limits:
+  - a chain restore whose client is refused in its database step is announced as partial;
+  - nothing is sent when the PHP process itself is killed (SIGTERM, SIGKILL): invalidate by hand after such a stop;
+  - `isPartial()` means "may have changed": a connection the server refused is announced too;
+  - `restore_chain` and `setup_sql_file` are sent while the operation lock is held: a backup started by the listener is
+    refused (and only logged), so queue it instead.
+
+  A listener that throws changes nothing in the result of the import, its history or
   its clean-up; the failure is logged with the exception class only (listeners after it may not run).
   Listen to it to invalidate caches over the database. The event only reaches the listeners of **its own process**:
   `db-import` and `restore-chain` are CLI processes, so a listener that clears a variable, a static or APCu there does

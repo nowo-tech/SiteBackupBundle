@@ -50,7 +50,8 @@ $orphans = $publisher->orphans($target, 'backups/prod/');
 - `VerifyMode::FullRehash` downloads the object again: use it for periodic checks, not every run.
 - `prune()` only considers archives with a sidecar under the prefix; it never deletes the backup just created or the
   newest one, and deletes nothing when the just-created id is not there (failed run). A delete error is reported in
-  `PruneReport::$errors` and retried next time.
+  `PruneReport::$errors` and retried next time. 1.44+: the backups that archive depends on (its chain down to the full
+  backup) then stay too, reported as `DependentNotDeleted`; other chains are not affected.
 - `prune()` trusts a sidecar only when it is well formed, matches its object (id, size, sha256), is not dated in the
   future and, when signatures are required, carries a valid signature.
 - **Without signing, prune can be steered (EO-R2).** Anyone who can write to the bucket can plant objects with
@@ -63,8 +64,9 @@ $orphans = $publisher->orphans($target, 'backups/prod/');
 
 While the host's `RetentionSuspensionInterface` answers `true`, `prune()` deletes nothing. The hook is asked before each
 archive, so a hold placed while a prune runs keeps the rest; at most the archive being deleted at that moment (with its
-sidecar) still goes. In a prefix with chains the newest archive is deleted first, so a prune that stops half-way never
-leaves an incremental without its full backup. See [USAGE.md](USAGE.md#suspending-the-retention-144).
+sidecar) still goes. In a prefix with chains the newest archive is deleted first, and no archive is deleted while
+an incremental that depends on it is still there: neither a hold nor a failed delete during the run leaves an
+incremental without the backups it needs. See [USAGE.md](USAGE.md#suspending-the-retention-144).
 
 The suspension does **not** cover:
 
