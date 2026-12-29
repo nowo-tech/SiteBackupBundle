@@ -626,7 +626,9 @@ final class SiteBackupExtension extends Extension implements PrependExtensionInt
                 ->setArgument('$importer', new Reference(DumpImporter::class))
                 // PP-D3-L1: an import writes the database (and its binary log): it closes the chains like a restore.
                 ->setArgument('$restoreMarkerPath', rtrim((string) $config['backup']['storage_dir'], '/') . '/' . RestoreMarker::FILENAME)
-                ->setArgument('$eventDispatcher', new Reference('event_dispatcher', ContainerBuilder::IGNORE_ON_INVALID_REFERENCE));
+                ->setArgument('$eventDispatcher', new Reference('event_dispatcher', ContainerBuilder::IGNORE_ON_INVALID_REFERENCE))
+                ->setArgument('$logger', new Reference('logger', ContainerBuilder::IGNORE_ON_INVALID_REFERENCE))
+                ->addTag('monolog.logger', ['channel' => 'site_backup']);
         }
     }
 
@@ -1614,7 +1616,9 @@ final class SiteBackupExtension extends Extension implements PrependExtensionInt
             ->setArgument('$dumpImporter', new Reference(DumpImporter::class))
             ->setArgument('$operationLock', new Reference(BackupOperationLock::class))
             ->setArgument('$restoreMarkerPath', rtrim((string) $config['backup']['storage_dir'], '/') . '/' . RestoreMarker::FILENAME)
-            ->setArgument('$eventDispatcher', new Reference('event_dispatcher', ContainerBuilder::IGNORE_ON_INVALID_REFERENCE));
+            ->setArgument('$eventDispatcher', new Reference('event_dispatcher', ContainerBuilder::IGNORE_ON_INVALID_REFERENCE))
+            ->setArgument('$logger', new Reference('logger', ContainerBuilder::IGNORE_ON_INVALID_REFERENCE))
+            ->addTag('monolog.logger', ['channel' => 'site_backup']);
 
         /** @var array<string, array{steps?: list<array<string, mixed>>, tabs?: list<array<string, mixed>>, advance_mode?: string|null}> $profiles */
         $profiles      = $setup['profiles'];

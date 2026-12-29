@@ -8,13 +8,17 @@ use Nowo\SiteBackupBundle\Service\SiteBackupManager;
 use Symfony\Contracts\EventDispatcher\Event;
 
 /**
- * The bundle wrote the database from a dump or a backup chain (1.44+): `restoreChain()` (and so
+ * The bundle ran a database import from a dump or a backup chain (1.44+): `restoreChain()` (and so
  * `nowo:site-backup:restore-chain`), `nowo:site-backup:db-import` and the setup wizard's SQL file step.
  *
- * Dispatched once the import ran, and also when it failed after it may have written something ({@see isPartial()}):
- * the database may differ from what any process cache holds, so listeners invalidate (e.g. Instance Settings / Cookie
- * Consent process snapshots) without a CLI step. Not dispatched when the run never reached the import (operation lock
- * busy, restore marker not writable, no file matched, a chain that fails its checks before it changes anything).
+ * Dispatched once the import ran, and also when anything stopped it after the client started ({@see isPartial()}): the
+ * database may differ from what a cache holds, so listeners invalidate. Not dispatched when the database was not touched
+ * (operation lock busy, restore marker not writable, no or a missing file, a refused client, an invalid URL, a chain
+ * without a database step or that fails its checks before it changes anything).
+ *
+ * It reaches the listeners of its own process only. `db-import` and `restore-chain` are CLI processes: to reach
+ * long-lived workers (FrankenPHP), a listener writes a shared version or marker that the workers compare.
+ * A listener that throws never changes the result of the import; the failure is logged with the exception class only.
  * Carries no SQL, paths, credentials or row data.
  */
 final class DatabaseImportedEvent extends Event

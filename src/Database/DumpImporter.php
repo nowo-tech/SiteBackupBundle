@@ -192,21 +192,23 @@ final class DumpImporter
      * @param (callable(): void)|null $tick called while the client runs
      * @param BackupOperationLockHandle|null $heldLock 1.37+: the caller already holds the operation lock (several files
      *                                                 imported as one unit); it is refreshed, never released here
+     * @param (callable(): void)|null $onStart 1.44+: called once, right before the client starts: whatever is thrown
+     *                                         after it, the database may be partly written
      *
      * @throws BackupAlreadyRunningException|DumpFailedException
      */
-    public function import(string $file, ?callable $tick = null, ?BackupOperationLockHandle $heldLock = null): void
+    public function import(string $file, ?callable $tick = null, ?BackupOperationLockHandle $heldLock = null, ?callable $onStart = null): void
     {
         if ($heldLock instanceof BackupOperationLockHandle) {
             if (!is_file($file) || !is_readable($file)) {
                 throw new DumpFailedException('SQL import: the dump file is missing or not readable.');
             }
-            $this->run($file, null, $tick, $heldLock);
+            $this->run($file, null, $tick, $heldLock, $onStart);
 
             return;
         }
 
-        $this->importInto($file, null, $tick);
+        $this->importInto($file, null, $tick, $onStart);
     }
 
     /**
@@ -214,10 +216,11 @@ final class DumpImporter
      * database (mysqldump with one database name does not).
      *
      * @param (callable(): void)|null $tick
+     * @param (callable(): void)|null $onStart 1.44+: see {@see self::import()}
      *
      * @throws BackupAlreadyRunningException|DumpFailedException
      */
-    public function importInto(string $file, ?string $schema, ?callable $tick = null): void
+    public function importInto(string $file, ?string $schema, ?callable $tick = null, ?callable $onStart = null): void
     {
         if (!is_file($file) || !is_readable($file)) {
             throw new DumpFailedException('SQL import: the dump file is missing or not readable.');
@@ -233,7 +236,7 @@ final class DumpImporter
 
         $lock = $this->operationLock?->acquire();
         try {
-            $this->run($file, $schema, $tick, $lock);
+            $this->run($file, $schema, $tick, $lock, $onStart);
         } finally {
             $lock?->release();
         }
@@ -241,8 +244,9 @@ final class DumpImporter
 
     /**
      * @param (callable(): void)|null $tick
+     * @param (callable(): void)|null $onStart
      */
-    private function run(string $file, ?string $schema, ?callable $tick, ?BackupOperationLockHandle $lock): void
+    private function run(string $file, ?string $schema, ?callable $tick, ?BackupOperationLockHandle $lock, ?callable $onStart): void
     {
         try {
             MysqlDumpCommandFactory::databaseName((string) $this->databaseUrl);
@@ -266,6 +270,9 @@ final class DumpImporter
                 . ' || echo ' . escapeshellarg(self::DRILL_FILTER_FAILED) . ' >&2; } | ' . $client
             : 'exec ' . $client . ' < ' . escapeshellarg($file);
         $process = Process::fromShellCommandline($commandLine, null, $spec['env']);
+        if ($onStart !== null) {
+            $onStart();
+        }
 
         try {
             $refreshed = hrtime(true);

@@ -145,13 +145,8 @@ final class ChainBackupFlowTest extends TestCase
         unlink($this->project . '/public/new.txt');
         $report = $manager->restoreChain($i2->getId(), null, 'ops');
         self::assertTrue($report->complete);
-        // 1.44+: the restored database is announced once (process caches invalidate without a CLI step).
-        $imported = $events->of(DatabaseImportedEvent::class);
-        self::assertCount(1, $imported);
-        self::assertSame(DatabaseImportedEvent::SOURCE_RESTORE_CHAIN, $imported[0]->getSource());
-        self::assertSame($i2->getId(), $imported[0]->getReference());
-        self::assertFalse($imported[0]->isPartial());
-        self::assertSame('ops', $imported[0]->getActor());
+        // 1.44+: a chain without a dump never writes the database.
+        self::assertSame([], $events->of(DatabaseImportedEvent::class));
         self::assertSame("a: 2\n", $this->read('config/app.yaml'));
         self::assertSame('newer', $this->read('public/new.txt'));
         self::assertFileDoesNotExist($this->project . '/config/old.yaml');
@@ -252,7 +247,8 @@ final class ChainBackupFlowTest extends TestCase
             new DumpImporter($url, $client),
             new BinlogReplayer($url, new MysqlBinlogTool($binlog), $client, 30, $this->root . '/work'),
         );
-        $manager = $this->manager($archiver, $restorer);
+        $events  = new CapturingEventDispatcher();
+        $manager = $this->manager($archiver, $restorer, dispatcher: $events);
 
         $full = $manager->createBackup(new BackupOptions(recordBinlogCoordinates: true, recordFileManifest: true));
         self::assertSame('binlog.000002', $full->getMeta()['binlog_file']);
@@ -293,6 +289,11 @@ final class ChainBackupFlowTest extends TestCase
 
         $report = $manager->restoreChain($i2->getId(), new DateTimeImmutable('2026-11-01 01:30:00 UTC'));
         self::assertTrue($report->complete);
+        // 1.44+: dump and replay are announced once, together (the refused attempt above announced nothing).
+        $imported = $events->of(DatabaseImportedEvent::class);
+        self::assertCount(1, $imported);
+        self::assertSame($i2->getId(), $imported[0]->getReference());
+        self::assertFalse($imported[0]->isPartial());
         self::assertSame("import\nreplay\n", file_get_contents($tools . '/order'));
         self::assertStringContainsString('CREATE TABLE t', (string) file_get_contents($tools . '/imported.sql'));
         $decodeArgs = (string) file_get_contents($tools . '/binlog-args');

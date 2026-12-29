@@ -6,6 +6,8 @@ namespace Nowo\SiteBackupBundle\Incremental;
 
 use DateTimeImmutable;
 
+use function in_array;
+
 /**
  * What a chain restore applied, step by step (1.36+). `complete` is true only when every planned step was applied;
  * otherwise `error` says why and the steps say exactly what the live site has and has not received.
@@ -46,5 +48,21 @@ final readonly class ChainRestoreReport
         }
 
         return $steps;
+    }
+
+    /**
+     * 1.44+: whether a database step (dump or binary logs) ran, also when it failed half-way. False for a chain that
+     * only restores files.
+     */
+    public function touchedDatabase(): bool
+    {
+        foreach ($this->steps as $step) {
+            if (in_array($step->part, [ChainRestoreStep::PART_DATABASE_DUMP, ChainRestoreStep::PART_BINLOG], true)
+                && in_array($step->status, [ChainRestoreStep::APPLIED, ChainRestoreStep::FAILED], true)) {
+                return true;
+            }
+        }
+
+        return false;
     }
 }

@@ -7,6 +7,7 @@ namespace Nowo\SiteBackupBundle\Setup\Step;
 use DateTimeImmutable;
 use Nowo\SiteBackupBundle\Database\DumpImporter;
 use Nowo\SiteBackupBundle\Event\DatabaseImportedEvent;
+use Nowo\SiteBackupBundle\Event\DatabaseImportedNotifier;
 use Nowo\SiteBackupBundle\Exception\BackupAlreadyRunningException;
 use Nowo\SiteBackupBundle\Exception\DumpFailedException;
 use Nowo\SiteBackupBundle\Exception\OperationLockUnavailableException;
@@ -17,6 +18,7 @@ use Nowo\SiteBackupBundle\Setup\SetupContext;
 use Nowo\SiteBackupBundle\Setup\SetupStepInput;
 use Nowo\SiteBackupBundle\Setup\SetupStepResult;
 use Psr\EventDispatcher\EventDispatcherInterface;
+use Psr\Log\LoggerInterface;
 use ReflectionClass;
 use RuntimeException;
 use Symfony\Component\Finder\Finder;
@@ -62,7 +64,8 @@ final class SqlFileStep extends AbstractSetupStep
      * @param BackupOperationLock|null $operationLock 1.37+: held for the whole import (every file, both importers), so a
      *                                                backup or restore never runs in the middle of it
      * @param EventDispatcherInterface|null $eventDispatcher 1.44+: receives {@see DatabaseImportedEvent} once a file was
-     *                                                       imported (partial when a later file failed)
+     *                                                       imported (partial when the import failed or was stopped)
+     * @param LoggerInterface|null $logger 1.44+: logs a listener of that event that throws
      */
     public function __construct(
         string $id,
@@ -75,6 +78,7 @@ final class SqlFileStep extends AbstractSetupStep
         private readonly ?string $restoreMarkerPath = null,
         private readonly ?BackupOperationLock $operationLock = null,
         private readonly ?EventDispatcherInterface $eventDispatcher = null,
+        private readonly ?LoggerInterface $logger = null,
     ) {
         parent::__construct($id, $label);
     }
@@ -111,21 +115,25 @@ final class SqlFileStep extends AbstractSetupStep
             return SetupStepResult::fail(sprintf('SQL import not started: %s', $e->getMessage()));
         }
 
+        $attempted = false;
+        $partial   = true;
         try {
-            $attempted = false;
-            $result    = $this->importLocked($ctx, $files, $lock, $attempted);
-            if ($attempted) {
-                $this->eventDispatcher?->dispatch(new DatabaseImportedEvent(DatabaseImportedEvent::SOURCE_SETUP_SQL_FILE, $this->getId(), !$result->isSuccess()));
-            }
+            $result  = $this->importLocked($ctx, $files, $lock, $attempted);
+            $partial = !$result->isSuccess();
 
             return $result;
         } finally {
+            // 1.44+: also when an exception goes on (e.g. the operation lock was lost while the client was writing).
+            if ($attempted) {
+                DatabaseImportedNotifier::notify($this->eventDispatcher, $this->logger, new DatabaseImportedEvent(DatabaseImportedEvent::SOURCE_SETUP_SQL_FILE, $this->getId(), $partial));
+            }
             $lock?->release();
         }
     }
 
     /**
      * @param list<string> $files
+     * @param bool $attempted set once the database may be written
      */
     private function importLocked(SetupContext $ctx, array $files, ?BackupOperationLockHandle $lock, bool &$attempted): SetupStepResult
     {
@@ -175,6 +183,7 @@ final class SqlFileStep extends AbstractSetupStep
 
     /**
      * @param list<string> $files
+     * @param bool $attempted set once the client starts
      */
     private function importWithClient(SetupContext $ctx, array $files, ?BackupOperationLockHandle $lock, bool &$attempted): SetupStepResult
     {
@@ -185,8 +194,9 @@ final class SqlFileStep extends AbstractSetupStep
         $log = [];
         foreach ($files as $file) {
             try {
-                $attempted = true;
-                $this->dumpImporter->import($file, null, $lock);
+                $this->dumpImporter->import($file, null, $lock, static function () use (&$attempted): void {
+                    $attempted = true;
+                });
             } catch (DumpFailedException|BackupAlreadyRunningException $e) {
                 return SetupStepResult::fail(sprintf('SQL import failed for %s (%s).', basename($file), $e->getMessage()), $log);
             }

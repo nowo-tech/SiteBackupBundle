@@ -16,6 +16,7 @@ use Nowo\SiteBackupBundle\Event\BackupFailedEvent;
 use Nowo\SiteBackupBundle\Event\BackupImportedEvent;
 use Nowo\SiteBackupBundle\Event\BackupStartedEvent;
 use Nowo\SiteBackupBundle\Event\DatabaseImportedEvent;
+use Nowo\SiteBackupBundle\Event\DatabaseImportedNotifier;
 use Nowo\SiteBackupBundle\Event\RestoreCompletedEvent;
 use Nowo\SiteBackupBundle\Event\RestoreFailedEvent;
 use Nowo\SiteBackupBundle\Event\RestoreStartedEvent;
@@ -534,9 +535,9 @@ final class SiteBackupManager implements SiteBackupManagerInterface, Incremental
             try {
                 $report = $this->chainRestorer->restore($chain, $until, $password, $lock instanceof BackupOperationLockHandle ? static fn () => $lock->refresh() : null, $recreateDatabase);
             } catch (Throwable $e) {
-                // 1.44+: a restore that stopped half-way has written the database already.
-                if ($e instanceof ChainRestoreException) {
-                    $this->eventDispatcher?->dispatch(new DatabaseImportedEvent(DatabaseImportedEvent::SOURCE_RESTORE_CHAIN, $headId, true, $actor));
+                // 1.44+: a restore that stopped half-way may have written the database already.
+                if ($e instanceof ChainRestoreException && $e->getReport()->touchedDatabase()) {
+                    DatabaseImportedNotifier::notify($this->eventDispatcher, $this->logger, new DatabaseImportedEvent(DatabaseImportedEvent::SOURCE_RESTORE_CHAIN, $headId, true, $actor));
                 }
                 // @igor-ignore - Service coordinates I/O or request-scoped work; not unsafe worker singleton state.
                 $this->historyStorage->append(new BackupHistoryEntry(
@@ -560,7 +561,9 @@ final class SiteBackupManager implements SiteBackupManagerInterface, Incremental
             ));
             $this->logger->info('SiteBackup: chain restore completed.', $this->context('restore_chain', $headId));
             // 1.44+: process caches over the database (settings, consent) invalidate without a CLI step.
-            $this->eventDispatcher?->dispatch(new DatabaseImportedEvent(DatabaseImportedEvent::SOURCE_RESTORE_CHAIN, $headId, false, $actor));
+            if ($report->touchedDatabase()) {
+                DatabaseImportedNotifier::notify($this->eventDispatcher, $this->logger, new DatabaseImportedEvent(DatabaseImportedEvent::SOURCE_RESTORE_CHAIN, $headId, false, $actor));
+            }
 
             // Imported (plaintext) archives are removed once restored, head first.
             foreach ($report->complete ? array_reverse($chain->artifacts) : [] as $artifact) {
