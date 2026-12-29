@@ -174,7 +174,8 @@ final class RemoteBackupPublisher
      * that incremental failed in this run. It is reported in {@see PruneReport::$errors} as
      * {@see self::ERROR_DEPENDENT_NOT_DELETED} and the next run retries.
      *
-     * @param (callable(array<string, mixed>): bool)|null $filter only sidecars it accepts are considered (e.g. one plan)
+     * @param (callable(array<string, mixed>): bool)|null $filter only sidecars it accepts are considered (e.g. one
+     *                                                            plan); it must accept or reject whole chains
      */
     public function prune(
         BackupRemoteTargetInterface $target,

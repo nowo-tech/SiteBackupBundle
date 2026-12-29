@@ -128,7 +128,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`RemoteBackupPublisher::prune()`** deletes the newest archive first in a prefix with chains, like the local
   retention, and never an archive while an incremental that depends on it is still there. Neither a hold nor a failed
   delete during the run leaves an incremental without the backups it needs: after a failed delete they stay, reported in
-  `PruneReport::$errors` as `DependentNotDeleted`, and the next run retries.
+  `PruneReport::$errors` as `DependentNotDeleted`, and the next run retries. It only knows the archives `$filter`
+  accepts: a filter must accept whole chains.
 - **Dev dependencies:** `egulias/email-validator` 4.0.7 in `composer.lock` (GHSA-8fc8-4g95-gg3h, GHSA-gqww-hx7q-rvqm).
 - **Tests:** the lock-store races (and the new retention-under-hold races) also run on SQLite and MySQL 9.7.
 

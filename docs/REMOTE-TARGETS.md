@@ -66,7 +66,9 @@ While the host's `RetentionSuspensionInterface` answers `true`, `prune()` delete
 archive, so a hold placed while a prune runs keeps the rest; at most the archive being deleted at that moment (with its
 sidecar) still goes. In a prefix with chains the newest archive is deleted first, and no archive is deleted while
 an incremental that depends on it is still there: neither a hold nor a failed delete during the run leaves an
-incremental without the backups it needs. See [USAGE.md](USAGE.md#suspending-the-retention-144).
+incremental without the backups it needs. This covers only the archives `$filter` accepts: a filter must accept or
+reject whole chains, because an incremental it rejects does not protect its full backup. See
+[USAGE.md](USAGE.md#suspending-the-retention-144).
 
 The suspension does **not** cover:
 
