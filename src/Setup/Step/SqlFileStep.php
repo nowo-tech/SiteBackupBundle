@@ -30,6 +30,7 @@ use function array_values;
 use function basename;
 use function count;
 use function file_get_contents;
+use function get_debug_type;
 use function glob;
 use function is_dir;
 use function is_file;
@@ -123,7 +124,7 @@ final class SqlFileStep extends AbstractSetupStep
 
             return $result;
         } finally {
-            // 1.44+: also when an exception goes on (e.g. the operation lock was lost while the client was writing).
+            // 1.44+: once per run, whatever the outcome.
             if ($attempted) {
                 DatabaseImportedNotifier::notify($this->eventDispatcher, $this->logger, new DatabaseImportedEvent(DatabaseImportedEvent::SOURCE_SETUP_SQL_FILE, $this->getId(), $partial));
             }
@@ -199,6 +200,10 @@ final class SqlFileStep extends AbstractSetupStep
                 });
             } catch (DumpFailedException|BackupAlreadyRunningException $e) {
                 return SetupStepResult::fail(sprintf('SQL import failed for %s (%s).', basename($file), $e->getMessage()), $log);
+            } catch (Throwable $e) {
+                // 1.44+: a lost operation lock, a client killed by a signal…: a failed step, so the wizard stores and
+                // shows it instead of staying "running" and importing again. The class only: the message is unknown.
+                return SetupStepResult::fail(sprintf('SQL import failed for %s (%s).', basename($file), get_debug_type($e)), $log);
             }
             $log[] = sprintf('imported: %s', $file);
             $this->discardRestoreDump($ctx, $file);

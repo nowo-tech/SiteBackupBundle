@@ -5,8 +5,10 @@ declare(strict_types=1);
 namespace Nowo\SiteBackupBundle\Tests\Unit\Event;
 
 use Nowo\SiteBackupBundle\Command\DatabaseImportCommand;
+use Nowo\SiteBackupBundle\Command\SetupCommand;
 use Nowo\SiteBackupBundle\Database\DumpImporter;
 use Nowo\SiteBackupBundle\Event\DatabaseImportedEvent;
+use Nowo\SiteBackupBundle\Event\SetupStepFailedEvent;
 use Nowo\SiteBackupBundle\Event\SiteBackupEvents;
 use Nowo\SiteBackupBundle\Incremental\RestoreMarker;
 use Nowo\SiteBackupBundle\Lock\BackupOperationLock;
@@ -33,6 +35,7 @@ use Symfony\Component\Lock\Exception\LockConflictedException;
 use Symfony\Component\Lock\Key;
 use Symfony\Component\Lock\LockFactory;
 use Symfony\Component\Lock\PersistingStoreInterface;
+use Throwable;
 
 use function chmod;
 use function count;
@@ -259,16 +262,47 @@ final class DatabaseImportedEventTest extends TestCase
         $events = new CapturingEventDispatcher();
         $step   = new SqlFileStep('sql', 'SQL', ['in.sql'], false, null, SqlFileStep::IMPORTER_CLIENT, new DumpImporter('mysql://u:p@h/d', $client), null, $this->lockLostMidImport(), $events);
 
-        try {
-            $step->run(new SetupContext($this->dir, 'post_restore'), new SetupStepInput());
-            self::fail('the lost lock was swallowed');
-        } catch (LockConflictedException) {
-        }
+        $result = $step->run(new SetupContext($this->dir, 'post_restore'), new SetupStepInput());
+        self::assertFalse($result->isSuccess());
+        self::assertSame('SQL import failed for in.sql (Symfony\Component\Lock\Exception\LockConflictedException).', $result->getMessage());
         self::assertFileExists($this->dir . '/wrote');
         $imported = $events->of(DatabaseImportedEvent::class);
         self::assertCount(1, $imported);
         self::assertTrue($imported[0]->isPartial());
         self::assertSame('sql', $imported[0]->getReference());
+    }
+
+    /**
+     * The lock error has no message of its own: the console and the stored progress still say what happened.
+     */
+    public function testAWizardThatLosesTheLockFailsWithAnErrorOnTheConsole(): void
+    {
+        $client              = EngineFixtures::client($this->dir, 'slow-mysql', 'exec sleep 20');
+        [$wizard, $progress] = $this->clientWizard($client, $this->lockLostMidImport());
+        $tester              = new CommandTester(new SetupCommand($wizard));
+
+        self::assertSame(Command::FAILURE, $tester->execute([]));
+        self::assertStringContainsString('LockConflictedException', $tester->getDisplay());
+        self::assertSame(SetupProgress::PHASE_FAILED, $progress->load()->getPhase());
+    }
+
+    /**
+     * A client killed by a signal (e.g. the OOM killer): the step fails, the wizard does not submit the import again.
+     */
+    public function testAWizardWhoseClientIsKilledStoresTheFailure(): void
+    {
+        $events              = new CapturingEventDispatcher();
+        [$wizard, $progress] = $this->clientWizard(EngineFixtures::client($this->dir, 'killed-mysql', 'kill -9 $$'), null, $events);
+        try {
+            $wizard->advance('p');
+        } catch (Throwable) {
+            // The stored progress below says what the wizard shows.
+        }
+
+        self::assertSame(SetupProgress::PHASE_FAILED, $progress->load()->getPhase());
+        self::assertStringContainsString('SQL import failed for in.sql (Symfony\Component\Process\Exception\ProcessSignaledException).', (string) $progress->load()->getError());
+        self::assertTrue($events->of(DatabaseImportedEvent::class)[0]->isPartial());
+        self::assertCount(1, $events->of(SetupStepFailedEvent::class));
     }
 
     public function testAThrowingListenerDoesNotChangeTheDbImportResult(): void
@@ -344,6 +378,28 @@ final class DatabaseImportedEventTest extends TestCase
             ['level' => 'error', 'message' => $message, 'context' => ['bundle' => 'site_backup', 'action' => 'db_import', 'exception' => RuntimeException::class]],
             ['level' => 'error', 'message' => $message, 'context' => ['bundle' => 'site_backup', 'action' => 'setup_sql_file', 'exception' => RuntimeException::class]],
         ], $logger->records);
+    }
+
+    /**
+     * @return array{0: SetupOrchestrator, 1: FilesystemSetupProgressStorage} a wizard whose only step imports in.sql
+     *                                                                        with $client
+     */
+    private function clientWizard(string $client, ?BackupOperationLock $lock, ?CapturingEventDispatcher $events = null): array
+    {
+        file_put_contents($this->dir . '/in.sql', "SELECT 1;\n");
+        $markers  = new SetupMarkerManager($this->dir . '/setup.required', $this->dir . '/setup.done');
+        $progress = new FilesystemSetupProgressStorage($this->dir . '/setup-progress.json');
+        $factory  = new SetupStepFactory(new ConsoleProcessRunner($this->dir, 'php', 30), $markers, new NullAdminUserProvisioner(), dumpImporter: new DumpImporter('mysql://u:p@h/d', $client), operationLock: $lock, eventDispatcher: $events);
+
+        return [new SetupOrchestrator(
+            projectDir: $this->dir,
+            stepFactory: $factory,
+            progressStorage: $progress,
+            markers: $markers,
+            profiles: ['p' => ['steps' => [['type' => 'sql_file', 'importer' => 'client', 'paths' => ['in.sql']]]]],
+            defaultProfile: 'p',
+            eventDispatcher: $events,
+        ), $progress];
     }
 
     private function failingListener(): CapturingEventDispatcher
