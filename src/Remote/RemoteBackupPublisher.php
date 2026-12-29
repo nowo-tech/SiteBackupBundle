@@ -25,6 +25,7 @@ use Symfony\Component\Clock\NativeClock;
 use Throwable;
 
 use function array_key_exists;
+use function array_reverse;
 use function count;
 use function fclose;
 use function feof;
@@ -160,9 +161,11 @@ final class RemoteBackupPublisher
      * `nowo-backup-id` metadata when present, the archive's size, a creation date not in the future, and — when
      * $requireSignature (default `backup.signing.required`) — a valid signature over the archive's sha256.
      *
-     * 1.44+ (LH-PURGE-HOOKS): when the plan deletes something, the host's {@see RetentionSuspensionInterface} is asked
-     * once; while suspended (or when the hook throws) nothing is deleted and {@see PruneReport::$kept} counts the
-     * archives the plan would have deleted.
+     * 1.44+ (LH-PURGE-HOOKS): the host's {@see RetentionSuspensionInterface} is asked before each archive is deleted
+     * (its sidecar goes with it). Once suspended (or when the hook throws) the run deletes nothing more and
+     * {@see PruneReport::$kept} counts the archives the plan would still have deleted. The prune holds no operation
+     * lock: a hold placed between an answer and the delete that follows it does not save that one archive.
+     * A hand-built publisher without the hook is never suspended.
      *
      * @param (callable(array<string, mixed>): bool)|null $filter only sidecars it accepts are considered (e.g. one plan)
      */
@@ -222,12 +225,15 @@ final class RemoteBackupPublisher
         }
         $plan = $blind && $hasChains ? [] : RetentionPlanner::plan($items, $policy, $justCreatedId, $this->clock->now());
         $kept = 0;
-        if ($plan !== [] && RetentionSuspension::isSuspended($this->retentionSuspension, $this->logger, 'prune')) {
-            $kept = count($plan);
-            $plan = [];
-            $this->logger?->info('SiteBackup: retention suspended.', ['bundle' => 'site_backup', 'action' => 'prune', 'kept' => $kept]);
-        }
-        foreach ($plan as $id) {
+        // With chains, newest first (like the local retention): a run that stops half-way never leaves an incremental
+        // without the backup it depends on.
+        foreach ($hasChains ? array_reverse($plan) : $plan as $index => $id) {
+            // 1.44+: asked again before each archive: deletes go over the network, a hold may be placed meanwhile.
+            if (RetentionSuspension::isSuspended($this->retentionSuspension, $this->logger, 'prune')) {
+                $kept = count($plan) - $index;
+                $this->logger?->info('SiteBackup: retention suspended.', ['bundle' => 'site_backup', 'action' => 'prune', 'kept' => $kept]);
+                break;
+            }
             $key = $keysById[$id];
             try {
                 $target->delete($key);

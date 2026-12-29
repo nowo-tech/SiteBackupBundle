@@ -6,6 +6,7 @@ namespace Nowo\SiteBackupBundle\Retention;
 
 use DateTimeImmutable;
 use DateTimeZone;
+use Nowo\SiteBackupBundle\Contract\RetentionSuspensionInterface;
 
 use function array_keys;
 use function array_pop;
@@ -29,6 +30,9 @@ use function usort;
  * 7. (1.36+) chains are pruned whole: when any member of a chain (same `chainId`) is kept — or is not succeeded, or
  *    is the parent of a kept item — every member of that chain and every ancestor (`parentId`) is kept. A full backup
  *    that a kept incremental depends on is never returned.
+ *
+ * Pure: it never asks the host's {@see RetentionSuspensionInterface} (1.44+). A caller that deletes the returned ids
+ * itself must ask the hook before each delete.
  */
 final class RetentionPlanner
 {

@@ -11,10 +11,13 @@ use Nowo\SiteBackupBundle\Contract\RetentionSuspensionInterface;
 use Nowo\SiteBackupBundle\Exception\BackupAlreadyRunningException;
 use Nowo\SiteBackupBundle\Exception\BackupDeletionRefusedException;
 use Nowo\SiteBackupBundle\Exception\SiteBackupException;
+use Nowo\SiteBackupBundle\Incremental\IncrementalOptions;
 use Nowo\SiteBackupBundle\Lock\BackupOperationLock;
 use Nowo\SiteBackupBundle\Model\BackupArtifact;
+use Nowo\SiteBackupBundle\Model\BackupOptions;
 use Nowo\SiteBackupBundle\Remote\InMemoryRemoteTarget;
 use Nowo\SiteBackupBundle\Remote\RemoteBackupPublisher;
+use Nowo\SiteBackupBundle\Remote\RemoteObject;
 use Nowo\SiteBackupBundle\Restore\RestoreOrchestrator;
 use Nowo\SiteBackupBundle\Retention\NeverSuspendedRetention;
 use Nowo\SiteBackupBundle\Retention\RetentionPolicy;
@@ -40,7 +43,7 @@ use function sort;
 /**
  * 1.44+ (LH-PURGE-HOOKS, Beacon spec 328 FR-018): the retention is suspended while the host says so — no backup is
  * pruned (local retention, remote prune) and a manual delete is refused; a throwing hook suspends; the answer is
- * asked once per run, under the operation lock, and never kept.
+ * asked under the operation lock (local) or before each archive (remote), and never kept.
  */
 final class RetentionSuspensionTest extends TestCase
 {
@@ -190,6 +193,60 @@ final class RetentionSuspensionTest extends TestCase
         $report        = $publisher->prune($target, 'b/', new RetentionPolicy(keepLast: 1), $ids[2]);
         self::assertSame(['b/' . $ids[0] . '.tar.gz', 'b/' . $ids[1] . '.tar.gz'], $report->deletedKeys);
         self::assertSame(0, $report->kept);
+    }
+
+    /**
+     * The prune holds no operation lock: a hold placed while it runs is seen before the next archive.
+     */
+    public function testAHoldPlacedDuringARemotePruneKeepsTheRest(): void
+    {
+        $target   = new InMemoryRemoteTarget(false);
+        $archiver = $this->archiver('remote-storage');
+        $ids      = [];
+        for ($i = 0; $i < 4; ++$i) {
+            $ids[] = $this->publish($target, $archiver->create());
+        }
+        $logger = new RecordingLogger();
+        // Placed right after the first archive is gone.
+        $publisher = new RemoteBackupPublisher(clock: $this->clock, logger: $logger, retentionSuspension: $this->hook(static fn (): bool => !$target->head('b/' . $ids[0] . '.tar.gz') instanceof RemoteObject));
+
+        $report = $publisher->prune($target, 'b/', new RetentionPolicy(keepLast: 1), $ids[3]);
+        self::assertSame(['b/' . $ids[0] . '.tar.gz'], $report->deletedKeys);
+        self::assertSame(2, $report->kept);
+        self::assertNull($target->head('b/' . $ids[0] . '.tar.gz' . RemoteBackupPublisher::SIDECAR_SUFFIX), 'the sidecar goes with its archive');
+        self::assertInstanceOf(RemoteObject::class, $target->head('b/' . $ids[1] . '.tar.gz'));
+        self::assertInstanceOf(RemoteObject::class, $target->head('b/' . $ids[2] . '.tar.gz'));
+        self::assertSame(['info SiteBackup: retention suspended.'], $logger->lines(), 'one line per run');
+        self::assertSame(2, $logger->records[0]['context']['kept']);
+    }
+
+    /**
+     * A chain that the hold stops half-way is still restorable: the head goes first, never the full backup.
+     */
+    public function testAHoldPlacedDuringAChainPruneLeavesARestorableChain(): void
+    {
+        $target   = new InMemoryRemoteTarget(false);
+        $archiver = $this->archiver('remote-storage');
+        $full     = $archiver->create(new BackupOptions(includeDatabase: false, recordFileManifest: true));
+        $this->publish($target, $full);
+        $head = $this->publish($target, $archiver->create(IncrementalOptions::fromParentMeta($full->getId(), $full->getMeta())));
+        $last = $this->publish($target, $archiver->create(new BackupOptions(includeDatabase: false, recordFileManifest: true)));
+
+        $before    = count([...$target->list('b/')]);
+        $publisher = new RemoteBackupPublisher(clock: $this->clock, retentionSuspension: $this->hook(static fn (): bool => count([...$target->list('b/')]) < $before));
+        $report    = $publisher->prune($target, 'b/', new RetentionPolicy(keepLast: 1), $last);
+
+        self::assertSame(['b/' . $head . '.tar.gz'], $report->deletedKeys);
+        self::assertSame(1, $report->kept);
+        self::assertInstanceOf(RemoteObject::class, $target->head('b/' . $full->getId() . '.tar.gz'));
+    }
+
+    private function publish(InMemoryRemoteTarget $target, BackupArtifact $artifact): string
+    {
+        (new RemoteBackupPublisher(clock: $this->clock))->publish($artifact, $target, 'b/', 'b/' . $artifact->getId() . '.tar.gz');
+        $this->clock->sleep(86400);
+
+        return $artifact->getId();
     }
 
     private function state(string $answer): HoldState

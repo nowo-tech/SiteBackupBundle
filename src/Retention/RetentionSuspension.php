@@ -9,8 +9,8 @@ use Psr\Log\LoggerInterface;
 use Throwable;
 
 /**
- * Asks the host's {@see RetentionSuspensionInterface} once for a run (1.44+, LH-PURGE-HOOKS): fail closed, nothing
- * cached. A hook that throws suspends the run and logs one warning (the exception class only).
+ * Asks the host's {@see RetentionSuspensionInterface} (1.44+, LH-PURGE-HOOKS): fail closed, nothing cached. A hook
+ * that throws suspends the run and logs one warning (the exception class only).
  */
 final class RetentionSuspension
 {
