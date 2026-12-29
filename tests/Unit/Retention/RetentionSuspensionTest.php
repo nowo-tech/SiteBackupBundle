@@ -15,6 +15,7 @@ use Nowo\SiteBackupBundle\Incremental\IncrementalOptions;
 use Nowo\SiteBackupBundle\Lock\BackupOperationLock;
 use Nowo\SiteBackupBundle\Model\BackupArtifact;
 use Nowo\SiteBackupBundle\Model\BackupOptions;
+use Nowo\SiteBackupBundle\Remote\BackupRemoteTargetInterface;
 use Nowo\SiteBackupBundle\Remote\InMemoryRemoteTarget;
 use Nowo\SiteBackupBundle\Remote\RemoteBackupPublisher;
 use Nowo\SiteBackupBundle\Remote\RemoteObject;
@@ -41,7 +42,7 @@ use function file_put_contents;
 use function sort;
 
 /**
- * 1.44+ (LH-PURGE-HOOKS, Beacon spec 328 FR-018): the retention is suspended while the host says so — no backup is
+ * 1.44+ (LH-PURGE-HOOKS): the retention is suspended while the host says so — no backup is
  * pruned (local retention, remote prune) and a manual delete is refused; a throwing hook suspends; the answer is
  * asked under the operation lock (local) or before each archive (remote), and never kept.
  */
@@ -239,6 +240,79 @@ final class RetentionSuspensionTest extends TestCase
         self::assertSame(['b/' . $head . '.tar.gz'], $report->deletedKeys);
         self::assertSame(1, $report->kept);
         self::assertInstanceOf(RemoteObject::class, $target->head('b/' . $full->getId() . '.tar.gz'));
+    }
+
+    /**
+     * The storage refuses to delete one incremental: what it depends on stays too, and the next run retries.
+     */
+    public function testAFailedRemoteDeleteKeepsTheBackupsThatArchiveDependsOn(): void
+    {
+        $target   = new InMemoryRemoteTarget(false);
+        $archiver = $this->archiver('remote-storage');
+        $old      = $this->publish($target, $archiver->create(new BackupOptions(includeDatabase: false, recordFileManifest: true)));
+        $full     = $archiver->create(new BackupOptions(includeDatabase: false, recordFileManifest: true));
+        $this->publish($target, $full);
+        $first = $archiver->create(IncrementalOptions::fromParentMeta($full->getId(), $full->getMeta()));
+        $this->publish($target, $first);
+        $second = $this->publish($target, $archiver->create(IncrementalOptions::fromParentMeta($first->getId(), $first->getMeta())));
+        $last   = $this->publish($target, $archiver->create(new BackupOptions(includeDatabase: false, recordFileManifest: true)));
+        $key    = static fn (string $id): string => 'b/' . $id . '.tar.gz';
+
+        $publisher = new RemoteBackupPublisher(clock: $this->clock);
+        $report    = $publisher->prune($this->refusingToDelete($target, $key($second)), 'b/', new RetentionPolicy(keepLast: 1), $last);
+
+        self::assertSame([$key($old)], $report->deletedKeys, 'another chain is not affected');
+        self::assertSame([
+            $key($second)         => RuntimeException::class,
+            $key($first->getId()) => RemoteBackupPublisher::ERROR_DEPENDENT_NOT_DELETED,
+            $key($full->getId())  => RemoteBackupPublisher::ERROR_DEPENDENT_NOT_DELETED,
+        ], $report->errors);
+        self::assertSame(0, $report->kept, 'kept only counts a suspended retention');
+        foreach ([$full->getId(), $first->getId(), $second] as $id) {
+            self::assertInstanceOf(RemoteObject::class, $target->head($key($id)));
+        }
+
+        // The storage answers again: the next run deletes the whole chain, head first.
+        $report = $publisher->prune($target, 'b/', new RetentionPolicy(keepLast: 1), $last);
+        self::assertSame([$key($second), $key($first->getId()), $key($full->getId())], $report->deletedKeys);
+        self::assertSame([], $report->errors);
+    }
+
+    private function refusingToDelete(InMemoryRemoteTarget $target, string $refused): BackupRemoteTargetInterface
+    {
+        return new class($target, $refused) implements BackupRemoteTargetInterface {
+            public function __construct(private readonly InMemoryRemoteTarget $target, private readonly string $refused)
+            {
+            }
+
+            public function upload($stream, string $key, int $sizeBytes, array $metadata): RemoteObject
+            {
+                return $this->target->upload($stream, $key, $sizeBytes, $metadata);
+            }
+
+            public function head(string $key): ?RemoteObject
+            {
+                return $this->target->head($key);
+            }
+
+            public function list(string $prefix): iterable
+            {
+                return $this->target->list($prefix);
+            }
+
+            public function delete(string $key): void
+            {
+                if ($key === $this->refused) {
+                    throw new RuntimeException('503 Service Unavailable');
+                }
+                $this->target->delete($key);
+            }
+
+            public function openRead(string $key)
+            {
+                return $this->target->openRead($key);
+            }
+        };
     }
 
     private function publish(InMemoryRemoteTarget $target, BackupArtifact $artifact): string

@@ -75,6 +75,9 @@ final class RemoteBackupPublisher
     /** 1.36+: object metadata naming the chain of a chain member. */
     private const CHAIN_METADATA = 'nowo-chain-id';
 
+    /** 1.44+: {@see PruneReport::$errors} value of an archive kept because an incremental that needs it is still there. */
+    public const ERROR_DEPENDENT_NOT_DELETED = 'DependentNotDeleted';
+
     /** Bundle backup ids (`Ymd-His-<8 hex>`); other ids in a sidecar are ignored by prune (EO-L3). */
     private const ID_PATTERN = '/^\d{8}-\d{6}-[0-9a-f]{8}$/';
 
@@ -167,6 +170,10 @@ final class RemoteBackupPublisher
      * lock: a hold placed between an answer and the delete that follows it does not save that one archive.
      * A hand-built publisher without the hook is never suspended.
      *
+     * 1.44+: an archive is not deleted while an incremental that depends on it is still there, e.g. because deleting
+     * that incremental failed in this run. It is reported in {@see PruneReport::$errors} as
+     * {@see self::ERROR_DEPENDENT_NOT_DELETED} and the next run retries.
+     *
      * @param (callable(array<string, mixed>): bool)|null $filter only sidecars it accepts are considered (e.g. one plan)
      */
     public function prune(
@@ -225,8 +232,17 @@ final class RemoteBackupPublisher
         }
         $plan = $blind && $hasChains ? [] : RetentionPlanner::plan($items, $policy, $justCreatedId, $this->clock->now());
         $kept = 0;
-        // With chains, newest first (like the local retention): a run that stops half-way never leaves an incremental
-        // without the backup it depends on.
+        // Parent id => ids of the incrementals still in the prefix that depend on it (empty without chains).
+        $dependents = [];
+        $parentOf   = [];
+        foreach ($items as $item) {
+            if ($item->parentId !== null) {
+                $dependents[$item->parentId][$item->id] = true;
+                $parentOf[$item->id]                    = $item->parentId;
+            }
+        }
+        // With chains, newest first (like the local retention), and never a backup before the incrementals that depend
+        // on it: neither a hold nor a failed delete leaves an incremental without the backup it needs.
         foreach ($hasChains ? array_reverse($plan) : $plan as $index => $id) {
             // 1.44+: asked again before each archive: deletes go over the network, a hold may be placed meanwhile.
             if (RetentionSuspension::isSuspended($this->retentionSuspension, $this->logger, 'prune')) {
@@ -235,10 +251,17 @@ final class RemoteBackupPublisher
                 break;
             }
             $key = $keysById[$id];
+            if (($dependents[$id] ?? []) !== []) {
+                $errors[$key] = self::ERROR_DEPENDENT_NOT_DELETED;
+                continue;
+            }
             try {
                 $target->delete($key);
                 $target->delete($key . self::SIDECAR_SUFFIX);
                 $deleted[] = $key;
+                if (isset($parentOf[$id])) {
+                    unset($dependents[$parentOf[$id]][$id]);
+                }
             } catch (Throwable $e) {
                 $errors[$key] = $e::class;
             }
