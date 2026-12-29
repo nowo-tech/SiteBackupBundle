@@ -20,6 +20,7 @@ final class SiteBackupEvents
     public const RESTORE_STARTED         = RestoreStartedEvent::class;
     public const RESTORE_COMPLETED       = RestoreCompletedEvent::class;
     public const RESTORE_FAILED          = RestoreFailedEvent::class;
+    public const DATABASE_IMPORTED       = DatabaseImportedEvent::class;
     public const SETUP_STARTED           = SetupStartedEvent::class;
     public const SETUP_STEP_COMPLETED    = SetupStepCompletedEvent::class;
     public const SETUP_STEP_FAILED       = SetupStepFailedEvent::class;

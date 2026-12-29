@@ -84,6 +84,7 @@ panel:
     operation_running: 'È in corso un altro backup o ripristino. Non è stato modificato nulla; riprova tra qualche minuto.'
     restore_still_running: 'Un ripristino è ancora in corso; il suo stato non è stato cancellato.'
     lock_unavailable: 'Il blocco delle operazioni non è disponibile. Non è stato modificato nulla; riprova più tardi.'
+    deletion_refused: 'Questo backup non può essere eliminato al momento. Non è stato modificato nulla.'
     backup_not_found: 'Backup non trovato.'
   create:
     intro: 'Archivia i percorsi configurati e il dump del database in un .tar.gz con checksum.'

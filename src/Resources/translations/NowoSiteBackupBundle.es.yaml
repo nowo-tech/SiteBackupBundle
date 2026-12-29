@@ -84,6 +84,7 @@ panel:
     operation_running: 'Hay otra copia de seguridad o restauración en curso. No se ha cambiado nada; inténtalo de nuevo en unos minutos.'
     restore_still_running: 'Todavía hay una restauración en curso; su estado no se ha borrado.'
     lock_unavailable: 'El bloqueo de operaciones no está disponible. No se ha cambiado nada; inténtalo de nuevo más tarde.'
+    deletion_refused: 'Esta copia de seguridad no se puede eliminar ahora. No se ha cambiado nada.'
     backup_not_found: 'Copia de seguridad no encontrada.'
   create:
     intro: 'Archiva las rutas configuradas y el volcado de la base de datos en un .tar.gz con sumas de verificación.'

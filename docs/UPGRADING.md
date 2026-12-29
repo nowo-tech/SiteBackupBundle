@@ -3,6 +3,7 @@
 ## Table of contents
 
 - [Unreleased](#unreleased)
+- [To 1.44.0](#to-1440)
 - [To 1.43.0](#to-1430)
 - [To 1.42.0](#to-1420)
 - [To 1.41.1](#to-1411)
@@ -146,6 +147,35 @@
   - [Breaking changes](#breaking-changes-1)
 
 ## Unreleased
+
+## To 1.44.0
+
+From **1.43.0**:
+
+```bash
+composer update nowo-tech/site-backup-bundle
+```
+
+No breaking change, no configuration change and no database change.
+
+- **Retention suspension (opt-in).** Alias `Nowo\SiteBackupBundle\Contract\RetentionSuspensionInterface` to your
+  service to suspend the local retention, the remote prune and manual deletes. See
+  [USAGE.md](USAGE.md#suspending-the-retention-144). Without an alias nothing changes. While it is suspended:
+  - `deleteBackup()` throws `BackupDeletionRefusedException`, and the panel answers 403;
+  - `PruneReport` has a new `kept` property (the constructor argument is optional).
+- **`DatabaseImportedEvent`.** Listen to it to invalidate caches after `restoreChain()`, `db-import` or the setup
+  `sql_file` step. The CLI commands run in their own process: write a shared version or marker to reach the FrankenPHP
+  workers. `DatabaseImportCommand`, `SqlFileStep` and `SetupStepFactory` take an optional event dispatcher and an
+  optional logger as their last constructor arguments; the bundle wires them.
+- **Your own deletes.** `RetentionPlanner::plan()` and a `RemoteBackupPublisher` built by hand do not ask the hook, and
+  bucket lifecycle rules are outside it. See [REMOTE-TARGETS.md](REMOTE-TARGETS.md#suspended-retention-144).
+- **Prune order.** In a prefix with chains, `RemoteBackupPublisher::prune()` now deletes the newest archive first, like
+  the local retention. `PruneReport::$deletedKeys` follows that order. When a delete fails, the backups that archive
+  depends on are kept and appear in `PruneReport::$errors` with the value `DependentNotDeleted`.
+- **Setup wizard.** An `sql_file` step with `importer: client` that loses the operation lock, or whose client is killed,
+  now ends as a failed step with an error. It used to throw and leave the stored progress "running".
+- **Translations.** There is a new key, `panel.error.deletion_refused`, in every shipped locale (en, es, fr, it, pt,
+  de, nl).
 
 ## To 1.43.0
 

@@ -84,6 +84,7 @@ panel:
     operation_running: 'Eine andere Sicherung oder Wiederherstellung läuft. Es wurde nichts geändert; versuchen Sie es in einigen Minuten erneut.'
     restore_still_running: 'Eine Wiederherstellung läuft noch; ihr Status wurde nicht gelöscht.'
     lock_unavailable: 'Die Vorgangssperre ist nicht verfügbar. Es wurde nichts geändert; versuchen Sie es später erneut.'
+    deletion_refused: 'Diese Sicherung kann derzeit nicht gelöscht werden. Es wurde nichts geändert.'
     backup_not_found: 'Sicherung nicht gefunden.'
   create:
     intro: 'Archiviert die konfigurierten Pfade und den Datenbank-Dump in einer .tar.gz mit Prüfsummen.'

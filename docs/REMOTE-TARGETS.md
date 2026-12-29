@@ -50,7 +50,8 @@ $orphans = $publisher->orphans($target, 'backups/prod/');
 - `VerifyMode::FullRehash` downloads the object again: use it for periodic checks, not every run.
 - `prune()` only considers archives with a sidecar under the prefix; it never deletes the backup just created or the
   newest one, and deletes nothing when the just-created id is not there (failed run). A delete error is reported in
-  `PruneReport::$errors` and retried next time.
+  `PruneReport::$errors` and retried next time. 1.44+: the backups that archive depends on (its chain down to the full
+  backup) then stay too, reported as `DependentNotDeleted`; other chains are not affected.
 - `prune()` trusts a sidecar only when it is well formed, matches its object (id, size, sha256), is not dated in the
   future and, when signatures are required, carries a valid signature.
 - **Without signing, prune can be steered (EO-R2).** Anyone who can write to the bucket can plant objects with
@@ -58,6 +59,24 @@ $orphans = $publisher->orphans($target, 'backups/prod/');
   your genuine ones to keep `keepLast`. **Enable `backup.signing` for every remote target that other writers (or a
   compromised credential) can reach**: then unsigned or forged sidecars are ignored. Prefer bucket policies that deny
   writes to everything but the backup job, and object lock / versioning so a deleted backup can be recovered.
+
+## Suspended retention (1.44+)
+
+While the host's `RetentionSuspensionInterface` answers `true`, `prune()` deletes nothing. The hook is asked before each
+archive, so a hold placed while a prune runs keeps the rest; at most the archive being deleted at that moment (with its
+sidecar) still goes. In a prefix with chains the newest archive is deleted first, and no archive is deleted while
+an incremental that depends on it is still there: neither a hold nor a failed delete during the run leaves an
+incremental without the backups it needs. This covers only the archives `$filter` accepts: a filter must accept or
+reject whole chains, because an incremental it rejects does not protect its full backup. See
+[USAGE.md](USAGE.md#suspending-the-retention-144).
+
+The suspension does **not** cover:
+
+- **Lifecycle or expiry rules of the bucket.** The storage applies them without asking the bundle. For a legal hold,
+  suspend those rules or use the storage's object lock.
+- **Your own deletes**, for example of the result of `orphans()`, which only lists objects and never asks the hook, or
+  of what `RetentionPlanner::plan()` returns. Ask the hook before each of them.
+- **A `RemoteBackupPublisher` built by hand** without `$retentionSuspension`: it is never suspended.
 
 ## Remote restore drill (1.41+)
 

@@ -46,6 +46,7 @@ final class InMemoryRemoteTarget implements BackupRemoteTargetInterface
 
     public function list(string $prefix): iterable
     {
+        // @igor-ignore - Test / demo double, never registered as a service: holding the uploads is its purpose.
         ksort($this->objects);
         foreach ($this->objects as $key => $object) {
             if (str_starts_with($key, $prefix)) {
@@ -56,6 +57,7 @@ final class InMemoryRemoteTarget implements BackupRemoteTargetInterface
 
     public function delete(string $key): void
     {
+        // @igor-ignore - Test / demo double, never registered as a service: holding the uploads is its purpose.
         unset($this->objects[$key]);
     }
 

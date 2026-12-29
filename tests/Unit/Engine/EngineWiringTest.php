@@ -6,6 +6,8 @@ namespace Nowo\SiteBackupBundle\Tests\Unit\Engine;
 
 use Nowo\SiteBackupBundle\Backup\BackupArchiver;
 use Nowo\SiteBackupBundle\Backup\SecretPathPolicy;
+use Nowo\SiteBackupBundle\Command\DatabaseImportCommand;
+use Nowo\SiteBackupBundle\Contract\RetentionSuspensionInterface;
 use Nowo\SiteBackupBundle\Crypto\AgeBinaryEncryptor;
 use Nowo\SiteBackupBundle\Crypto\ArchiveEncryptorInterface;
 use Nowo\SiteBackupBundle\Database\BuiltinMysqlDumper;
@@ -30,6 +32,8 @@ use Nowo\SiteBackupBundle\Exception\InvalidBackupOptionsException;
 use Nowo\SiteBackupBundle\Lock\BackupOperationLock;
 use Nowo\SiteBackupBundle\Remote\BackupRemoteTargetInterface;
 use Nowo\SiteBackupBundle\Remote\FlysystemRemoteTarget;
+use Nowo\SiteBackupBundle\Remote\RemoteBackupPublisher;
+use Nowo\SiteBackupBundle\Retention\NeverSuspendedRetention;
 use Nowo\SiteBackupBundle\Retention\RetentionPolicy;
 use Nowo\SiteBackupBundle\Service\SiteBackupManager;
 use Nowo\SiteBackupBundle\Setup\SetupStepFactory;
@@ -175,6 +179,16 @@ final class EngineWiringTest extends TestCase
         self::assertSame(ConfiguredRemoteDrillSourceResolver::class, (string) $container->getAlias(RemoteDrillSourceResolverInterface::class));
         self::assertSame(DenyAllDrillApprovalGate::class, (string) $container->getAlias(DrillApprovalGateInterface::class));
         self::assertSame(NoArchivePasswordEscrow::class, (string) $container->getAlias(ArchivePasswordEscrowInterface::class));
+        // 1.44+ (LH-PURGE-HOOKS): never suspended by default; the manager and the remote prune ask the port.
+        self::assertSame(NeverSuspendedRetention::class, (string) $container->getAlias(RetentionSuspensionInterface::class));
+        self::assertSame(RetentionSuspensionInterface::class, (string) $container->getDefinition(SiteBackupManager::class)->getArgument('$retentionSuspension'));
+        self::assertSame(RetentionSuspensionInterface::class, (string) $container->getDefinition(RemoteBackupPublisher::class)->getArgument('$retentionSuspension'));
+        // 1.44+: a failing DatabaseImportedEvent listener is logged on the bundle's channel.
+        foreach ([DatabaseImportCommand::class, SetupStepFactory::class] as $service) {
+            $definition = $container->getDefinition($service);
+            self::assertSame('logger', (string) $definition->getArgument('$logger'));
+            self::assertSame([['channel' => 'site_backup']], $definition->getTag('monolog.logger'));
+        }
         self::assertTrue($container->getAlias(RemoteRestoreDrillInterface::class)->isPublic());
         $drill = $container->getDefinition(RemoteRestoreDrill::class);
         self::assertSame(RemoteRestoreDrill::DEFAULT_MAX_ARCHIVE_BYTES, $drill->getArgument('$maxArchiveBytes'));

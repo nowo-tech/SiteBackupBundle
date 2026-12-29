@@ -5,17 +5,20 @@ declare(strict_types=1);
 /*
  * One racer of {@see Nowo\SiteBackupBundle\Tests\Integration\Concurrency\OperationLockRaceTest}, run as its own PHP
  * process. It waits for the barrier file, runs one operation through the real services and writes a JSON result:
- * {"outcome": "won"|"locked"|"setup_locked"|"error", "start": float, "end": float, "id": ?string, "error": ?string}.
+ * {"outcome": "won"|"locked"|"setup_locked"|"refused"|"error", "start": float, "end": float, "id": ?string, "error": ?string}.
  *
  * Argument: the path of a JSON job file written by the test.
  */
 
 use Nowo\SiteBackupBundle\Backup\BackupArchiver;
+use Nowo\SiteBackupBundle\Contract\RetentionSuspensionInterface;
 use Nowo\SiteBackupBundle\Event\RestoreStartedEvent;
 use Nowo\SiteBackupBundle\Exception\BackupAlreadyRunningException;
+use Nowo\SiteBackupBundle\Exception\BackupDeletionRefusedException;
 use Nowo\SiteBackupBundle\Exception\SetupAlreadyRunningException;
 use Nowo\SiteBackupBundle\Lock\BackupOperationLock;
 use Nowo\SiteBackupBundle\Restore\RestoreOrchestrator;
+use Nowo\SiteBackupBundle\Retention\RetentionPolicy;
 use Nowo\SiteBackupBundle\Service\SiteBackupManager;
 use Nowo\SiteBackupBundle\Setup\ConsoleProcessRunner;
 use Nowo\SiteBackupBundle\Setup\NullAdminUserProvisioner;
@@ -40,7 +43,7 @@ use Symfony\Component\Lock\Store\PdoStore;
 
 require dirname(__DIR__, 4) . '/vendor/autoload.php';
 
-/** @var array{store: string, key: string, delay: float, lock_dir: string, ttl: float, op: string, project_dir: string, storage_dir: string, history: string, progress: string, barrier: string, result: string, dump_seconds: int, fallback?: bool, backup_id?: string, pdo_dsn?: string, pdo_user?: string, pdo_password?: string, setup_dir?: string, setup_log?: string} $job */
+/** @var array{store: string, key: string, delay: float, lock_dir: string, ttl: float, op: string, project_dir: string, storage_dir: string, history: string, progress: string, barrier: string, result: string, dump_seconds: int, fallback?: bool, backup_id?: string, pdo_dsn?: string, pdo_user?: string, pdo_password?: string, setup_dir?: string, setup_log?: string, hold_file?: string, asks_log?: string, retention?: bool} $job */
 $job = json_decode((string) file_get_contents($argv[1]), true, 512, \JSON_THROW_ON_ERROR);
 
 $factory = match ($job['store']) {
@@ -87,6 +90,24 @@ $manager = new SiteBackupManager(
         }
     },
     operationLock: $lock,
+    // 1.44+ (LH-PURGE-HOOKS): with "retention", keep only the newest backup; a hold file on disk is the host's instance hold, read on
+    // every ask (never cached), each ask logged with its time.
+    localRetention: ($job['retention'] ?? false) ? new RetentionPolicy(keepLast: 0) : null,
+    retentionSuspension: new class((string) ($job['hold_file'] ?? ''), (string) ($job['asks_log'] ?? '')) implements RetentionSuspensionInterface {
+        public function __construct(private readonly string $holdFile, private readonly string $asksLog)
+        {
+        }
+
+        public function suspended(): bool
+        {
+            $held = $this->holdFile !== '' && is_file($this->holdFile);
+            if ($this->asksLog !== '') {
+                file_put_contents($this->asksLog, sprintf("%d %.6f %s\n", getmypid(), microtime(true), $held ? 'held' : 'free'), \FILE_APPEND | \LOCK_EX);
+            }
+
+            return $held;
+        }
+    },
 );
 
 $deadline = microtime(true) + 20;
@@ -110,6 +131,14 @@ try {
         case 'restore':
             $manager->restore((string) ($job['backup_id'] ?? ''), 'race');
             $result['id'] = $job['backup_id'] ?? null;
+            break;
+        case 'delete':
+            $manager->deleteBackup((string) ($job['backup_id'] ?? ''), 'race');
+            $result['id'] = $job['backup_id'] ?? null;
+            break;
+        case 'set_hold':
+            // The host places an instance hold while the other racer runs.
+            file_put_contents((string) ($job['hold_file'] ?? ''), '1');
             break;
         case 'clear_restore':
             $manager->clearRestoreStatus();
@@ -157,6 +186,8 @@ try {
 } catch (BackupAlreadyRunningException $e) {
     $result['outcome'] = 'locked';
     $result['error']   = (string) $e->getRetryAfterSeconds();
+} catch (BackupDeletionRefusedException) {
+    $result['outcome'] = 'refused';
 } catch (SetupAlreadyRunningException $e) {
     $result['outcome'] = 'setup_locked';
     $result['error']   = (string) $e->getRetryAfterSeconds();
