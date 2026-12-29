@@ -18,6 +18,7 @@ use Nowo\SiteBackupBundle\Restore\ChainRestorer;
 use Nowo\SiteBackupBundle\Restore\RestoreOrchestrator;
 use Nowo\SiteBackupBundle\Restore\RestorePathGuard;
 use Nowo\SiteBackupBundle\Service\SiteBackupManager;
+use Nowo\SiteBackupBundle\Storage\BackupHistoryStorageInterface;
 use Nowo\SiteBackupBundle\Tests\Unit\CapturingEventDispatcher;
 use Nowo\SiteBackupBundle\Tests\Unit\Engine\EngineFixtures;
 use Nowo\SiteBackupBundle\Tests\Unit\Engine\MemoryHistoryStorage;
@@ -139,6 +140,38 @@ final class ChainDatabaseImportedEventTest extends TestCase
         $this->assertListenerFailureLogged();
     }
 
+    /**
+     * The storage is full: the restore reports the history error, but the database is restored and is announced, once.
+     */
+    public function testAnUnwritableHistoryDoesNotHideTheImport(): void
+    {
+        $full    = $this->fullWithDump($this->manager('storage'));
+        $events  = new CapturingEventDispatcher();
+        $history = new class implements BackupHistoryStorageInterface {
+            public function append(BackupHistoryEntry $entry): void
+            {
+                if ($entry->getAction() === 'restore_chain_complete') {
+                    throw new RuntimeException('Unable to append backup history.');
+                }
+            }
+
+            public function list(int $limit = 50): array
+            {
+                return [];
+            }
+        };
+
+        try {
+            $this->manager('storage', $events, history: $history)->restoreChain($full->getId(), null, 'ops');
+            self::fail('the history error was swallowed');
+        } catch (RuntimeException $e) {
+            self::assertSame('Unable to append backup history.', $e->getMessage());
+        }
+        $imported = $events->of(DatabaseImportedEvent::class);
+        self::assertCount(1, $imported);
+        self::assertFalse($imported[0]->isPartial());
+    }
+
     private function assertListenerFailureLogged(): void
     {
         $contexts = [];
@@ -168,7 +201,7 @@ final class ChainDatabaseImportedEventTest extends TestCase
         return $manager->createBackup(new BackupOptions(recordFileManifest: true));
     }
 
-    private function manager(string $storage, ?CapturingEventDispatcher $events = null, ?string $client = null): SiteBackupManager
+    private function manager(string $storage, ?CapturingEventDispatcher $events = null, ?string $client = null, ?BackupHistoryStorageInterface $history = null): SiteBackupManager
     {
         $client ??= EngineFixtures::client($this->root, 'fake-mysql', 'cat > /dev/null');
         $dumper   = new BuiltinMysqlDumper(self::DATABASE_URL, EngineFixtures::fakeMysqldump($this->root));
@@ -177,7 +210,7 @@ final class ChainDatabaseImportedEventTest extends TestCase
         return new SiteBackupManager(
             archiver: $archiver,
             restoreOrchestrator: new RestoreOrchestrator($this->root . '/project', $archiver, new MemoryRestoreProgressStorage(), []),
-            historyStorage: $this->history,
+            historyStorage: $history ?? $this->history,
             eventDispatcher: $events,
             clock: $this->clock,
             logger: $this->logger,

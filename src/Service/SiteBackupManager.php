@@ -552,6 +552,10 @@ final class SiteBackupManager implements SiteBackupManagerInterface, Incremental
                 throw $e;
             }
 
+            // 1.44+: before anything that can still fail (the history row): the database is already restored.
+            if ($report->touchedDatabase()) {
+                DatabaseImportedNotifier::notify($this->eventDispatcher, $this->logger, new DatabaseImportedEvent(DatabaseImportedEvent::SOURCE_RESTORE_CHAIN, $headId, false, $actor));
+            }
             // @igor-ignore - Service coordinates I/O or request-scoped work; not unsafe worker singleton state.
             $this->historyStorage->append(new BackupHistoryEntry(
                 action: $report->complete ? 'restore_chain_complete' : 'restore_chain_incomplete',
@@ -560,10 +564,6 @@ final class SiteBackupManager implements SiteBackupManagerInterface, Incremental
                 backupId: $headId,
             ));
             $this->logger->info('SiteBackup: chain restore completed.', $this->context('restore_chain', $headId));
-            // 1.44+: process caches over the database (settings, consent) invalidate without a CLI step.
-            if ($report->touchedDatabase()) {
-                DatabaseImportedNotifier::notify($this->eventDispatcher, $this->logger, new DatabaseImportedEvent(DatabaseImportedEvent::SOURCE_RESTORE_CHAIN, $headId, false, $actor));
-            }
 
             // Imported (plaintext) archives are removed once restored, head first.
             foreach ($report->complete ? array_reverse($chain->artifacts) : [] as $artifact) {
