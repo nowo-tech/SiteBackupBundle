@@ -94,24 +94,39 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- **Retention suspension hook** (LH-PURGE-HOOKS, Beacon spec 328 FR-018): this is the optional
+- **Retention suspension hook** (LH-PURGE-HOOKS): this is the optional
   `Contract\RetentionSuspensionInterface::suspended(): bool`, and its default, `Retention\NeverSuspendedRetention`,
   is never suspended.
-  - **Asked once per run.** The local retention after a backup, `RemoteBackupPublisher::prune()` and `deleteBackup()`
-    each ask once, under the operation lock the run already holds. A run asks only when it would delete something,
-    and never keeps the answer.
+  - **When it is asked.** The local retention after a backup and `deleteBackup()` ask once, under the operation lock
+    they hold. `RemoteBackupPublisher::prune()` holds no lock and asks before each archive it deletes, so a hold placed
+    while it runs keeps the rest. A retention run asks only when it would delete something, and never keeps the answer.
+  - **Window that remains.** A hold placed between an answer and the delete that follows does not save that archive (one
+    per running remote prune), nor the backups of a local run that already has its answer. Place the hold, then wait
+    for the running backups and prunes to end.
   - **While suspended.** Nothing is pruned. One `SiteBackup: retention suspended.` line carries `kept`, and
     `PruneReport` gains `kept`. A manual delete throws `Exception\BackupDeletionRefusedException`, with a neutral
     message. In the panel it shows as a neutral error with HTTP 403.
   - **Fail closed.** A throwing hook counts as suspended and logs one warning with the exception class only.
-- **`Event\DatabaseImportedEvent`** (`SiteBackupEvents::DATABASE_IMPORTED`): the event fires when the bundle wrote the
-  database. Sources are `restore_chain` (`restoreChain()` and `nowo:site-backup:restore-chain`), `db_import`
-  (`nowo:site-backup:db-import`) and `setup_sql_file` (the wizard's `sql_file` step, once per run). It is also
-  dispatched, with `isPartial()`, when an import failed after it may have written something. Process caches over the
-  database, such as Instance Settings 1.27 and Cookie Consent 2.4 snapshots, can invalidate without a CLI step.
+  - **Not covered.** `RetentionPlanner::plan()`, a `RemoteBackupPublisher` built by hand without the hook, the host
+    application's own deletes and the bucket's lifecycle rules.
+- **`Event\DatabaseImportedEvent`** (`SiteBackupEvents::DATABASE_IMPORTED`): the event fires when the bundle ran a
+  database import. Sources are `restore_chain` (`restoreChain()` and `nowo:site-backup:restore-chain`), `db_import`
+  (`nowo:site-backup:db-import`) and `setup_sql_file` (the wizard's `sql_file` step, once per run). A host application
+  can invalidate its caches over the database.
+  - **Partial.** It is also dispatched, with `isPartial()`, when anything stopped the import after the client started,
+    a lost operation lock included. It is not dispatched when no database step ran or the client never started.
+  - **Listener failures.** A listener that throws changes neither the result, nor the history, nor the clean-up of
+    imported plaintext copies. It is logged with the exception class only.
+  - **Own process only.** The CLI commands reach the listeners of their own process: write a shared version or marker
+    to reach long-lived workers.
+- **`DumpImporter::import()` / `importInto()`** take an optional `$onStart` callback, called right before the client
+  starts. **`ChainRestoreReport::touchedDatabase()`** says whether a database step ran.
 
 ### Changed
 
+- **`RemoteBackupPublisher::prune()`** deletes the newest archive first in a prefix with chains, like the local
+  retention, so a prune that stops half-way never leaves an incremental without the backup it depends on.
+- **Dev dependencies:** `egulias/email-validator` 4.0.7 in `composer.lock` (GHSA-8fc8-4g95-gg3h, GHSA-gqww-hx7q-rvqm).
 - **Tests:** the lock-store races (and the new retention-under-hold races) also run on SQLite and MySQL 9.7.
 
 ### Fixed

@@ -308,30 +308,48 @@ Turn Messenger's own retry off for that message when the host has its own retry 
 `backup.retention.keep_last` / `max_age_days` prune `storage_dir` after each successful backup. For remote copies,
 call `RetentionPlanner::plan($items, new RetentionPolicy(keepLast: 7), $justCreatedId, $now)`: a pure function that
 never returns the backup just created or the newest successful one, and returns nothing when the run failed. It also
-supports daily / weekly / monthly buckets (`keepDaily`, `keepWeekly`, `keepMonthly`).
+supports daily / weekly / monthly buckets (`keepDaily`, `keepWeekly`, `keepMonthly`). `plan()` never asks the retention
+hook: when you delete what it returns yourself, call `RetentionSuspensionInterface::suspended()` before each delete and
+stop when it answers `true` or throws (see below).
 
 #### Suspending the retention (1.44+)
 
 Alias `Nowo\SiteBackupBundle\Contract\RetentionSuspensionInterface` to your service to suspend the retention, for
-example while an instance-wide legal hold is active. `suspended(): bool` is asked once per run, and never between
-runs (worker-safe):
+example while an instance-wide legal hold is active. `suspended(): bool` is asked during each run and the answer is
+never kept (worker-safe):
 
-- **Local retention.** After a backup, and only when the policy would delete something, the hook is asked under the
-  operation lock the backup holds. While it answers `true`, nothing is deleted. One `info` line,
+- **Local retention.** After a backup, and only when the policy would delete something, the hook is asked once, under
+  the operation lock the backup holds. While it answers `true`, nothing is deleted. One `info` line,
   `SiteBackup: retention suspended.`, carries `kept` (the number of backups the policy dropped) and `backup_id`.
-- **Remote prune.** `RemoteBackupPublisher::prune()` asks the same way. While suspended it deletes nothing, logs the
-  same line and returns `PruneReport::$kept`.
+- **Remote prune.** `RemoteBackupPublisher::prune()` asks before **each** archive it deletes (the sidecar goes with its
+  archive). Once suspended it deletes nothing more, logs the same line and returns `PruneReport::$kept`, the archives
+  it would still have deleted; `$deletedKeys` lists those already gone. It holds **no** operation lock.
 - **Manual delete.** `SiteBackupManagerInterface::deleteBackup()` (the panel's Delete) asks after it takes the
   operation lock. While suspended it throws `Exception\BackupDeletionRefusedException`. Its message is neutral and
   never gives the reason. The panel shows "This backup cannot be deleted right now. Nothing was changed." with HTTP
   403, so map it to your own wording.
 - **Fail closed.** If the hook throws, the run counts as suspended. One warning names the exception class only.
 - **No hook.** The default, `Retention\NeverSuspendedRetention`, is never suspended, so the behaviour is the same as
-  in 1.43.
+  in 1.43. A `RemoteBackupPublisher` you build by hand has no hook either unless you pass `$retentionSuspension`:
+  pass it, or ask the hook yourself before you call `prune()`.
+
+**The window that remains.** The answer and the delete that follows are not one atomic step. A hold placed in between
+does not save the archive a remote prune is deleting at that moment (one per running prune), nor the backups of a
+local retention run that already has its answer. Place the hold first, then wait until the running backups and prunes
+have ended before you rely on it. The local runs hold the operation lock; the remote prune does not, so the lock says
+nothing about it.
+
+**Outside the suspension.** The hook only covers deletes made by the bundle: not a lifecycle or expiry rule of the
+bucket, not what you delete yourself (for example the result of `orphans()`), and not files removed by hand. See
+[REMOTE-TARGETS.md](REMOTE-TARGETS.md#suspended-retention-144).
 
 When the hook answers `false` again, the next run prunes as usual. Nothing is migrated or kept between runs. The
 plaintext copies of imported archives (`delete_after_restore`) are still removed after their restore, because they are
-transient copies and not retained backups.
+transient copies and not retained backups. An imported copy that was **never restored** is not removed, and it cannot
+be deleted by hand during a hold: `deleteBackup()` refuses it like any other backup, so the plaintext stays in
+`storage_dir` until the hold ends. An import can also be the only copy left when its source archive is gone: check
+that the source still exists before you restore it, or import it with `--keep-after-restore`
+(`ImportOptions::$deleteAfterRestore = false`).
 
 ```php
 use Nowo\SiteBackupBundle\Contract\RetentionSuspensionInterface;
@@ -1080,12 +1098,18 @@ final readonly class OpsVaultGate implements PanelAccessGateInterface
 - *Reacting to backups*: subscribe to the events in `Nowo\SiteBackupBundle\Event\SiteBackupEvents`
   (`BackupCreatedEvent`, `BackupFailedEvent`, `RestoreCompletedEvent`, `RestoreFailedEvent`, `RemoteBackupUploadedEvent`,
   `SetupCompletedEvent`, …) and translate them into your own notifications or audit records.
-  `DatabaseImportedEvent` (1.44+) is dispatched when the bundle wrote the database: `restoreChain()` and
+  `DatabaseImportedEvent` (1.44+) is dispatched when the bundle ran a database import: `restoreChain()` and
   `nowo:site-backup:restore-chain` (source `restore_chain`, reference: the head backup id),
   `nowo:site-backup:db-import` (`db_import`, reference: the dump's basename) and the setup wizard's `sql_file` step
   (`setup_sql_file`, reference: the step id; once per run, not once per file). It is also dispatched when the import
-  failed after it may have written something (`isPartial()`). Listen to it to invalidate process caches over the
-  database, such as Instance Settings or Cookie Consent snapshots in a FrankenPHP worker. The full restore
+  stopped after the client started, whatever stopped it (`isPartial()`: a client error, a timeout, a lost operation
+  lock). It is not dispatched when the database was not touched: a chain without a dump or binary logs, a missing file,
+  a refused client or an invalid URL. A listener that throws changes nothing in the result of the import, its history or
+  its clean-up; the failure is logged with the exception class only (listeners after it may not run).
+  Listen to it to invalidate caches over the database. The event only reaches the listeners of **its own process**:
+  `db-import` and `restore-chain` are CLI processes, so a listener that clears a variable, a static or APCu there does
+  not reach the FrankenPHP workers. Write a shared version or marker (a row, a Redis key, a file) that the workers
+  compare before they use their snapshot. The full restore
   (`restore()`) does not write the database: it leaves the dump for the `sql_file` step, which dispatches the event.
   The `bootstrap_mode` step only records the choice.
   Failure events carry a redacted, capped message (`BackupFailedEvent::getMessage()`, `RestoreFailedEvent::getError()`,

@@ -59,6 +59,21 @@ $orphans = $publisher->orphans($target, 'backups/prod/');
   compromised credential) can reach**: then unsigned or forged sidecars are ignored. Prefer bucket policies that deny
   writes to everything but the backup job, and object lock / versioning so a deleted backup can be recovered.
 
+## Suspended retention (1.44+)
+
+While the host's `RetentionSuspensionInterface` answers `true`, `prune()` deletes nothing. The hook is asked before each
+archive, so a hold placed while a prune runs keeps the rest; at most the archive being deleted at that moment (with its
+sidecar) still goes. In a prefix with chains the newest archive is deleted first, so a prune that stops half-way never
+leaves an incremental without its full backup. See [USAGE.md](USAGE.md#suspending-the-retention-144).
+
+The suspension does **not** cover:
+
+- **Lifecycle or expiry rules of the bucket.** The storage applies them without asking the bundle. For a legal hold,
+  suspend those rules or use the storage's object lock.
+- **Your own deletes**, for example of the result of `orphans()`, which only lists objects and never asks the hook, or
+  of what `RetentionPlanner::plan()` returns. Ask the hook before each of them.
+- **A `RemoteBackupPublisher` built by hand** without `$retentionSuspension`: it is never suspended.
+
 ## Remote restore drill (1.41+)
 
 `RemoteRestoreDrillInterface` / `nowo:site-backup:drill --remote|--run` read archives back through the same interface

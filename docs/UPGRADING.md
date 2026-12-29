@@ -163,9 +163,14 @@ No breaking change, no configuration change and no database change.
   [USAGE.md](USAGE.md#suspending-the-retention-144). Without an alias nothing changes. While it is suspended:
   - `deleteBackup()` throws `BackupDeletionRefusedException`, and the panel answers 403;
   - `PruneReport` has a new `kept` property (the constructor argument is optional).
-- **`DatabaseImportedEvent`.** Listen to it to invalidate process caches after `restoreChain()`, `db-import` or the
-  setup `sql_file` step. `DatabaseImportCommand`, `SqlFileStep` and `SetupStepFactory` take an optional event
-  dispatcher as their last constructor argument; the bundle wires it.
+- **`DatabaseImportedEvent`.** Listen to it to invalidate caches after `restoreChain()`, `db-import` or the setup
+  `sql_file` step. The CLI commands run in their own process: write a shared version or marker to reach the FrankenPHP
+  workers. `DatabaseImportCommand`, `SqlFileStep` and `SetupStepFactory` take an optional event dispatcher and an
+  optional logger as their last constructor arguments; the bundle wires them.
+- **Your own deletes.** `RetentionPlanner::plan()` and a `RemoteBackupPublisher` built by hand do not ask the hook, and
+  bucket lifecycle rules are outside it. See [REMOTE-TARGETS.md](REMOTE-TARGETS.md#suspended-retention-144).
+- **Prune order.** In a prefix with chains, `RemoteBackupPublisher::prune()` now deletes the newest archive first, like
+  the local retention. `PruneReport::$deletedKeys` follows that order.
 - **Translations.** There is a new key, `panel.error.deletion_refused`, in every shipped locale (en, es, fr, it, pt,
   de, nl).
 
