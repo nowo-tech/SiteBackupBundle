@@ -93,6 +93,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **`RemoteBackupPublisher::prune()` with a `$filter`** keeps a backup while an incremental that depends on it is still
+  in the prefix, also when the filter rejects that incremental (for example after its plan was deleted or got another
+  base). This applies along the whole chain, down to the full backup. The archives kept this way are in
+  `PruneReport::$errors` as `DependentNotDeleted`, not in `kept`. An archive the filter rejects is never deleted.
+- **`prune()` with one backup under several keys of the prefix:** every copy counts as a dependent, so the backup it
+  needs stays until the last copy is gone. All the copies of a dropped backup go in the same run, and each key is
+  reported once.
+- **`prune()` with a parent dated like its incremental or after it** (same second, clock skew): the incremental now goes
+  first, so both are deleted in the same run. The parent used to be reported as `DependentNotDeleted` without a failed
+  delete.
+
 ## [1.44.0] - 2026-12-30
 
 ### Added
