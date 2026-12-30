@@ -150,6 +150,7 @@ use function is_bool;
 use function is_int;
 use function is_string;
 use function rtrim;
+use function sprintf;
 use function trigger_deprecation;
 use function trim;
 
@@ -328,6 +329,13 @@ final class SiteBackupExtension extends Extension implements PrependExtensionInt
         $configuration = new Configuration();
         $config        = $this->processConfiguration($configuration, $configs);
 
+        if (!is_bool($config['security']['allow_unauthenticated'])) {
+            throw self::literalOnly('security.allow_unauthenticated', 'literal true or false', 'bool');
+        }
+        if (!is_int($config['subscriber_priority'])) {
+            throw self::literalOnly('subscriber_priority', 'literal number', 'int');
+        }
+
         $loader = new YamlFileLoader($container, new FileLocator(__DIR__ . '/../Resources/config'));
         $loader->load('services.yaml');
 
@@ -367,7 +375,7 @@ final class SiteBackupExtension extends Extension implements PrependExtensionInt
 
         if (
             (bool) $config['panel']['enabled']
-            && !$config['security']['allow_unauthenticated']
+            && $config['security']['allow_unauthenticated'] !== true
             && !$this->isSecurityBundleAvailable($container)
         ) {
             throw new LogicException('NowoSiteBackupBundle panel requires symfony/security-bundle when security.allow_unauthenticated is false.');
@@ -396,6 +404,15 @@ final class SiteBackupExtension extends Extension implements PrependExtensionInt
         $this->configureTimeLimit($container, $config);
         $this->configureSecurityGuard($container, $config);
         $this->configureDatabaseDump($container, $config);
+    }
+
+    /**
+     * Options that decide what the container holds: an environment variable is a placeholder string here, so its value is
+     * not known.
+     */
+    private static function literalOnly(string $path, string $expected, string $type): InvalidConfigurationException
+    {
+        return new InvalidConfigurationException(sprintf('"%s.%s" must be a %s (or a %%parameter%% that holds one): it is read while the container is built, so an environment variable such as "%%env(%s:NAME)%%" cannot change it. To set it per environment, use when@<env> or config/packages/<env>/.', Configuration::ALIAS, $path, $expected, $type));
     }
 
     /**
@@ -642,7 +659,7 @@ final class SiteBackupExtension extends Extension implements PrependExtensionInt
         $backup   = $config['backup'];
         $database = $backup['database'];
         $timeout  = (int) $config['process_timeout'];
-        $skipSsl  = (bool) $database['skip_ssl_verify_server_cert'];
+        $skipSsl  = $database['skip_ssl_verify_server_cert'];
         $url      = (string) $database['url'];
 
         foreach ($backup['include_paths'] as $path) {
@@ -976,7 +993,7 @@ final class SiteBackupExtension extends Extension implements PrependExtensionInt
         $container->register('nowo_site_backup.chain.importer', DumpImporter::class)
             ->setArgument('$databaseUrl', $restoreUrl)
             ->setArgument('$clientBinary', (string) $database['client_binary'])
-            ->setArgument('$skipSslVerifyServerCert', (bool) $database['skip_ssl_verify_server_cert'])
+            ->setArgument('$skipSslVerifyServerCert', $database['skip_ssl_verify_server_cert'])
             ->setArgument('$timeoutSeconds', $timeout)
             ->setArgument('$settings', $this->settingsReference());
 
@@ -1208,7 +1225,7 @@ final class SiteBackupExtension extends Extension implements PrependExtensionInt
             ->setArgument('$config', [
                 'id'       => 'nowo_site_backup_login',
                 'policy'   => (string) ($throttle['policy'] ?? 'fixed_window'),
-                'limit'    => (int) ($throttle['limit'] ?? 5),
+                'limit'    => $throttle['limit'] ?? 5,
                 'interval' => (string) ($throttle['interval'] ?? '15 minutes'),
             ])
             ->setArgument('$storage', new Reference(self::LOGIN_LIMITER_STORAGE_ID))
@@ -1250,7 +1267,7 @@ final class SiteBackupExtension extends Extension implements PrependExtensionInt
             return;
         }
 
-        if ((bool) ($security['allow_unauthenticated'] ?? false)) {
+        if (($security['allow_unauthenticated'] ?? false) === true) {
             $accessCheckerId = 'nowo_site_backup.access_checker.allow_all';
             $container->setDefinition($accessCheckerId, new Definition(AllowAllSiteBackupAccessChecker::class));
         } else {
@@ -1325,7 +1342,7 @@ final class SiteBackupExtension extends Extension implements PrependExtensionInt
             ->setArgument('$exclusionMatcher', new Reference(SiteBackupExclusionMatcher::class))
             ->setArgument('$twig', new Reference('twig', ContainerBuilder::IGNORE_ON_INVALID_REFERENCE))
             ->setArgument('$template', $config['templates']['restore_page'])
-            ->setArgument('$statusCode', (int) $config['status_code'])
+            ->setArgument('$statusCode', $config['status_code'])
             ->setArgument('$panelPathPrefix', $config['panel']['path_prefix'])
             ->setArgument('$defaultMessage', $config['default_message'] !== '' && $config['default_message'] !== null
                 ? (string) $config['default_message']
@@ -1338,7 +1355,7 @@ final class SiteBackupExtension extends Extension implements PrependExtensionInt
         $definition->addTag('kernel.event_listener', [
             'event'    => 'kernel.request',
             'method'   => 'onKernelRequest',
-            'priority' => (int) $config['subscriber_priority'],
+            'priority' => $config['subscriber_priority'],
         ]);
     }
 
@@ -1414,7 +1431,7 @@ final class SiteBackupExtension extends Extension implements PrependExtensionInt
             ->setArgument('$pathPrefix', $config['panel']['path_prefix'])
             ->setArgument('$csrfTokenManager', new Reference(CsrfTokenManagerInterface::class, ContainerBuilder::IGNORE_ON_INVALID_REFERENCE))
             ->setArgument('$accessChecker', new Reference(SiteBackupAccessCheckerInterface::class))
-            ->setArgument('$allowUnauthenticated', (bool) $config['security']['allow_unauthenticated'])
+            ->setArgument('$allowUnauthenticated', $config['security']['allow_unauthenticated'] === true)
             ->setArgument('$translator', new Reference('translator', ContainerBuilder::IGNORE_ON_INVALID_REFERENCE))
             ->setArgument('$view', new Reference(SiteBackupView::class))
             // 1.35.2+: the configured service itself; PortAliasValidityPass drops the port alias it does not implement.
@@ -1600,7 +1617,7 @@ final class SiteBackupExtension extends Extension implements PrependExtensionInt
             ->setArgument('$shortCircuitWhenDone', (bool) ($setup['short_circuit_when_done'] ?? true))
             ->setArgument('$markers', new Reference(SetupMarkerManager::class))
             ->setArgument('$durableDoneStore', new Reference(DurableSetupDoneStoreInterface::class))
-            ->setArgument('$reopenWhenDetectorRequires', (bool) ($setup['reopen_when_detector_requires'] ?? false))
+            ->setArgument('$reopenWhenDetectorRequires', $setup['reopen_when_detector_requires'] ?? false)
             ->setArgument('$reopener', new Reference(SetupWizardReopener::class))
             ->setArgument('$logger', new Reference('logger', ContainerBuilder::IGNORE_ON_INVALID_REFERENCE));
 
@@ -1712,7 +1729,7 @@ final class SiteBackupExtension extends Extension implements PrependExtensionInt
                 $sub->addTag('kernel.event_listener', [
                     'event'    => 'kernel.request',
                     'method'   => 'onKernelRequest',
-                    'priority' => $gate === 'guests_and_admins' ? self::SETUP_GATE_AFTER_FIREWALL_PRIORITY : (int) $config['subscriber_priority'] - 1,
+                    'priority' => $gate === 'guests_and_admins' ? self::SETUP_GATE_AFTER_FIREWALL_PRIORITY : $config['subscriber_priority'] - 1,
                 ]);
             }
         }

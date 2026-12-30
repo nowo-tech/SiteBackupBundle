@@ -94,6 +94,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **`security.allow_unauthenticated` and `subscriber_priority` take a literal value.** They are read while the container is
+  built, so the value of an environment variable (`%env(bool:NAME)%`) was not taken into account. The build now stops with a
+  message that names the option. A literal, or a `%parameter%` that holds a literal, works as before. See
+  [UPGRADING](UPGRADING.md#unreleased).
+- **Options given as an environment variable** follow it at run time: `backup.database.skip_ssl_verify_server_cert`,
+  `setup.reopen_when_detector_requires`, `security.login_throttle.limit` and `status_code`. Before, a switch counted as `true`
+  and a number as `0`.
+
 ## [1.44.1] - 2026-12-30
 
 ### Fixed

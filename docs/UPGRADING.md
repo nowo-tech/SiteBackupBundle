@@ -149,6 +149,38 @@
 
 ## Unreleased
 
+From **1.44.1**. No database schema change. Nothing to do when the options below are unset, literals or a `%parameter%` that
+holds a literal.
+
+**`security.allow_unauthenticated` as an environment variable** (`%env(bool:NAME)%`), directly or through a parameter: the
+build now stops with `"nowo_site_backup.security.allow_unauthenticated" must be a literal true or false`. The option counted as
+`true` whatever the variable said, also when `security.access_checker` was set: the panel asked only its password, not your
+roles or your checker. Remove the option, or write the value in the environment that needs it:
+
+```yaml
+when@dev:
+    nowo_site_backup:
+        security:
+            allow_unauthenticated: true # local demos only
+```
+
+**Users without the right role get 403 from the panel from now on.** Check the backup history for actions you do not know. Clear
+and warm up the cache of each environment before you deploy.
+
+**`subscriber_priority` as an environment variable** also stops the build: write the number.
+
+**These options now follow the variable at run time.** Until now the value was not taken into account, or the build
+stopped with `Environment variables "bool:NAME" are never used`. The variable must exist in
+every environment: if it does not, the page or command that needs it fails with `Environment variable not found`. Text that is
+not a boolean counts as `false`.
+
+| Key | Until now, with an environment variable | From now on |
+| --- | --- | --- |
+| `backup.database.skip_ssl_verify_server_cert` | `true`: the certificate of the database server was not verified | The value of the variable. **With `false`, backups, restores and drills stop if the client does not trust the certificate:** try one before you deploy |
+| `setup.reopen_when_detector_requires` | `true`: a detector could re-open the finished wizard | The value of the variable |
+| `security.login_throttle.limit` | `0`: a panel login ended in an error 500 | The value of the variable, 1 or more. With 0 or less a login still ends in an error 500 |
+| `status_code` | The build stopped, or `0` | The value of the variable, 400 to 599. The range is not checked for a variable |
+
 ## To 1.44.1
 
 From **1.44.0**:

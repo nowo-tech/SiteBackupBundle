@@ -1,0 +1,10 @@
+parameters:
+    app.open: false
+
+nowo_site_backup:
+    security:
+        allow_unauthenticated: '%app.open%'
+
+when@on:
+    parameters:
+        app.open: true
