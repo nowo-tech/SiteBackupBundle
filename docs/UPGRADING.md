@@ -184,6 +184,12 @@ drill sessions are written to the binary log again**, in the local drill, the re
 (`backup.drill.database_url`). They reach the replicas and the binlog incrementals. If you relied on the old behaviour, set the
 variable to `true` before you deploy.
 
+**Check `backup.signing.required` if you give it as an environment variable.** `0`, `false`, `no` and `off` still turn it
+off, and `1` or `true` still turn it on. **With an empty value, a typo, or a variable that is not defined (with `default:`),
+the behaviour changes:** it counted as `false`; now it counts as an option that is not set, so the signature is required once
+a secret or public key is configured. Verify, import and prune then refuse unsigned backups. If you want to accept them, set
+the variable to `false`.
+
 **These options now follow the variable at run time.** Until now the value was not taken into account, or the build
 stopped with `Environment variables "bool:NAME" are never used`. The variable must exist in
 every environment: if it does not, the page or command that needs it fails with `Environment variable not found`. Text that is

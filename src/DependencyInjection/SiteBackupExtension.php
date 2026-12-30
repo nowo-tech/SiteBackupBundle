@@ -765,7 +765,7 @@ final class SiteBackupExtension extends Extension implements PrependExtensionInt
             ->setArgument('$secretKey', $signing['secret_key'])
             ->setArgument('$keyId', (string) $signing['key_id'])
             ->setArgument('$publicKeys', $signing['public_keys'])
-            ->setArgument('$required', $signing['required']);
+            ->setArgument('$required', OnUnlessFalseEnvVarProcessor::protect($container, $signing['required']));
 
         $statsLockWait = $backup['drill']['stats_lock_wait_timeout'];
         $container->register(TableStatsCollector::class, TableStatsCollector::class)

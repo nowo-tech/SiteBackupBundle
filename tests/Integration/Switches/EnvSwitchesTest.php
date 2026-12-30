@@ -302,6 +302,59 @@ final class EnvSwitchesTest extends TestCase
     }
 
     /**
+     * @return iterable<string, array{string, string|null, bool, bool}> variable, value, required with a key, without
+     */
+    public static function signatures(): iterable
+    {
+        foreach (['0', 'false', 'no', 'off', ' FALSE '] as $value) {
+            yield '"' . $value . '"' => [self::SWITCH, $value, false, false];
+        }
+        foreach (['1', 'true', 'yes', 'on', '2'] as $value) {
+            yield '"' . $value . '"' => [self::SWITCH, $value, true, true];
+        }
+        foreach (['', ' ', 'flase', 'null', 'none'] as $value) {
+            yield 'as not set: "' . $value . '"' => [self::SWITCH, $value, true, false];
+        }
+        yield 'not defined, with default:' => ['%env(bool:default::NOWO_TEST_SWITCH)%', null, true, false];
+        yield 'defined, with default:' => ['%env(bool:default::NOWO_TEST_SWITCH)%', 'off', false, false];
+        yield 'not: with a typo' => ['%env(not:NOWO_TEST_SWITCH)%', 'flase', true, true];
+        yield 'not: with 1' => ['%env(not:NOWO_TEST_SWITCH)%', '1', false, false];
+    }
+
+    /**
+     * Unsigned backups are accepted only when the variable says so. Empty text and typos leave the default: required once
+     * a key is configured.
+     */
+    #[DataProvider('signatures')]
+    public function testSigningRequiredIsOffOnlyWhenTheVariableSaysSo(string $variable, ?string $value, bool $withKey, bool $withoutKey): void
+    {
+        self::setVariable($value);
+        foreach ([[['key' => base64_encode(str_repeat('k', 32))], $withKey], [[], $withoutKey]] as [$keys, $expected]) {
+            (new Filesystem())->remove(SwitchesKernel::root());
+            $signer = $this->container(['backup' => ['signing' => ['public_keys' => $keys, 'required' => $variable]]])->get(BackupSigner::class);
+            self::assertInstanceOf(BackupSigner::class, $signer);
+            self::assertSame($expected, $signer->isRequired(), $keys === [] ? 'without a key' : 'with a key');
+        }
+    }
+
+    public function testSigningRequiredAsALiteral(): void
+    {
+        $keys = ['key' => base64_encode(str_repeat('k', 32))];
+        foreach ([[false, false], [true, true], [null, true]] as [$literal, $expected]) {
+            (new Filesystem())->remove(SwitchesKernel::root());
+            $signer = $this->container(['backup' => ['signing' => ['public_keys' => $keys, 'required' => $literal]]])->get(BackupSigner::class);
+            self::assertInstanceOf(BackupSigner::class, $signer);
+            self::assertSame($expected, $signer->isRequired());
+        }
+    }
+
+    public function testSigningRequiredNeedsTheVariableWithoutADefault(): void
+    {
+        $this->expectException(EnvNotFoundException::class);
+        $this->container(['backup' => ['signing' => ['required' => self::SWITCH]]])->get(BackupSigner::class);
+    }
+
+    /**
      * Secrets, URLs, paths and the rest of the options that applications give as environment variables keep building.
      */
     public function testTheUsualVariablesOfAnApplicationStillBuild(): void

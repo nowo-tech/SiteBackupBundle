@@ -108,6 +108,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `backup.database.skip_ssl_verify_server_cert`, `enabled`, the `setup.*` switches,
   `security.login_throttle.limit` and `status_code`. Before, a switch counted as `true` and a number as `0`. The list is in
   [UPGRADING](UPGRADING.md#unreleased).
+- **`backup.signing.required` given as an environment variable is off only when the variable says so** (`0`, `false`, `no`,
+  `off`). Empty text, or text that is not a boolean, now counts as an option that is not set: the signature is required once
+  a key is configured. Before, it counted as `false`.
 
 ## [1.44.1] - 2026-12-30
 
