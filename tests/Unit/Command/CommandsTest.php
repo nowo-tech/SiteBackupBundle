@@ -50,6 +50,7 @@ final class CommandsTest extends TestCase
         self::assertStringContainsString('$', $tester->getDisplay());
 
         $empty = new CommandTester(new HashPasswordCommand());
+        $empty->setInputs(['']);
         self::assertSame(Command::FAILURE, $empty->execute([]));
     }
 
