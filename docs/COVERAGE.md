@@ -16,7 +16,7 @@
 
 Run `make test-coverage` and read the summary from `coverage-php.txt` / Clover `coverage.xml`.
 
-1.42.0 branch head (local `make coverage-check`, 2026-12-13): **99.14%** Lines (11734/11836) with 2105 PHPUnit tests. Last CI Code Coverage job on a tag (v1.41.1, 2026-12-01): 99.18% (11434/11529, 2076 tests).
+1.44.1 (CI Code Coverage job on `main`, 2026-12-30): **99.22%** Lines (12160/12256) with 2372 PHPUnit tests (92 skipped).
 
 ## Justified residual branches
 

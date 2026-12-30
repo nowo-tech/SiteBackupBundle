@@ -1,5 +1,16 @@
 # Archive encryption (1.29+)
 
+## Table of contents
+
+- [Model](#model)
+- [Formats](#formats)
+- [age (tar.gz / sql.gz) — image requirement](#age-targz--sqlgz--image-requirement)
+- [Key derivation caveat (zip)](#key-derivation-caveat-zip)
+- [What the encryption does not hide](#what-the-encryption-does-not-hide)
+- [Integrity](#integrity)
+- [Signatures (optional, EO-M2)](#signatures-optional-eo-m2)
+- [Restore](#restore)
+
 ## Model
 
 - **The archive password is the encryption.** The bundle never generates, stores or logs it; the host keeps it in its

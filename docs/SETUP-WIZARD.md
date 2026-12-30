@@ -14,6 +14,7 @@
 - [Wizard engine](#wizard-engine)
   - [Contracts](#contracts)
 - [Built-in step types](#built-in-step-types)
+  - [Host step types (1.35+)](#host-step-types-135)
 - [Tabs, checkers, and advance mode](#tabs-checkers-and-advance-mode)
   - [Reusable Twig (REQ-TWIG-001 / REQ-UI-001)](#reusable-twig-req-twig-001--req-ui-001)
 - [Configuration (polyvalent)](#configuration-polyvalent)

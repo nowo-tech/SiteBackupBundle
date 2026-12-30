@@ -144,7 +144,7 @@ make release-check
 
 ## Tests and coverage
 - Tests: PHPUnit (PHP)
-- PHP: **99.14%** Lines (11734/11836; 2105 PHPUnit tests, 1.42.0 branch head, local run 2026-12-13; v1.41.1 CI: 99.18%; gate ≥ **99%** via `make coverage-check`)
+- PHP: **99.22%** Lines (12160/12256; 2372 PHPUnit tests, 92 skipped; CI Code Coverage job of 1.44.1, 2026-12-30; gate ≥ **99%** via `make coverage-check`)
 - Residual OS/defensive branches: see [docs/COVERAGE.md](docs/COVERAGE.md)
 
 ## License and author
