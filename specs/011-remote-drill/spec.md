@@ -3,7 +3,7 @@
 **Feature Branch**: `feat/1.41.0-remote-drill`  
 **Created**: 2026-12-01  
 **Status**: Implemented (Unreleased, planned 1.41.0)  
-**Input**: Beacon request 2026-12-01 (DEVOPS postponed the production restore drill). `nowo:site-backup:drill <id>` only sees archives in `storage_dir`. Production plans store encrypted archives on a remote target, and the archive password is in a key escrow. The host exposes "Drill this run" on a run row, and Beacon builds the UI and the approval step.
+**Input**: host application request 2026-12-01 (DEVOPS postponed the production restore drill). `nowo:site-backup:drill <id>` only sees archives in `storage_dir`. Production plans store encrypted archives on a remote target, and the archive password is in a key escrow. The host exposes "Drill this run" on a run row, and the host application builds the UI and the approval step.
 
 **Related docs**: [`docs/USAGE.md`](../../docs/USAGE.md#remote-restore-drill-141), [`docs/CONFIGURATION.md`](../../docs/CONFIGURATION.md), [`docs/SECURITY.md`](../../docs/SECURITY.md#threat-model), [`docs/CONCURRENCY.md`](../../docs/CONCURRENCY.md), [`docs/UPGRADING.md`](../../docs/UPGRADING.md#unreleased)
 

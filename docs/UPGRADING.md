@@ -239,7 +239,7 @@ From **1.41.x**:
 composer update nowo-tech/site-backup-bundle
 ```
 
-No breaking change. Restore drills of busy databases (Beacon/DEVOPS, first production remote drill):
+No breaking change. Restore drills of busy databases (the host application/DEVOPS, first production remote drill):
 
 - **Snapshot statistics.** Backups with `recordTableStats` now read the table statistics before and after the dump and
   count the rows in the dump file; the MANIFEST gains `table_stats_snapshot` next to the unchanged `table_stats`. The
@@ -513,7 +513,7 @@ From **1.37.1**:
 composer update nowo-tech/site-backup-bundle
 ```
 
-Requires `nowo-tech/ui-kit-bundle` **^2.66** (form actions order, Beacon UX-017): the create-backup form puts Cancel
+Requires `nowo-tech/ui-kit-bundle` **^2.66** (form actions order, the host application UX-017): the create-backup form puts Cancel
 first, then the primary. UiKit's `theme.form_actions_order: primary_first` restores the old order host-wide.
 
 If your host mapping still sets the ORM mapping `alias` option (deprecated since DoctrineBundle 3.4), remove it: hosts using the `Xxx:` short alias must use FQCNs. The bundle's own mappings carry no `alias`.
@@ -818,7 +818,7 @@ requests. Review [SECURITY](SECURITY.md#gate-audience-setupgate-131).
 
 **Before you tag a detector `reopen: true`:** it must return `false` when it cannot decide. Do **not** mark a detector
 `reopen: true` while it returns `true` on errors (for example `catch (Throwable) { return true; }` as a "cold start"
-guess): it would let any request during a database error reopen the wizard of a live site. Beacon's
+guess): it would let any request during a database error reopen the wizard of a live site. The host application's
 `PlatformCatalogsSetupNeedDetector` does that today; change its `catch` to `return false` (or let it throw: a throwing
 reopen detector counts as "not required" and is logged) before tagging it. The reopen pass runs only on a main
 `GET` / `HEAD` outside the setup, panel and excluded paths, and a wizard step must clear the condition, or the wizard

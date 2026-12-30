@@ -205,7 +205,7 @@ Given `setup.profiles` without the `setup.default_profile` key, When the contain
 - Profiles for backup / restore state (global; REQ-CFG-001 applies to the setup wizard only)
 - Orphan reaping outside Linux (no `/proc`: only the direct subprocess is stopped)
 - Offsite object-storage adapters (pluggable later)
-- Host-app visual theme (Beacon-style UI lives in the consuming app via Twig overrides)
+- Host-app visual theme (host-style UI lives in the consuming app via Twig overrides)
 
 ## Key entities
 

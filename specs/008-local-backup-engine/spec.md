@@ -3,8 +3,8 @@
 **Feature Branch**: `feat/1.28.0-local-engine`  
 **Created**: 2026-11-04  
 **Status**: Implemented (proposed **v1.28.0**)  
-**Origin**: symfony-beacon request `2026-11-04-site-backup-scheduled-remote` (items 1, 2, 3 without passwords, 5, 7,
-8), Beacon spec 203 block B0, contract "SiteBackupBundle 1.28 – 1.30" v1.0 (Beacon Q-B1 … Q-B9 and owner Q-O1 … Q-O7
+**Origin**: host application request `2026-11-04-site-backup-scheduled-remote` (items 1, 2, 3 without passwords, 5, 7,
+8), host application spec 203 block B0, contract "SiteBackupBundle 1.28 – 1.30" v1.0 (the host application Q-B1 … Q-B9 and owner Q-O1 … Q-O7
 decided 2026-11-04). Owner decision D-20261104-15: no secret ever goes into an archive; keys and passwords are kept
 apart from the backups.
 
