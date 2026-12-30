@@ -2,6 +2,15 @@
 
 The bundle ships the interface and the upload / verify / retention logic; the host ships the storage client.
 
+## Table of contents
+
+- [Implement `BackupRemoteTargetInterface`](#implement-backupremotetargetinterface)
+- [Flysystem](#flysystem)
+- [Signatures (optional)](#signatures-optional)
+- [Publish, verify, prune](#publish-verify-prune)
+- [Suspended retention (1.44+)](#suspended-retention-144)
+- [Remote restore drill (1.41+)](#remote-restore-drill-141)
+
 ## Implement `BackupRemoteTargetInterface`
 
 ```php

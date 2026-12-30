@@ -185,7 +185,7 @@ Given `setup.profiles` without the `setup.default_profile` key, When the contain
 
 | ID | Criterion |
 | --- | --- |
-| SC-INV-001 | `code-inventory.md` lists 100% of production sources under `src/` — **164/164** (PHP, config YAML, Twig views, translations; audited 2026-10-29), grouped by domain |
+| SC-INV-001 | `code-inventory.md` lists 100% of production sources under `src/` — **336/336** (PHP, config YAML, Twig views, translations; audited 2026-12-30), grouped by domain |
 | SC-TEST-001 | PHPUnit Lines coverage ≥ 99% (`make coverage-check`) |
 | SC-SEC-001 | Panel denied without hash; CSRF required for POSTs |
 | SC-SETUP-001 | Incomplete progress detector + doctrine/chain storage covered by unit tests |
@@ -261,3 +261,8 @@ Areas introduced by releases after the baseline review; each requirement names t
 - **FR-REMOTE-001** `src/Remote/`: Remote storage for backups, implemented by the host (1.29+): S3 through its own client, SFTP, a Flysystem filesystem… The bundle ships no network client of its own.
 - **FR-RETENTION-001** `src/Retention/`: One backup as the retention planner sees it (local artifact or remote object).
 - **FR-SIGNING-001** `src/Signing/`: Optional Ed25519 signature of a backup's sidecar fields (1.29+, owner decision Q-O3: shipped, off by default).
+
+### Requirements added for 1.44
+
+- **FR-RETENTION-002** Retention suspension hook: `Contract\RetentionSuspensionInterface::suspended()` (default `Retention\NeverSuspendedRetention`, never suspended). While it is true no backup is pruned (local retention and remote prune) and a manual delete through the bundle is refused with `Exception\BackupDeletionRefusedException`. The answer is never kept; a hook that throws counts as suspended and logs one warning with the exception class only.
+- **FR-EVT-002** `Event\DatabaseImportedEvent` after a database import run by the bundle (`restore_chain`, `db_import`, `setup_sql_file`), also marked partial when the import stopped after the client started. A listener that throws does not change the result of the import; the failure is logged with the exception class only. The event carries no SQL, paths, credentials or row data.

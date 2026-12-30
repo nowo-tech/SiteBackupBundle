@@ -2,7 +2,7 @@
 
 **Baseline spec**: [`spec.md`](spec.md)  
 **Package**: `nowo-tech/site-backup-bundle`  
-**Last audited**: 2026-12-01 (1.41.0 remote drill, spec 011); 2026-11-20 (v1.37.0; earlier: 2026-11-16 sweep: 2026-11-01 baseline + later sources) (v1.26.0 + unreleased REQ-SEC-004 CG fix; features 002–007 included; feature IDs are prefixed with their spec number, e.g. `004 FR-PERF-001` → [`specs/004-worker-perf-dump-hardening/`](../004-worker-perf-dump-hardening/spec.md))
+**Last audited**: 2026-12-30 (1.44.1, sources of 1.42 to 1.44 added); 2026-12-01 (1.41.0 remote drill, spec 011); 2026-11-20 (v1.37.0; earlier: 2026-11-16 sweep: 2026-11-01 baseline + later sources) (v1.26.0 + unreleased REQ-SEC-004 CG fix; features 002–007 included; feature IDs are prefixed with their spec number, e.g. `004 FR-PERF-001` → [`specs/004-worker-perf-dump-hardening/`](../004-worker-perf-dump-hardening/spec.md))
 
 Every production source under `src/` is listed exactly once, grouped by domain (REQ-SPECKIT-001 / REQ-SPECKIT-003).
 
@@ -270,7 +270,7 @@ Every production source under `src/` is listed exactly once, grouped by domain (
 
 ## Sources added after the last baseline review (sweep 2026-11-16)
 
-These 121 `src/` files were added by releases after the last review. Each row maps the file to the requirement already used for its neighbours in the same directory; the description comes from the class docblock. With them, every file under `src/` is listed in this inventory.
+These `src/` files were added by releases after the last review. Each row maps the file to the requirement already used for its neighbours in the same directory; the description comes from the class docblock. With them, every file under `src/` is listed in this inventory.
 
 | Source file | Requirement IDs |
 | --- | --- |
@@ -428,6 +428,22 @@ These 121 `src/` files were added by releases after the last review. Each row ma
 | `Settings/SiteBackupSettings.php` | 010 FR-005, FR-006 |
 | `Settings/SiteBackupSettingsSection.php` | 010 FR-002 |
 
+## Sources added in 1.42 to 1.44
+
+| Source file | Requirement IDs |
+| --- | --- |
+| `Command/DrillProgressPrinter.php` | 012 FR-005 |
+| `Contract/RetentionSuspensionInterface.php` | FR-RETENTION-002 |
+| `Database/DumpRowCounter.php` | 012 FR-001, FR-003 |
+| `Drill/BeatingProgress.php` | 012 FR-005 |
+| `Drill/DrillProgressInterface.php` | 012 FR-005 |
+| `Drill/SnapshotTableStats.php` | 012 FR-001, FR-002, FR-003 |
+| `Event/DatabaseImportedEvent.php` | FR-EVT-002 |
+| `Event/DatabaseImportedNotifier.php` | FR-EVT-002 |
+| `Exception/BackupDeletionRefusedException.php` | FR-RETENTION-002 |
+| `Retention/NeverSuspendedRetention.php` | FR-RETENTION-002 |
+| `Retention/RetentionSuspension.php` | FR-RETENTION-002 |
+
 ## Coverage summary
 
 | Category | Files |
@@ -435,22 +451,23 @@ These 121 `src/` files were added by releases after the last review. Each row ma
 | Bundle & dependency injection | 6 |
 | Configuration & routing | 7 |
 | Attributes & exclusions | 4 |
-| Backup, database dump & restore | 14 |
+| Backup, database dump & restore | 17 |
 | Runtime: subprocess deadlines & log redaction | 2 |
-| Console commands | 10 |
+| Console commands | 11 |
 | HTTP controllers & request subscribers | 10 |
 | Domain events | 10 |
-| Security | 6 |
+| Security | 9 |
 | Forms | 11 |
 | Enums | 2 |
-| Setup wizard — core | 17 |
+| Setup wizard — core | 18 |
 | Setup wizard — cold start, detectors & worker memo | 10 |
 | Setup wizard — steps | 17 |
 | Setup wizard — progress storage | 8 |
 | Twig & UiKit page views | 5 |
 | Twig templates | 18 |
 | Translations | 7 |
-| Sources added after the baseline review (table above) | listed there |
-| **Total production sources** | **303** |
+| Sources added after the last baseline review (sweep 2026-11-16 table) | 153 |
+| Sources added in 1.42 to 1.44 | 11 |
+| **Total production sources** | **336** |
 
-Audit command: `git ls-files src | wc -l` → 303 (1.40.0).
+Audit command: `git ls-files src | wc -l` → 336 (1.44.1).
