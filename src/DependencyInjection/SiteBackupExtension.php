@@ -410,6 +410,7 @@ final class SiteBackupExtension extends Extension implements PrependExtensionInt
     {
         $security = $config['security'];
         $setup    = $config['setup'];
+        $guard    = $config['security_guard'];
         foreach ([
             'security.allow_unauthenticated'  => $security['allow_unauthenticated'],
             'security.password_protection'    => $security['password_protection'],
@@ -420,6 +421,12 @@ final class SiteBackupExtension extends Extension implements PrependExtensionInt
             'setup.durable_done.enabled' => $setup['durable_done']['enabled'],
             'setup.cold_start.enabled'   => $setup['cold_start']['enabled'],
             'bump_time_limit'            => $config['bump_time_limit'],
+            // An empty variable or a typo would turn a check off, so the switches of the guard are literals. Its values are not.
+            'security_guard.enabled'                   => $guard['enabled'],
+            'security_guard.require_setup_token'       => $guard['require_setup_token'],
+            'security_guard.require_panel_password'    => $guard['require_panel_password'],
+            'security_guard.check_app_secret'          => $guard['check_app_secret'],
+            'security_guard.check_password_hash_shape' => $guard['check_password_hash_shape'],
         ] as $path => $value) {
             if (!is_bool($value)) {
                 throw self::literalOnly($path, 'literal true or false', 'bool');
@@ -428,7 +435,7 @@ final class SiteBackupExtension extends Extension implements PrependExtensionInt
         foreach ([
             'subscriber_priority'                  => $config['subscriber_priority'],
             'conflict_response.status'             => $config['conflict_response']['status'],
-            'security_guard.app_secret_min_length' => $config['security_guard']['app_secret_min_length'],
+            'security_guard.app_secret_min_length' => $guard['app_secret_min_length'],
             'setup.worker_memo.schema_probe_ttl'   => $setup['worker_memo']['schema_probe_ttl'],
             'setup.worker_memo.progress_ddl_ttl'   => $setup['worker_memo']['progress_ddl_ttl'],
         ] as $path => $value) {
@@ -617,18 +624,16 @@ final class SiteBackupExtension extends Extension implements PrependExtensionInt
      */
     private function configureSecurityGuard(ContainerBuilder $container, array $config): void
     {
-        $guard        = $config['security_guard'] ?? [];
-        $guardEnabled = $guard['enabled'] ?? false;
-        if ($guardEnabled === false) {
+        $guard = $config['security_guard'] ?? [];
+        if (($guard['enabled'] ?? false) !== true) {
             return;
         }
 
-        $security   = $config['security'];
-        $customGate = is_string($security['access_gate'] ?? null) && $security['access_gate'] !== '';
-        // An environment variable in security_guard.* is a placeholder here: handed over, resolved at run time.
+        $security      = $config['security'];
+        $customGate    = is_string($security['access_gate'] ?? null) && $security['access_gate'] !== '';
         $hasPassword   = $config['panel']['enabled'] && ($security['password_protection'] ?? true) && !$customGate;
-        $checkPassword = $hasPassword ? $guard['require_panel_password'] : false;
-        $checkToken    = $config['setup']['enabled'] ? $guard['require_setup_token'] : false;
+        $checkPassword = $hasPassword && $guard['require_panel_password'];
+        $checkToken    = $config['setup']['enabled'] && $guard['require_setup_token'];
         $appSecret     = $guard['app_secret'] ?? null;
 
         $container->register(ProductionSecretsGuardSubscriber::class, ProductionSecretsGuardSubscriber::class)
@@ -648,7 +653,6 @@ final class SiteBackupExtension extends Extension implements PrependExtensionInt
             ->setArgument('$checkPasswordHashShape', $guard['check_password_hash_shape'] ?? true)
             ->setArgument('$extraSecrets', array_values($guard['extra_secrets'] ?? []))
             ->setArgument('$dsnCredentials', array_values($guard['dsn_credentials'] ?? []))
-            ->setArgument('$enabled', $guardEnabled)
             // REQ-SF-003: EventSubscriberInterface, tagged by autoconfigure.
             ->setAutoconfigured(true);
     }

@@ -69,7 +69,6 @@ final readonly class ProductionSecretsGuardSubscriber implements EventSubscriber
         private bool $checkPasswordHashShape = true,
         private array $extraSecrets = [],
         private array $dsnCredentials = [],
-        private bool $enabled = true,
     ) {
     }
 
@@ -105,7 +104,7 @@ final readonly class ProductionSecretsGuardSubscriber implements EventSubscriber
      */
     public function assertSafe(): void
     {
-        if (!$this->enabled || in_array($this->environment, $this->localEnvironments, true)) {
+        if (in_array($this->environment, $this->localEnvironments, true)) {
             return;
         }
 

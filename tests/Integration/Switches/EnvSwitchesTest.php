@@ -126,6 +126,11 @@ final class EnvSwitchesTest extends TestCase
         yield 'setup.durable_done.enabled' => [['setup' => ['durable_done' => ['enabled' => self::SWITCH]]], '"nowo_site_backup.setup.durable_done.enabled" must be a ' . $switch];
         yield 'security.password_protection' => [['security' => ['password_protection' => self::SWITCH]], '"nowo_site_backup.security.password_protection" must be a ' . $switch];
         yield 'security.login_throttle.enabled' => [['security' => ['login_throttle' => ['enabled' => self::SWITCH]]], '"nowo_site_backup.security.login_throttle.enabled" must be a ' . $switch];
+        yield 'security_guard.enabled' => [['security_guard' => ['enabled' => self::SWITCH]], '"nowo_site_backup.security_guard.enabled" must be a ' . $switch];
+        yield 'security_guard.require_setup_token' => [['security_guard' => ['enabled' => true, 'require_setup_token' => self::SWITCH]], '"nowo_site_backup.security_guard.require_setup_token" must be a ' . $switch];
+        yield 'security_guard.require_panel_password' => [['security_guard' => ['enabled' => true, 'require_panel_password' => self::SWITCH]], '"nowo_site_backup.security_guard.require_panel_password" must be a ' . $switch];
+        yield 'security_guard.check_app_secret' => [['security_guard' => ['enabled' => true, 'check_app_secret' => self::SWITCH]], '"nowo_site_backup.security_guard.check_app_secret" must be a ' . $switch];
+        yield 'security_guard.check_password_hash_shape' => [['security_guard' => ['enabled' => true, 'check_password_hash_shape' => self::SWITCH]], '"nowo_site_backup.security_guard.check_password_hash_shape" must be a ' . $switch];
         yield 'bump_time_limit' => [['bump_time_limit' => self::SWITCH], '"nowo_site_backup.bump_time_limit" must be a ' . $switch];
         yield 'subscriber_priority' => [['subscriber_priority' => self::NUMBER], '"nowo_site_backup.subscriber_priority" must be a ' . $number];
         yield 'conflict_response.status' => [['conflict_response' => ['status' => self::NUMBER]], '"nowo_site_backup.conflict_response.status" must be a ' . $number];
@@ -157,6 +162,22 @@ final class EnvSwitchesTest extends TestCase
         self::assertFalse($off->has(SetupWizardController::class));
     }
 
+    public function testALiteralTurnsTheGuardOrOneCheckOff(): void
+    {
+        $all = $this->container(['security_guard' => ['enabled' => true]]);
+        foreach (['checkSetupToken', 'checkPanelPassword', 'checkAppSecret', 'checkPasswordHashShape'] as $check) {
+            self::assertTrue(self::read($all, ProductionSecretsGuardSubscriber::class, $check), $check);
+        }
+        (new Filesystem())->remove(SwitchesKernel::root());
+
+        $one = $this->container(['security_guard' => ['enabled' => true, 'check_app_secret' => false]]);
+        self::assertFalse(self::read($one, ProductionSecretsGuardSubscriber::class, 'checkAppSecret'));
+        self::assertTrue(self::read($one, ProductionSecretsGuardSubscriber::class, 'checkSetupToken'));
+        (new Filesystem())->remove(SwitchesKernel::root());
+
+        self::assertFalse($this->container(['security_guard' => ['enabled' => false]])->has(ProductionSecretsGuardSubscriber::class));
+    }
+
     /**
      * @return iterable<string, array{array<string, mixed>, class-string, string}>
      */
@@ -179,11 +200,6 @@ final class EnvSwitchesTest extends TestCase
         yield 'setup.progress_step_rows' => [['setup' => ['progress_storage' => 'doctrine', 'progress_step_rows' => self::SWITCH]], DoctrineDbalSetupProgressStorage::class, 'stepRowsEnabled'];
         yield 'setup.cold_start.require_application_tables' => [['setup' => ['cold_start' => ['enabled' => true, 'require_application_tables' => self::SWITCH]]], MysqlSchemaExistenceChecker::class, 'requireApplicationTables'];
         yield 'setup.cold_start.stop_propagation' => [['setup' => ['cold_start' => ['enabled' => true, 'stop_propagation' => self::SWITCH]]], ColdStartSchemaGateSubscriber::class, 'stopPropagation'];
-        yield 'security_guard.enabled' => [['security_guard' => ['enabled' => self::SWITCH]], ProductionSecretsGuardSubscriber::class, 'enabled'];
-        yield 'security_guard.require_setup_token' => [['security_guard' => ['enabled' => true, 'require_setup_token' => self::SWITCH]], ProductionSecretsGuardSubscriber::class, 'checkSetupToken'];
-        yield 'security_guard.require_panel_password' => [['security_guard' => ['enabled' => true, 'require_panel_password' => self::SWITCH]], ProductionSecretsGuardSubscriber::class, 'checkPanelPassword'];
-        yield 'security_guard.check_app_secret' => [['security_guard' => ['enabled' => true, 'check_app_secret' => self::SWITCH]], ProductionSecretsGuardSubscriber::class, 'checkAppSecret'];
-        yield 'security_guard.check_password_hash_shape' => [['security_guard' => ['enabled' => true, 'check_password_hash_shape' => self::SWITCH]], ProductionSecretsGuardSubscriber::class, 'checkPasswordHashShape'];
     }
 
     /**

@@ -174,6 +174,7 @@ and warm up the cache of each environment before you deploy.
 | `web_ui.enabled` (and `panel.enabled`), `setup.enabled` | Counted as `true`: the panel or the setup wizard and their routes were there also with the variable at `0`. If you meant to turn them off, write `false` |
 | `setup.cold_start.enabled`, `setup.durable_done.enabled`, `bump_time_limit` | Counted as `true` |
 | `security.password_protection`, `security.login_throttle.enabled` | Counted as `true`: the password and the limit of attempts were always on |
+| `security_guard.enabled`, `security_guard.require_setup_token`, `security_guard.require_panel_password`, `security_guard.check_app_secret`, `security_guard.check_password_hash_shape` | Counted as `true`: the guard and every check were on. The values that the guard checks (secrets, hashes, DSNs) still take environment variables |
 | `security_guard.app_secret_min_length` | Counted as `0`: the length of the secret was not checked |
 | `subscriber_priority`, `conflict_response.status`, `setup.worker_memo.schema_probe_ttl`, `setup.worker_memo.progress_ddl_ttl` | Counted as `0` |
 
@@ -198,7 +199,6 @@ not a boolean counts as `false`.
 | `enabled` | `true`: the loading page was always on during a restore | The value of the variable |
 | `backup.preflight_disk_check`, `backup.drill.record_table_stats` | `true` | The value of the variable. **With `false`, the free space is not checked before a backup** |
 | `setup.short_circuit_when_done`, `setup.require_done_marker`, `setup.trigger_after_restore`, `setup.detectors.*`, `setup.progress_step_rows`, `setup.cold_start.stop_propagation`, `setup.cold_start.require_application_tables` | `true` | The value of the variable. `setup.require_done_marker` and the Doctrine detectors at `false` no longer send visitors to the wizard |
-| `security_guard.enabled`, `security_guard.require_setup_token`, `security_guard.require_panel_password`, `security_guard.check_app_secret`, `security_guard.check_password_hash_shape` | `true`: every check was on | The value of the variable. **With `false`, an empty value or a typo, that check is off:** look at the value before you deploy |
 | `backup.compression_level` | `0`: archives were not compressed | The value of the variable |
 | `process_timeout`, `bump_time_limit_seconds`, `backup.drill.stats_lock_wait_timeout`, `backup.database.binlog_min_expiry_seconds`, `backup.encryption.age.work_factor`, `backup.encryption.age.max_work_factor`, `setup.progress_cache_ttl` | `0`, or another option was used in its place | The value of the variable. The ranges in [CONFIGURATION](CONFIGURATION.md) are not all checked for a variable |
 
