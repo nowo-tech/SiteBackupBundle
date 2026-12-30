@@ -24,8 +24,14 @@ use Psr\Log\LoggerInterface;
 use Symfony\Component\Clock\NativeClock;
 use Throwable;
 
+use function array_diff_key;
+use function array_intersect_key;
 use function array_key_exists;
+use function array_keys;
+use function array_merge;
+use function array_pop;
 use function array_reverse;
+use function array_values;
 use function count;
 use function fclose;
 use function feof;
@@ -171,11 +177,12 @@ final class RemoteBackupPublisher
      * A hand-built publisher without the hook is never suspended.
      *
      * 1.44+: an archive is not deleted while an incremental that depends on it is still there, e.g. because deleting
-     * that incremental failed in this run. It is reported in {@see PruneReport::$errors} as
-     * {@see self::ERROR_DEPENDENT_NOT_DELETED} and the next run retries.
+     * that incremental failed in this run or (1.44.1+) because $filter rejects it. It is reported in
+     * {@see PruneReport::$errors} as {@see self::ERROR_DEPENDENT_NOT_DELETED} and the next run retries.
      *
-     * @param (callable(array<string, mixed>): bool)|null $filter only sidecars it accepts are considered (e.g. one
-     *                                                            plan); it must accept or reject whole chains
+     * @param (callable(array<string, mixed>): bool)|null $filter only sidecars it accepts are counted and deleted
+     *                                                            (e.g. one plan); one it rejects is never deleted and
+     *                                                            keeps the backups it depends on (1.44.1+)
      */
     public function prune(
         BackupRemoteTargetInterface $target,
@@ -206,13 +213,20 @@ final class RemoteBackupPublisher
                 $items[] = new RetentionItem('unreadable:' . $archiveKey, $this->clock->now(), false, $chainId);
             }
         }
+        // 1.44.1+: archive key => id of the backup it depends on, for every readable sidecar: an incremental the filter
+        // rejects (or one that is not trusted) needs its chain as much as any other.
+        $parentOf = [];
         foreach ($catalogue as $archiveKey => [$sidecar, $object]) {
+            $chain    = is_array($sidecar['chain'] ?? null) ? $sidecar['chain'] : [];
+            $parentId = $chain['parent_id'] ?? null;
+            if (is_string($parentId)) {
+                $parentOf[$archiveKey] = $parentId;
+            }
             if ($filter !== null && !$filter($sidecar)) {
                 continue;
             }
             $id        = (string) $sidecar['id'];
             $createdAt = DateTimeImmutable::createFromFormat(DATE_ATOM, (string) $sidecar['created_at']);
-            $chain     = is_array($sidecar['chain'] ?? null) ? $sidecar['chain'] : [];
             if ($createdAt === false || $createdAt->getTimestamp() > $latest || !$this->trusted($archiveKey, $id, $sidecar, $object, $required)) {
                 // 1.36+: an untrusted member of a chain is never deleted and keeps its whole chain (fail safe).
                 if ($chain !== [] && preg_match(self::ID_PATTERN, $id) === 1) {
@@ -220,8 +234,8 @@ final class RemoteBackupPublisher
                 }
                 continue;
             }
-            $keysById[$id] = $archiveKey;
-            $items[]       = RetentionItem::fromMeta($id, $createdAt, $chain);
+            $keysById[$id][] = $archiveKey;
+            $items[]         = RetentionItem::fromMeta($id, $createdAt, $chain);
         }
 
         $deleted = [];
@@ -232,27 +246,43 @@ final class RemoteBackupPublisher
             $hasChains = $hasChains || is_array($sidecar['chain'] ?? null);
         }
         $plan = $blind && $hasChains ? [] : RetentionPlanner::plan($items, $policy, $justCreatedId, $this->clock->now());
-        $kept = 0;
-        // Parent id => ids of the incrementals still in the prefix that depend on it (empty without chains).
-        $dependents = [];
-        $parentOf   = [];
-        foreach ($items as $item) {
-            if ($item->parentId !== null) {
-                $dependents[$item->parentId][$item->id] = true;
-                $parentOf[$item->id]                    = $item->parentId;
+        // Archive key => id of what the policy drops. With chains, newest first (like the local retention). A backup
+        // published under several keys of the prefix is dropped with all its copies.
+        $dropped = [];
+        foreach ($hasChains ? array_reverse($plan) : $plan as $id) {
+            foreach ($keysById[$id] as $key) {
+                $dropped[$key] = $id;
             }
         }
-        // With chains, newest first (like the local retention), and never a backup before the incrementals that depend
-        // on it: neither a hold nor a failed delete leaves an incremental without the backup it needs.
-        foreach ($hasChains ? array_reverse($plan) : $plan as $index => $id) {
+        // 1.44.1+: whatever stays in the prefix keeps what it depends on, down to the full backup. The planner did this
+        // for the archives it knows; here it covers the others too (rejected by the filter, not trusted).
+        $staying = array_keys(array_diff_key($parentOf, $dropped));
+        while ($staying !== []) {
+            $parentId = $parentOf[array_pop($staying)] ?? '';
+            foreach ($keysById[$parentId] ?? [] as $key) {
+                if (isset($dropped[$key])) {
+                    unset($dropped[$key]);
+                    $errors[$key] = self::ERROR_DEPENDENT_NOT_DELETED;
+                    $staying[]    = $key;
+                }
+            }
+        }
+        // Parent id => keys of the dropped incrementals still in the prefix that depend on it (empty without chains).
+        $dependents = [];
+        foreach (array_intersect_key($parentOf, $dropped) as $key => $parentId) {
+            $dependents[$parentId][$key] = true;
+        }
+        $kept = 0;
+        // Never a backup before the incrementals that depend on it: neither a hold nor a failed delete leaves an
+        // incremental without the backup it needs.
+        foreach (self::dependentsFirst($dropped, $parentOf, $dependents) as $index => $key) {
             // 1.44+: asked again before each archive: deletes go over the network, a hold may be placed meanwhile.
             if (RetentionSuspension::isSuspended($this->retentionSuspension, $this->logger, 'prune')) {
-                $kept = count($plan) - $index;
+                $kept = count($dropped) - $index;
                 $this->logger?->info('SiteBackup: retention suspended.', ['bundle' => 'site_backup', 'action' => 'prune', 'kept' => $kept]);
                 break;
             }
-            $key = $keysById[$id];
-            if (($dependents[$id] ?? []) !== []) {
+            if (($dependents[$dropped[$key]] ?? []) !== []) {
                 $errors[$key] = self::ERROR_DEPENDENT_NOT_DELETED;
                 continue;
             }
@@ -260,8 +290,8 @@ final class RemoteBackupPublisher
                 $target->delete($key);
                 $target->delete($key . self::SIDECAR_SUFFIX);
                 $deleted[] = $key;
-                if (isset($parentOf[$id])) {
-                    unset($dependents[$parentOf[$id]][$id]);
+                if (isset($parentOf[$key])) {
+                    unset($dependents[$parentOf[$key]][$key]);
                 }
             } catch (Throwable $e) {
                 $errors[$key] = $e::class;
@@ -272,6 +302,42 @@ final class RemoteBackupPublisher
         $this->eventDispatcher?->dispatch(new RemoteBackupPrunedEvent($prefix, $report));
 
         return $report;
+    }
+
+    /**
+     * The dropped archives in the given order, except that every archive comes after those that depend on it: a parent
+     * can carry the same second as its incremental, or a later one (clock skew). Members of a parent cycle come last.
+     *
+     * @param array<string, string> $dropped archive key => backup id
+     * @param array<string, string> $parentOf archive key => id of the backup it depends on
+     * @param array<string, array<string, true>> $dependents backup id => keys of the dropped archives that depend on it
+     *
+     * @return list<string> archive keys
+     */
+    private static function dependentsFirst(array $dropped, array $parentOf, array $dependents): array
+    {
+        $ordered = [];
+        $waiting = [];
+        foreach ($dropped as $key => $id) {
+            $waiting[$id][] = $key;
+            $candidates     = [$id];
+            while ($candidates !== []) {
+                $candidate = array_pop($candidates);
+                if (($dependents[$candidate] ?? []) !== []) {
+                    continue;
+                }
+                foreach ($waiting[$candidate] ?? [] as $ready) {
+                    $ordered[] = $ready;
+                    if (isset($parentOf[$ready])) {
+                        unset($dependents[$parentOf[$ready]][$ready]);
+                        $candidates[] = $parentOf[$ready];
+                    }
+                }
+                unset($waiting[$candidate]);
+            }
+        }
+
+        return array_merge($ordered, ...array_values($waiting));
     }
 
     /**

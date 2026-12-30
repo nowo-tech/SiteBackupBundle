@@ -52,6 +52,12 @@ $orphans = $publisher->orphans($target, 'backups/prod/');
   newest one, and deletes nothing when the just-created id is not there (failed run). A delete error is reported in
   `PruneReport::$errors` and retried next time. 1.44+: the backups that archive depends on (its chain down to the full
   backup) then stay too, reported as `DependentNotDeleted`; other chains are not affected.
+- `$filter` (5th argument) limits what the policy counts and deletes, for example to one plan. An archive it rejects is
+  never deleted. 1.44.1+: an incremental it rejects still protects the backups it depends on, down to the full backup.
+  Those stay as long as that incremental is in the prefix, and `PruneReport::$errors` lists each of them under its
+  archive key as `DependentNotDeleted`. Typical case: the filter accepts the plan of the full backups, and the plan of
+  the incrementals was deleted. To free the space, delete those incrementals (newest first) or let the filter accept
+  them; the next run then deletes the full backup.
 - `prune()` trusts a sidecar only when it is well formed, matches its object (id, size, sha256), is not dated in the
   future and, when signatures are required, carries a valid signature.
 - **Without signing, prune can be steered (EO-R2).** Anyone who can write to the bucket can plant objects with
@@ -66,9 +72,8 @@ While the host's `RetentionSuspensionInterface` answers `true`, `prune()` delete
 archive, so a hold placed while a prune runs keeps the rest; at most the archive being deleted at that moment (with its
 sidecar) still goes. In a prefix with chains the newest archive is deleted first, and no archive is deleted while
 an incremental that depends on it is still there: neither a hold nor a failed delete during the run leaves an
-incremental without the backups it needs. This covers only the archives `$filter` accepts: a filter must accept or
-reject whole chains, because an incremental it rejects does not protect its full backup. See
-[USAGE.md](USAGE.md#suspending-the-retention-144).
+incremental without the backups it needs. 1.44.1+: this includes the incrementals `$filter` rejects. A backup kept for
+one of them is in `PruneReport::$errors`, never in `kept`. See [USAGE.md](USAGE.md#suspending-the-retention-144).
 
 The suspension does **not** cover:
 

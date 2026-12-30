@@ -32,7 +32,8 @@ use function usort;
  *    that a kept incremental depends on is never returned.
  *
  * Pure: it never asks the host's {@see RetentionSuspensionInterface} (1.44+). A caller that deletes the returned ids
- * itself must ask the hook before each delete.
+ * itself must ask the hook before each delete. It only knows the given items: a caller that passes a subset (e.g. one
+ * plan) must check itself that no other backup depends on a returned id.
  */
 final class RetentionPlanner
 {

@@ -3,6 +3,7 @@
 ## Table of contents
 
 - [Unreleased](#unreleased)
+- [To 1.44.1](#to-1441)
 - [To 1.44.0](#to-1440)
 - [To 1.43.0](#to-1430)
 - [To 1.42.0](#to-1420)
@@ -147,6 +148,25 @@
   - [Breaking changes](#breaking-changes-1)
 
 ## Unreleased
+
+## To 1.44.1
+
+From **1.44.0**:
+
+```bash
+composer update nowo-tech/site-backup-bundle
+```
+
+No breaking change, no configuration change and no database change.
+
+- **Remote prune with a filter.** `RemoteBackupPublisher::prune()` no longer deletes a backup that an incremental outside
+  your `$filter` depends on. A filter does not have to accept whole chains any more. The backups kept for that reason are
+  in `PruneReport::$errors` with the value `DependentNotDeleted`, in every run until those incrementals are gone. If you
+  alert on `$errors`, decide how to treat that value: it can now appear without a failed delete. To free the space,
+  delete the incrementals first (newest first), or let the filter accept them. See
+  [REMOTE-TARGETS.md](REMOTE-TARGETS.md#publish-verify-prune).
+- **Copies.** When one backup is under several keys of the prefix, the run that drops it deletes all the copies the
+  filter accepts. It used to delete one per run.
 
 ## To 1.44.0
 

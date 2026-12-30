@@ -310,7 +310,8 @@ call `RetentionPlanner::plan($items, new RetentionPolicy(keepLast: 7), $justCrea
 never returns the backup just created or the newest successful one, and returns nothing when the run failed. It also
 supports daily / weekly / monthly buckets (`keepDaily`, `keepWeekly`, `keepMonthly`). `plan()` never asks the retention
 hook: when you delete what it returns yourself, call `RetentionSuspensionInterface::suspended()` before each delete and
-stop when it answers `true` or throws (see below).
+stop when it answers `true` or throws (see below). It only knows the items you pass: when they are a subset (for example
+one plan), check yourself that no other backup depends on an id before you delete it.
 
 #### Suspending the retention (1.44+)
 
@@ -972,7 +973,8 @@ incremental depends on (delete chains from their head).
   entries / bytes, format, encryption, key id — never the manifest itself) and the archive object carries
   `nowo-chain-id`. `RemoteBackupPublisher::prune()` never skips a sidecar silently: an unreadable or oversized one is
   reported in `PruneReport::$errors` and logged; its chain (from the object metadata) is kept, and without that
-  metadata nothing is pruned in that run. A prefix without any chain sidecar prunes as in 1.35 (the unreadable
+  metadata nothing is pruned in that run. 1.44.1+: an incremental that `$filter` rejects also keeps the backups it
+  depends on, reported as `DependentNotDeleted`. A prefix without any chain sidecar prunes as in 1.35 (the unreadable
   sidecar is still reported). `orphans()` never returns a chain member (an archive named as a parent or
   carrying `nowo-chain-id`).
 - To continue a chain whose parent exists only remotely, download the parent archive and call
