@@ -59,7 +59,7 @@ Given mid-wizard step rows, when progress is reset to idle empty, Then step rows
 
 - Host-app Doctrine migrations owning these tables.
 - Replacing the singleton progress row (kept for phase/percent/answers/log BC).
-- Beacon-specific `instance_settings.setup_completed_at` (host concern).
+- Host-specific `instance_settings.setup_completed_at` (host concern).
 
 ## Success criteria
 

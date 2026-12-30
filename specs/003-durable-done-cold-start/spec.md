@@ -7,7 +7,7 @@
 
 ## Problem
 
-1. **Ephemeral `setup.done` marker** — In containerized prod images, `var/site-backup/setup.done` is wiped on redeploy. Host apps that persist “setup completed” in the database (e.g. Beacon `instance_settings.setup_completed_at`) need the wizard to stay closed and SiteBackup markers/progress healed from that durable signal.
+1. **Ephemeral `setup.done` marker** — In containerized prod images, `var/site-backup/setup.done` is wiped on redeploy. Host apps that persist “setup completed” in the database (e.g. the host application `instance_settings.setup_completed_at`) need the wizard to stay closed and SiteBackup markers/progress healed from that durable signal.
 
 2. **Cold-start before schema exists** — When `DATABASE_URL` points at a MySQL server but the database/schema is not created yet, Symfony boot or early requests can fail before the setup wizard runs. A lightweight schema probe must gate traffic to the wizard (with safe-path exceptions) without requiring Doctrine migrations.
 
@@ -81,7 +81,7 @@ Hosts replace the `DurableSetupDoneStoreInterface` service alias with an impleme
 
 ## Out of scope
 
-- Beacon-specific `InstanceSettingsRepository` (host wires the store).
+- Host-specific `InstanceSettingsRepository` (host wires the store).
 - Symfony Migrations for setup tables (unchanged from 002).
 
 ## Success criteria

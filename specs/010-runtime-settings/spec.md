@@ -3,7 +3,7 @@
 **Feature Branch**: `feat/1.40.0-config-provider`  
 **Created**: 2026-11-30  
 **Status**: Implemented (Unreleased, planned 1.40.0)  
-**Input**: REQ-RUNTIME-004 wave 1, "plus SiteBackup" (owner 2026-11-30 / 2026-12-02, Beacon D-20261130-06). The bundle must serve its env-style settings from `.env` or the database through one provider port, without editing the bundle or rebuilding the container. The audit gaps G1–G9 are in `.uic-work/sweep-2026-11-29/audit/SiteBackupBundle.json`, and the open Info items are ZFF-v-I1..I4 and ZFJ-I1..I3.
+**Input**: REQ-RUNTIME-004 wave 1, "plus SiteBackup" (owner 2026-11-30 / 2026-12-02, the host application D-20261130-06). The bundle must serve its env-style settings from `.env` or the database through one provider port, without editing the bundle or rebuilding the container. The audit gaps G1–G9 are in `.uic-work/sweep-2026-11-29/audit/SiteBackupBundle.json`, and the open Info items are ZFF-v-I1..I4 and ZFJ-I1..I3.
 
 **Related docs**: [`docs/CONFIGURATION.md`](../../docs/CONFIGURATION.md#runtime-settings-req-runtime-004), [`docs/USAGE.md`](../../docs/USAGE.md#ddd-host), [`docs/UPGRADING.md`](../../docs/UPGRADING.md#to-1400), [`docs/SECURITY.md`](../../docs/SECURITY.md#secrets--cryptography)
 

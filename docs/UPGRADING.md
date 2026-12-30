@@ -239,7 +239,7 @@ From **1.41.x**:
 composer update nowo-tech/site-backup-bundle
 ```
 
-No breaking change. Restore drills of busy databases (Beacon/DEVOPS, first production remote drill):
+No breaking change. Restore drills of busy databases (the host application/DEVOPS, first production remote drill):
 
 - **Snapshot statistics.** Backups with `recordTableStats` now read the table statistics before and after the dump and
   count the rows in the dump file; the MANIFEST gains `table_stats_snapshot` next to the unchanged `table_stats`. The
@@ -513,7 +513,7 @@ From **1.37.1**:
 composer update nowo-tech/site-backup-bundle
 ```
 
-Requires `nowo-tech/ui-kit-bundle` **^2.66** (form actions order, Beacon UX-017): the create-backup form puts Cancel
+Requires `nowo-tech/ui-kit-bundle` **^2.66** (form actions order, the host application UX-017): the create-backup form puts Cancel
 first, then the primary. UiKit's `theme.form_actions_order: primary_first` restores the old order host-wide.
 
 If your host mapping still sets the ORM mapping `alias` option (deprecated since DoctrineBundle 3.4), remove it: hosts using the `Xxx:` short alias must use FQCNs. The bundle's own mappings carry no `alias`.
@@ -818,7 +818,7 @@ requests. Review [SECURITY](SECURITY.md#gate-audience-setupgate-131).
 
 **Before you tag a detector `reopen: true`:** it must return `false` when it cannot decide. Do **not** mark a detector
 `reopen: true` while it returns `true` on errors (for example `catch (Throwable) { return true; }` as a "cold start"
-guess): it would let any request during a database error reopen the wizard of a live site. Beacon's
+guess): it would let any request during a database error reopen the wizard of a live site. The host application's
 `PlatformCatalogsSetupNeedDetector` does that today; change its `catch` to `return false` (or let it throw: a throwing
 reopen detector counts as "not required" and is logged) before tagging it. The reopen pass runs only on a main
 `GET` / `HEAD` outside the setup, panel and excluded paths, and a wizard step must clear the condition, or the wizard
@@ -1329,7 +1329,7 @@ php bin/console cache:clear
 - **Translations:** panel, setup and restore screens are now fully translated (domain `NowoSiteBackupBundle`, 7 locales). Visible English text now follows the request locale. Controller messages (`error` / `success` template variables) are translated before rendering; tests asserting English strings with a non-English locale must be updated.
 - **Fix — panel forms:** before 1.18 the Verify / Restore / Delete / Logout / Clear status forms rendered `<form action="verify">` etc. (Symfony's `action` option reused for the hidden field) and posted outside the panel. If you build `PanelActionType` yourself, rename the option `action` to `panel_action`. Template forks that rebuilt these forms (e.g. with another form helper) only to work around this can be removed.
 - **Theming:** the bundle layouts read `--nowo-ui-*` tokens. If you restyled the setup screen by setting `--nowo-sbb-*` on `:root`, set the matching `--nowo-ui-*` tokens instead (override block `nowo_site_backup_theme_tokens`) or set `--nowo-sbb-*` on `.nowo-site-backup-setup`. Minor default shifts: panel radius / danger / success colours now come from `nowo-ui.css`; panel tables are wrapped in `<div class="nowo-ui-table-wrap">`; "Clear status" / "Logout" are secondary buttons; row actions carry `nowo-ui-action` classes.
-- **Delete forks:** with the new blocks, `panel.row_actions_display`, `panel.extra_classes` and the `_flashes` / `_styles` partials, copies of `panel/login`, `panel/index`, `panel/history` and `setup/token` can usually be deleted or shrunk to an `{% extends '@NowoSiteBackupBundle/…' %}` with a few blocks — see [USAGE.md](USAGE.md#translations-theming-and-chrome-blocks-v118).
+- **Delete forks:** with the new blocks, `panel.row_actions_display`, `panel.extra_classes` and the `_flashes` / `_styles` partials, copies of `panel/login`, `panel/index`, `panel/history` and `setup/token` can usually be deleted or shrunk to an `{% extends '@NowoSiteBackupBundle/…' %}` with a few blocks — see [USAGE.md](USAGE.md#overriding-a-page).
 - **Host panel shells** (`panel.layout_template`) that do not extend the bundle layout should `{% include '@NowoSiteBackupBundle/panel/_flashes.html.twig' %}` so login errors ("Invalid password.", throttle) and action results are visible.
 
 ## To 1.17.0
