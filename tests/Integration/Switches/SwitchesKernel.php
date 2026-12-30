@@ -10,18 +10,21 @@ use Psr\Log\NullLogger;
 use Symfony\Bundle\FrameworkBundle\FrameworkBundle;
 use Symfony\Bundle\FrameworkBundle\Kernel\MicroKernelTrait;
 use Symfony\Bundle\TwigBundle\TwigBundle;
+use Symfony\Component\DependencyInjection\Compiler\CompilerPassInterface;
+use Symfony\Component\DependencyInjection\ContainerBuilder;
 use Symfony\Component\DependencyInjection\Loader\Configurator\ContainerConfigurator;
 use Symfony\Component\HttpKernel\Kernel;
 use Symfony\Component\Routing\Loader\Configurator\RoutingConfigurator;
 use Symfony\Component\Security\Core\Authorization\AuthorizationCheckerInterface;
 
+use function str_starts_with;
 use function sys_get_temp_dir;
 
 /**
  * Application kernel with debug off, configured by an array or by a YAML file with `when@<env>` blocks: every compiler
  * pass runs and the container is dumped, as in an application.
  */
-final class SwitchesKernel extends Kernel
+final class SwitchesKernel extends Kernel implements CompilerPassInterface
 {
     use MicroKernelTrait;
 
@@ -40,6 +43,18 @@ final class SwitchesKernel extends Kernel
         yield new SecurityBundle();
         yield new NowoUiKitBundle();
         yield new NowoSiteBackupBundle();
+    }
+
+    /**
+     * Keeps every service that the extension configures, so a test can read the arguments of the unused and inlined ones.
+     */
+    public function process(ContainerBuilder $container): void
+    {
+        foreach ($container->getDefinitions() as $id => $definition) {
+            if (str_starts_with($id, 'Nowo\\SiteBackupBundle\\') && $definition->getArguments() !== []) {
+                $definition->setPublic(true);
+            }
+        }
     }
 
     public function getProjectDir(): string
