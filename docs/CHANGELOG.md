@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## Table of contents
 
 - [[Unreleased]](#unreleased)
+- [[1.44.2] - 2026-12-31](#1442---2026-12-31)
 - [[1.44.1] - 2026-12-30](#1441---2026-12-30)
 - [[1.44.0] - 2026-12-30](#1440---2026-12-30)
 - [[1.43.0] - 2026-12-14](#1430---2026-12-14)
@@ -94,6 +95,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.44.2] - 2026-12-31
+
 ### Fixed
 
 - **Options that the container build reads take a literal value:** `security.allow_unauthenticated`,
@@ -103,11 +106,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `check_app_secret`, `check_password_hash_shape`), `security_guard.app_secret_min_length`,
   `setup.worker_memo.schema_probe_ttl` and `setup.worker_memo.progress_ddl_ttl`. The value of an environment variable (`%env(bool:NAME)%`) was not taken into account.
   The build now stops with a message that names the option. A literal, or a `%parameter%` that holds a literal, works as
-  before. See [UPGRADING](UPGRADING.md#unreleased).
+  before. See [UPGRADING](UPGRADING.md#to-1442).
 - **The other switches and numbers follow an environment variable at run time**, among them `backup.drill.skip_binlog`,
   `backup.database.skip_ssl_verify_server_cert`, `enabled`, the `setup.*` switches,
   `security.login_throttle.limit` and `status_code`. Before, a switch counted as `true` and a number as `0`. The list is in
-  [UPGRADING](UPGRADING.md#unreleased).
+  [UPGRADING](UPGRADING.md#to-1442).
 - **`backup.signing.required` given as an environment variable is off only when the variable says so** (`0`, `false`, `no`,
   `off`). Empty text, or text that is not a boolean, now counts as an option that is not set: the signature is required once
   a key is configured. Before, it counted as `false`.
@@ -1971,7 +1974,7 @@ First stable release of **Site Backup Bundle**.
 - Symfony `^7.0 || ^8.0` (CI / mandatory minors: **7.4**, **8.0**, **8.1**)
 - System `tar` required for archive create/extract
 
-[Unreleased]: https://github.com/nowo-tech/SiteBackupBundle/compare/v1.44.1...HEAD
+[Unreleased]: https://github.com/nowo-tech/SiteBackupBundle/compare/v1.44.2...HEAD
 [1.23.0]: https://github.com/nowo-tech/SiteBackupBundle/compare/v1.22.2...v1.23.0
 [1.22.2]: https://github.com/nowo-tech/SiteBackupBundle/compare/v1.22.1...v1.22.2
 [1.22.1]: https://github.com/nowo-tech/SiteBackupBundle/compare/v1.22.0...v1.22.1

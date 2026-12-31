@@ -3,6 +3,7 @@
 ## Table of contents
 
 - [Unreleased](#unreleased)
+- [To 1.44.2](#to-1442)
 - [To 1.44.1](#to-1441)
 - [To 1.44.0](#to-1440)
 - [To 1.43.0](#to-1430)
@@ -148,6 +149,14 @@
   - [Breaking changes](#breaking-changes-1)
 
 ## Unreleased
+
+## To 1.44.2
+
+From **1.44.1**:
+
+```bash
+composer update nowo-tech/site-backup-bundle
+```
 
 From **1.44.1**. No database schema change. Nothing to do when the options below are unset, literals or a `%parameter%` that
 holds a literal. Secrets, URLs, binaries and marker files given as environment variables work as before.
