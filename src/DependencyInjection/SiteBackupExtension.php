@@ -150,6 +150,7 @@ use function is_bool;
 use function is_int;
 use function is_string;
 use function rtrim;
+use function sprintf;
 use function trigger_deprecation;
 use function trim;
 
@@ -328,6 +329,8 @@ final class SiteBackupExtension extends Extension implements PrependExtensionInt
         $configuration = new Configuration();
         $config        = $this->processConfiguration($configuration, $configs);
 
+        self::assertLiterals($config);
+
         $loader = new YamlFileLoader($container, new FileLocator(__DIR__ . '/../Resources/config'));
         $loader->load('services.yaml');
 
@@ -366,8 +369,8 @@ final class SiteBackupExtension extends Extension implements PrependExtensionInt
         $container->setParameter('nowo.site_backup.security.allow_unauthenticated', $config['security']['allow_unauthenticated']);
 
         if (
-            (bool) $config['panel']['enabled']
-            && !$config['security']['allow_unauthenticated']
+            $config['panel']['enabled']
+            && $config['security']['allow_unauthenticated'] !== true
             && !$this->isSecurityBundleAvailable($container)
         ) {
             throw new LogicException('NowoSiteBackupBundle panel requires symfony/security-bundle when security.allow_unauthenticated is false.');
@@ -396,6 +399,59 @@ final class SiteBackupExtension extends Extension implements PrependExtensionInt
         $this->configureTimeLimit($container, $config);
         $this->configureSecurityGuard($container, $config);
         $this->configureDatabaseDump($container, $config);
+    }
+
+    /**
+     * Refuses an environment variable in the options that the build itself reads (services, routes, listeners).
+     *
+     * @param array<string, mixed> $config processed configuration
+     */
+    private static function assertLiterals(array $config): void
+    {
+        $security = $config['security'];
+        $setup    = $config['setup'];
+        $guard    = $config['security_guard'];
+        foreach ([
+            'security.allow_unauthenticated'  => $security['allow_unauthenticated'],
+            'security.password_protection'    => $security['password_protection'],
+            'security.login_throttle.enabled' => $security['login_throttle']['enabled'],
+            // web_ui.enabled, or the deprecated panel.enabled when the host sets that one.
+            'web_ui.enabled'             => $config['panel']['enabled'],
+            'setup.enabled'              => $setup['enabled'],
+            'setup.durable_done.enabled' => $setup['durable_done']['enabled'],
+            'setup.cold_start.enabled'   => $setup['cold_start']['enabled'],
+            'bump_time_limit'            => $config['bump_time_limit'],
+            // An empty variable or a typo would turn a check off, so the switches of the guard are literals. Its values are not.
+            'security_guard.enabled'                   => $guard['enabled'],
+            'security_guard.require_setup_token'       => $guard['require_setup_token'],
+            'security_guard.require_panel_password'    => $guard['require_panel_password'],
+            'security_guard.check_app_secret'          => $guard['check_app_secret'],
+            'security_guard.check_password_hash_shape' => $guard['check_password_hash_shape'],
+        ] as $path => $value) {
+            if (!is_bool($value)) {
+                throw self::literalOnly($path, 'literal true or false', 'bool');
+            }
+        }
+        foreach ([
+            'subscriber_priority'                  => $config['subscriber_priority'],
+            'conflict_response.status'             => $config['conflict_response']['status'],
+            'security_guard.app_secret_min_length' => $guard['app_secret_min_length'],
+            'setup.worker_memo.schema_probe_ttl'   => $setup['worker_memo']['schema_probe_ttl'],
+            'setup.worker_memo.progress_ddl_ttl'   => $setup['worker_memo']['progress_ddl_ttl'],
+        ] as $path => $value) {
+            if (!is_int($value)) {
+                throw self::literalOnly($path, 'literal number', 'int');
+            }
+        }
+    }
+
+    /**
+     * Options that decide what the container holds: an environment variable is a placeholder string here, so its value is
+     * not known.
+     */
+    private static function literalOnly(string $path, string $expected, string $type): InvalidConfigurationException
+    {
+        return new InvalidConfigurationException(sprintf('"%s.%s" must be a %s (or a %%parameter%% that holds one): it is read while the container is built, so an environment variable such as "%%env(%s:NAME)%%" cannot change it. To set it per environment, use when@<env> or config/packages/<env>/.', Configuration::ALIAS, $path, $expected, $type));
     }
 
     /**
@@ -531,17 +587,17 @@ final class SiteBackupExtension extends Extension implements PrependExtensionInt
      */
     private function configureTimeLimit(ContainerBuilder $container, array $config): void
     {
-        if (!(bool) ($config['bump_time_limit'] ?? false)) {
+        if (($config['bump_time_limit'] ?? false) !== true) {
             return;
         }
 
         $prefixes = [];
-        if ((bool) $config['panel']['enabled']) {
+        if ($config['panel']['enabled']) {
             $prefixes[] = (string) $config['panel']['path_prefix'];
         }
 
         $setup = $config['setup'];
-        if ((bool) $setup['enabled']) {
+        if ($setup['enabled'] === true) {
             $setupPrefix = (string) $setup['path_prefix'];
             $prefixes[]  = $setupPrefix;
             $localeConf  = $setup['locale'] ?? [];
@@ -554,10 +610,10 @@ final class SiteBackupExtension extends Extension implements PrependExtensionInt
 
         $definition = $container->register(LongRequestTimeLimitSubscriber::class, LongRequestTimeLimitSubscriber::class)
             ->setArgument('$pathPrefixes', $prefixes)
-            ->setArgument('$seconds', is_int($seconds) ? $seconds : (int) $config['process_timeout'])
+            ->setArgument('$seconds', $seconds ?? $config['process_timeout'])
             // REQ-SF-003: #[AsEventListener(kernel.request, priority 512)] on the class.
             ->setAutoconfigured(true);
-        if (!is_int($seconds)) {
+        if ($seconds === null) {
             // 1.40: without bump_time_limit_seconds the limit follows the runtime process_timeout (REQ-RUNTIME-004).
             $definition->setArgument('$settings', $this->settingsReference());
         }
@@ -569,18 +625,16 @@ final class SiteBackupExtension extends Extension implements PrependExtensionInt
     private function configureSecurityGuard(ContainerBuilder $container, array $config): void
     {
         $guard = $config['security_guard'] ?? [];
-        if (!(bool) ($guard['enabled'] ?? false)) {
+        if (($guard['enabled'] ?? false) !== true) {
             return;
         }
 
         $security      = $config['security'];
         $customGate    = is_string($security['access_gate'] ?? null) && $security['access_gate'] !== '';
-        $checkPassword = (bool) $guard['require_panel_password']
-            && (bool) $config['panel']['enabled']
-            && (bool) ($security['password_protection'] ?? true)
-            && !$customGate;
-        $checkToken = (bool) $guard['require_setup_token'] && (bool) $config['setup']['enabled'];
-        $appSecret  = $guard['app_secret'] ?? null;
+        $hasPassword   = $config['panel']['enabled'] && ($security['password_protection'] ?? true) && !$customGate;
+        $checkPassword = $hasPassword && $guard['require_panel_password'];
+        $checkToken    = $config['setup']['enabled'] && $guard['require_setup_token'];
+        $appSecret     = $guard['app_secret'] ?? null;
 
         $container->register(ProductionSecretsGuardSubscriber::class, ProductionSecretsGuardSubscriber::class)
             ->setArgument('$environment', '%kernel.environment%')
@@ -591,12 +645,12 @@ final class SiteBackupExtension extends Extension implements PrependExtensionInt
             ->setArgument('$checkPanelPassword', $checkPassword)
             ->setArgument('$panelPasswordHash', $security['password_hash'] ?? null)
             ->setArgument('$forbiddenPasswordHashes', array_values($guard['forbidden_password_hashes']))
-            ->setArgument('$checkAppSecret', (bool) $guard['check_app_secret'])
+            ->setArgument('$checkAppSecret', $guard['check_app_secret'])
             ->setArgument('$appSecret', is_string($appSecret) && $appSecret !== '' ? $appSecret : '%env(default::APP_SECRET)%')
             ->setArgument('$forbiddenAppSecrets', array_values($guard['forbidden_app_secrets']))
-            ->setArgument('$appSecretMinLength', (int) $guard['app_secret_min_length'])
+            ->setArgument('$appSecretMinLength', $guard['app_secret_min_length'])
             ->setArgument('$skipConsoleCommands', array_values($guard['skip_console_commands']))
-            ->setArgument('$checkPasswordHashShape', (bool) ($guard['check_password_hash_shape'] ?? true))
+            ->setArgument('$checkPasswordHashShape', $guard['check_password_hash_shape'] ?? true)
             ->setArgument('$extraSecrets', array_values($guard['extra_secrets'] ?? []))
             ->setArgument('$dsnCredentials', array_values($guard['dsn_credentials'] ?? []))
             // REQ-SF-003: EventSubscriberInterface, tagged by autoconfigure.
@@ -615,7 +669,7 @@ final class SiteBackupExtension extends Extension implements PrependExtensionInt
         $database = $config['backup']['database'];
         $container->getDefinition(DatabaseDumpCommand::class)
             ->setArgument('$databaseUrl', '%env(default::DATABASE_URL)%')
-            ->setArgument('$timeoutSeconds', (int) $config['process_timeout'])
+            ->setArgument('$timeoutSeconds', $config['process_timeout'])
             ->setArgument('$settings', $this->settingsReference())
             ->setArgument('$requiredTables', array_values($database['required_tables']))
             ->setArgument('$migrationsTable', (string) $database['migrations_table'])
@@ -641,8 +695,8 @@ final class SiteBackupExtension extends Extension implements PrependExtensionInt
     {
         $backup   = $config['backup'];
         $database = $backup['database'];
-        $timeout  = (int) $config['process_timeout'];
-        $skipSsl  = (bool) $database['skip_ssl_verify_server_cert'];
+        $timeout  = $config['process_timeout'];
+        $skipSsl  = $database['skip_ssl_verify_server_cert'];
         $url      = (string) $database['url'];
 
         foreach ($backup['include_paths'] as $path) {
@@ -677,7 +731,7 @@ final class SiteBackupExtension extends Extension implements PrependExtensionInt
             ->setArgument('$operationLock', new Reference(BackupOperationLock::class))
             ->setArgument('$settings', $this->settingsReference())
             // 1.43: only the drill methods (drill schema create / import / drop) read it.
-            ->setArgument('$drillSkipBinlog', (bool) $backup['drill']['skip_binlog']);
+            ->setArgument('$drillSkipBinlog', $backup['drill']['skip_binlog']);
 
         if ($database['dumper'] === 'builtin') {
             BuiltinMysqlDumper::assertExtraOptions(array_values($database['extra_options']));
@@ -697,8 +751,8 @@ final class SiteBackupExtension extends Extension implements PrependExtensionInt
         $age = $backup['encryption']['age'];
         $container->register(AgeBinaryEncryptor::class, AgeBinaryEncryptor::class)
             ->setArgument('$binary', (string) $age['binary'])
-            ->setArgument('$workFactor', (int) $age['work_factor'])
-            ->setArgument('$maxWorkFactor', (int) $age['max_work_factor'])
+            ->setArgument('$workFactor', $age['work_factor'])
+            ->setArgument('$maxWorkFactor', $age['max_work_factor'])
             ->setArgument('$plugin', $age['plugin'])
             ->setArgument('$timeoutSeconds', $timeout)
             ->setArgument('$logger', new Reference('logger', ContainerBuilder::IGNORE_ON_INVALID_REFERENCE))
@@ -711,9 +765,9 @@ final class SiteBackupExtension extends Extension implements PrependExtensionInt
             ->setArgument('$secretKey', $signing['secret_key'])
             ->setArgument('$keyId', (string) $signing['key_id'])
             ->setArgument('$publicKeys', $signing['public_keys'])
-            ->setArgument('$required', $signing['required']);
+            ->setArgument('$required', OnUnlessFalseEnvVarProcessor::protect($container, $signing['required']));
 
-        $statsLockWait = (int) $backup['drill']['stats_lock_wait_timeout'];
+        $statsLockWait = $backup['drill']['stats_lock_wait_timeout'];
         $container->register(TableStatsCollector::class, TableStatsCollector::class)
             ->setArgument('$databaseUrl', $url)
             ->setArgument('$clientBinary', (string) $database['client_binary'])
@@ -727,7 +781,7 @@ final class SiteBackupExtension extends Extension implements PrependExtensionInt
         $drillUrl = $backup['drill']['database_url'];
         $container->register('nowo_site_backup.drill.importer', DumpImporter::class)
             ->setFactory([DrillAccount::class, 'importer'])
-            ->setArguments([$drillUrl, $url, new Reference(DumpImporter::class), (string) $database['client_binary'], $skipSsl, $timeout, $this->settingsReference(), (bool) $backup['drill']['skip_binlog']]);
+            ->setArguments([$drillUrl, $url, new Reference(DumpImporter::class), (string) $database['client_binary'], $skipSsl, $timeout, $this->settingsReference(), $backup['drill']['skip_binlog']]);
         $container->register('nowo_site_backup.drill.stats', TableStatsCollector::class)
             ->setFactory([DrillAccount::class, 'collector'])
             ->setArguments([$drillUrl, $url, new Reference(TableStatsCollector::class), (string) $database['client_binary'], $skipSsl, $timeout, $statsLockWait, $this->settingsReference()]);
@@ -902,7 +956,7 @@ final class SiteBackupExtension extends Extension implements PrependExtensionInt
     {
         $backup   = $config['backup'];
         $database = $backup['database'];
-        $timeout  = (int) $config['process_timeout'];
+        $timeout  = $config['process_timeout'];
         $url      = (string) $database['url'];
         $workDir  = (string) $backup['work_dir'];
         // PP-M4: dedicated accounts for captures and restores; null or '' = backup.database.url.
@@ -946,7 +1000,7 @@ final class SiteBackupExtension extends Extension implements PrependExtensionInt
                 'mysql'       => (string) $database['client_binary'],
                 'mysqlbinlog' => (string) $database['mysqlbinlog_binary'],
             ])
-            ->setArgument('$minExpirySeconds', (int) $database['binlog_min_expiry_seconds'])
+            ->setArgument('$minExpirySeconds', $database['binlog_min_expiry_seconds'])
             ->setArgument('$database', $url)
             ->setArgument('$captureMode', (string) $database['binlog_capture'])
             ->setArgument('$workDir', $workDir);
@@ -976,7 +1030,7 @@ final class SiteBackupExtension extends Extension implements PrependExtensionInt
         $container->register('nowo_site_backup.chain.importer', DumpImporter::class)
             ->setArgument('$databaseUrl', $restoreUrl)
             ->setArgument('$clientBinary', (string) $database['client_binary'])
-            ->setArgument('$skipSslVerifyServerCert', (bool) $database['skip_ssl_verify_server_cert'])
+            ->setArgument('$skipSslVerifyServerCert', $database['skip_ssl_verify_server_cert'])
             ->setArgument('$timeoutSeconds', $timeout)
             ->setArgument('$settings', $this->settingsReference());
 
@@ -1031,12 +1085,12 @@ final class SiteBackupExtension extends Extension implements PrependExtensionInt
             ->setArgument('$includePaths', array_values($backup['include_paths'] ?? []))
             ->setArgument('$excludePatterns', array_values($backup['exclude_patterns'] ?? []))
             ->setArgument('$databaseDumpCommand', is_string($dump) && $dump !== '' ? $dump : null)
-            ->setArgument('$processTimeoutSeconds', (int) $config['process_timeout'])
+            ->setArgument('$processTimeoutSeconds', $config['process_timeout'])
             ->setArgument('$runtimeStatePaths', $this->runtimeStatePaths($config))
             ->setArgument('$builtinDumper', $backup['database']['dumper'] === 'builtin' ? new Reference(BuiltinMysqlDumper::class) : null)
             ->setArgument('$secretPolicy', new Reference(SecretPathPolicy::class))
             ->setArgument('$workDir', (string) $backup['work_dir'])
-            ->setArgument('$preflightDiskCheck', (bool) $backup['preflight_disk_check'])
+            ->setArgument('$preflightDiskCheck', $backup['preflight_disk_check'])
             ->setArgument('$encryptor', new Reference(ArchiveEncryptorInterface::class))
             ->setArgument('$signer', new Reference(BackupSigner::class))
             ->setArgument('$statsCollector', new Reference(TableStatsCollector::class))
@@ -1083,7 +1137,7 @@ final class SiteBackupExtension extends Extension implements PrependExtensionInt
             ->setArgument('$progressStorage', new Reference(RestoreProgressStorageInterface::class))
             ->setArgument('$protectedRelativePaths', array_values($config['restore']['protected_paths'] ?? []))
             ->setArgument('$setupMarkers', new Reference(SetupMarkerManager::class))
-            ->setArgument('$triggerSetupAfterRestore', (bool) ($setup['trigger_after_restore'] ?? true))
+            ->setArgument('$triggerSetupAfterRestore', $setup['trigger_after_restore'] ?? true)
             ->setArgument('$postRestoreSetupProfile', (string) ($setup['post_restore_profile'] ?? 'post_restore'))
             ->setArgument('$workerRestartSignal', new Reference(WorkerRestartSignal::class))
             // 1.40 (ZFL-M1 / ZFL-v-L2): from the configuration only (no store read on the restore gate); it covers the
@@ -1110,7 +1164,7 @@ final class SiteBackupExtension extends Extension implements PrependExtensionInt
             return 0;
         }
         // 1.39 values when nothing exceeds 2 × process_timeout; an explicit smaller window is raised (ZFL-v-I2).
-        $derived = 2 * max((int) $config['process_timeout'], is_int($ceiling) ? $ceiling : 0);
+        $derived = 2 * max($config['process_timeout'], is_int($ceiling) ? $ceiling : 0);
 
         return is_int($configured) ? max($configured, $derived) : $derived;
     }
@@ -1168,7 +1222,7 @@ final class SiteBackupExtension extends Extension implements PrependExtensionInt
             $hash = $security['password_hash'] ?? null;
             $container->getDefinition(PasswordSiteBackupAccessGate::class)
                 ->setArgument('$passwordHash', is_string($hash) ? $hash : null)
-                ->setArgument('$enabled', (bool) ($security['password_protection'] ?? true));
+                ->setArgument('$enabled', $security['password_protection'] ?? true);
             $innerId = PasswordSiteBackupAccessGate::class;
         }
 
@@ -1191,7 +1245,7 @@ final class SiteBackupExtension extends Extension implements PrependExtensionInt
      */
     private function loginLimiterReference(ContainerBuilder $container, array $throttle): ?Reference
     {
-        if (!(bool) ($throttle['enabled'] ?? true)) {
+        if (($throttle['enabled'] ?? true) === false) {
             return null;
         }
 
@@ -1208,7 +1262,7 @@ final class SiteBackupExtension extends Extension implements PrependExtensionInt
             ->setArgument('$config', [
                 'id'       => 'nowo_site_backup_login',
                 'policy'   => (string) ($throttle['policy'] ?? 'fixed_window'),
-                'limit'    => (int) ($throttle['limit'] ?? 5),
+                'limit'    => $throttle['limit'] ?? 5,
                 'interval' => (string) ($throttle['interval'] ?? '15 minutes'),
             ])
             ->setArgument('$storage', new Reference(self::LOGIN_LIMITER_STORAGE_ID))
@@ -1250,7 +1304,7 @@ final class SiteBackupExtension extends Extension implements PrependExtensionInt
             return;
         }
 
-        if ((bool) ($security['allow_unauthenticated'] ?? false)) {
+        if (($security['allow_unauthenticated'] ?? false) === true) {
             $accessCheckerId = 'nowo_site_backup.access_checker.allow_all';
             $container->setDefinition($accessCheckerId, new Definition(AllowAllSiteBackupAccessChecker::class));
         } else {
@@ -1305,9 +1359,9 @@ final class SiteBackupExtension extends Extension implements PrependExtensionInt
             ->setArgument('$operationLock', new Reference(BackupOperationLock::class))
             ->setArgument('$localRetention', $policy)
             ->setArgument('$defaultFormat', ArchiveFormat::from((string) $backup['default_format']))
-            ->setArgument('$defaultCompressionLevel', (int) $backup['compression_level'])
+            ->setArgument('$defaultCompressionLevel', $backup['compression_level'])
             ->setArgument('$chainRestorer', new Reference(ChainRestorer::class))
-            ->setArgument('$defaultRecordTableStats', (bool) $backup['drill']['record_table_stats'])
+            ->setArgument('$defaultRecordTableStats', $backup['drill']['record_table_stats'])
             ->setArgument('$settings', $this->settingsReference())
             ->setArgument('$retentionSuspension', new Reference(RetentionSuspensionInterface::class));
         $container->setAlias(IncrementalBackupManagerInterface::class, SiteBackupManager::class)->setPublic(false);
@@ -1320,12 +1374,12 @@ final class SiteBackupExtension extends Extension implements PrependExtensionInt
     {
         $definition = $container->getDefinition(RestoreRequestSubscriber::class);
         $definition
-            ->setArgument('$enabled', (bool) $config['enabled'])
+            ->setArgument('$enabled', $config['enabled'])
             ->setArgument('$manager', new Reference(SiteBackupManagerInterface::class))
             ->setArgument('$exclusionMatcher', new Reference(SiteBackupExclusionMatcher::class))
             ->setArgument('$twig', new Reference('twig', ContainerBuilder::IGNORE_ON_INVALID_REFERENCE))
             ->setArgument('$template', $config['templates']['restore_page'])
-            ->setArgument('$statusCode', (int) $config['status_code'])
+            ->setArgument('$statusCode', $config['status_code'])
             ->setArgument('$panelPathPrefix', $config['panel']['path_prefix'])
             ->setArgument('$defaultMessage', $config['default_message'] !== '' && $config['default_message'] !== null
                 ? (string) $config['default_message']
@@ -1338,7 +1392,7 @@ final class SiteBackupExtension extends Extension implements PrependExtensionInt
         $definition->addTag('kernel.event_listener', [
             'event'    => 'kernel.request',
             'method'   => 'onKernelRequest',
-            'priority' => (int) $config['subscriber_priority'],
+            'priority' => $config['subscriber_priority'],
         ]);
     }
 
@@ -1393,14 +1447,14 @@ final class SiteBackupExtension extends Extension implements PrependExtensionInt
         // instead of routes pointing at the removed controller service (500).
         $container->register(PanelRouteLoader::class, PanelRouteLoader::class)
             ->setArgument('$pathPrefix', (string) ($config['panel']['path_prefix'] ?? '/_site_backup'))
-            ->setArgument('$enabled', (bool) $config['panel']['enabled'] && $container->hasDefinition(SiteBackupPanelController::class))
+            ->setArgument('$enabled', $config['panel']['enabled'] && $container->hasDefinition(SiteBackupPanelController::class))
             ->addTag('routing.loader');
 
         if (!$container->hasDefinition(SiteBackupPanelController::class)) {
             return;
         }
 
-        if (!(bool) $config['panel']['enabled']) {
+        if ($config['panel']['enabled'] !== true) {
             $container->removeDefinition(SiteBackupPanelController::class);
 
             return;
@@ -1414,13 +1468,13 @@ final class SiteBackupExtension extends Extension implements PrependExtensionInt
             ->setArgument('$pathPrefix', $config['panel']['path_prefix'])
             ->setArgument('$csrfTokenManager', new Reference(CsrfTokenManagerInterface::class, ContainerBuilder::IGNORE_ON_INVALID_REFERENCE))
             ->setArgument('$accessChecker', new Reference(SiteBackupAccessCheckerInterface::class))
-            ->setArgument('$allowUnauthenticated', (bool) $config['security']['allow_unauthenticated'])
+            ->setArgument('$allowUnauthenticated', $config['security']['allow_unauthenticated'] === true)
             ->setArgument('$translator', new Reference('translator', ContainerBuilder::IGNORE_ON_INVALID_REFERENCE))
             ->setArgument('$view', new Reference(SiteBackupView::class))
             // 1.35.2+: the configured service itself; PortAliasValidityPass drops the port alias it does not implement.
             ->setArgument('$actorResolver', new Reference($this->actorResolverId($config['security'])))
             ->setArgument('$tokenStorage', new Reference('security.token_storage', ContainerBuilder::IGNORE_ON_INVALID_REFERENCE))
-            ->setArgument('$conflictStatus', (int) $config['conflict_response']['status'])
+            ->setArgument('$conflictStatus', $config['conflict_response']['status'])
             ->setPublic(true);
     }
 
@@ -1436,7 +1490,7 @@ final class SiteBackupExtension extends Extension implements PrependExtensionInt
         $localeDefault  = (string) ($localeConfig['default'] ?? 'en');
         $localeEnabled  = $this->enabledLocalesArgument($container, $localeConfig['enabled'] ?? ['en']);
         $unlocalizedStr = (string) ($localeConfig['unlocalized'] ?? 'redirect');
-        $setupEnabled   = (bool) $setup['enabled'];
+        $setupEnabled   = $setup['enabled'] === true;
 
         $container->register(SetupPathPrefixResolver::class, SetupPathPrefixResolver::class)
             ->setArgument('$requestStack', new Reference('request_stack'))
@@ -1495,7 +1549,7 @@ final class SiteBackupExtension extends Extension implements PrependExtensionInt
             ->setArgument('$tableName', (string) ($setup['progress_steps_table'] ?? DoctrineDbalSetupStepJournal::TABLE))
             ->setArgument('$ddlMemo', $ddlTtl > 0 ? $this->workerMemo($ddlTtl) : null);
 
-        $stepRowsEnabled = (bool) ($setup['progress_step_rows'] ?? true);
+        $stepRowsEnabled = $setup['progress_step_rows'] ?? true;
         $progressMode    = (string) ($setup['progress_storage'] ?? 'filesystem');
         if (in_array($progressMode, ['filesystem', 'cache'], true)) {
             $stepRowsEnabled = false;
@@ -1524,7 +1578,7 @@ final class SiteBackupExtension extends Extension implements PrependExtensionInt
             $container->getDefinition(CacheSetupProgressStorage::class)
                 ->setArgument('$cache', new Reference($poolId))
                 ->setArgument('$cacheKey', (string) ($setup['progress_cache_key'] ?? CacheSetupProgressStorage::DEFAULT_CACHE_KEY))
-                ->setArgument('$ttlSeconds', (int) ($setup['progress_cache_ttl'] ?? 86400));
+                ->setArgument('$ttlSeconds', $setup['progress_cache_ttl'] ?? 86400);
 
             $container->getDefinition(CacheDoctrineSetupProgressStorage::class)
                 ->setArgument('$cache', new Reference(CacheSetupProgressStorage::class))
@@ -1552,7 +1606,7 @@ final class SiteBackupExtension extends Extension implements PrependExtensionInt
         $container->getDefinition(ConsoleProcessRunner::class)
             ->setArgument('$projectDir', '%kernel.project_dir%')
             ->setArgument('$phpBinary', $setup['php_binary'])
-            ->setArgument('$timeoutSeconds', (int) $config['process_timeout'])
+            ->setArgument('$timeoutSeconds', $config['process_timeout'])
             ->setArgument('$settings', $this->settingsReference());
 
         // The service may implement either port (1.35+: AdminAccountProvisionerInterface, or the deprecated one);
@@ -1564,23 +1618,23 @@ final class SiteBackupExtension extends Extension implements PrependExtensionInt
 
         $container->getDefinition(MarkerFileDetector::class)
             ->setArgument('$markers', new Reference(SetupMarkerManager::class))
-            ->setArgument('$requireDoneMarker', (bool) $setup['require_done_marker'])
-            ->setArgument('$enabled', (bool) ($setup['detectors']['marker'] ?? true));
+            ->setArgument('$requireDoneMarker', $setup['require_done_marker'])
+            ->setArgument('$enabled', $setup['detectors']['marker'] ?? true);
 
         $container->getDefinition(DoctrineConnectDetector::class)
             ->setArgument('$connection', $dbalRef)
-            ->setArgument('$enabled', (bool) ($setup['detectors']['doctrine_connect'] ?? false))
+            ->setArgument('$enabled', $setup['detectors']['doctrine_connect'] ?? false)
             ->setArgument('$healthyMemo', $probeTtl > 0 ? $this->workerMemo($probeTtl) : null);
 
         $container->getDefinition(DoctrineSchemaEmptyDetector::class)
             ->setArgument('$connection', $dbalRef)
-            ->setArgument('$enabled', (bool) ($setup['detectors']['doctrine_schema_empty'] ?? false))
+            ->setArgument('$enabled', $setup['detectors']['doctrine_schema_empty'] ?? false)
             ->setArgument('$healthyMemo', $probeTtl > 0 ? $this->workerMemo($probeTtl) : null);
 
         $container->getDefinition(IncompleteSetupProgressDetector::class)
             ->setArgument('$progressStorage', new Reference(SetupProgressStorageInterface::class))
             ->setArgument('$markers', new Reference(SetupMarkerManager::class))
-            ->setArgument('$enabled', (bool) ($setup['detectors']['incomplete_progress'] ?? true));
+            ->setArgument('$enabled', $setup['detectors']['incomplete_progress'] ?? true);
 
         // Default durable store before evaluator wiring (host apps may replace the alias later).
         $container->setAlias(DurableSetupDoneStoreInterface::class, NullDurableSetupDoneStore::class)->setPublic(false);
@@ -1596,11 +1650,11 @@ final class SiteBackupExtension extends Extension implements PrependExtensionInt
 
         $container->getDefinition(SetupNeedEvaluator::class)
             ->setArgument('$detectors', new TaggedIteratorArgument('nowo.site_backup.setup_need_detector'))
-            ->setArgument('$setupEnabled', (bool) $setup['enabled'])
-            ->setArgument('$shortCircuitWhenDone', (bool) ($setup['short_circuit_when_done'] ?? true))
+            ->setArgument('$setupEnabled', $setup['enabled'] === true)
+            ->setArgument('$shortCircuitWhenDone', $setup['short_circuit_when_done'] ?? true)
             ->setArgument('$markers', new Reference(SetupMarkerManager::class))
             ->setArgument('$durableDoneStore', new Reference(DurableSetupDoneStoreInterface::class))
-            ->setArgument('$reopenWhenDetectorRequires', (bool) ($setup['reopen_when_detector_requires'] ?? false))
+            ->setArgument('$reopenWhenDetectorRequires', $setup['reopen_when_detector_requires'] ?? false)
             ->setArgument('$reopener', new Reference(SetupWizardReopener::class))
             ->setArgument('$logger', new Reference('logger', ContainerBuilder::IGNORE_ON_INVALID_REFERENCE));
 
@@ -1712,7 +1766,7 @@ final class SiteBackupExtension extends Extension implements PrependExtensionInt
                 $sub->addTag('kernel.event_listener', [
                     'event'    => 'kernel.request',
                     'method'   => 'onKernelRequest',
-                    'priority' => $gate === 'guests_and_admins' ? self::SETUP_GATE_AFTER_FIREWALL_PRIORITY : (int) $config['subscriber_priority'] - 1,
+                    'priority' => $gate === 'guests_and_admins' ? self::SETUP_GATE_AFTER_FIREWALL_PRIORITY : $config['subscriber_priority'] - 1,
                 ]);
             }
         }
@@ -1757,7 +1811,7 @@ final class SiteBackupExtension extends Extension implements PrependExtensionInt
             ->setArgument('$translator', new Reference('translator', ContainerBuilder::IGNORE_ON_INVALID_REFERENCE))
             ->setArgument('$view', new Reference(SiteBackupView::class))
             ->setArgument('$tokenGate', new Reference(SetupTokenGate::class))
-            ->setArgument('$conflictStatus', (int) $config['conflict_response']['status'])
+            ->setArgument('$conflictStatus', $config['conflict_response']['status'])
             ->setPublic(true);
     }
 
@@ -1799,7 +1853,7 @@ final class SiteBackupExtension extends Extension implements PrependExtensionInt
             ->setArgument('$markers', new Reference(SetupMarkerManager::class))
             ->setArgument('$progressStorage', new Reference(SetupProgressStorageInterface::class));
 
-        if ((bool) ($durableDone['enabled'] ?? false)) {
+        if (($durableDone['enabled'] ?? false) === true) {
             $redirectTarget = is_string($durableDone['redirect_target'] ?? null) && $durableDone['redirect_target'] !== ''
                 ? $durableDone['redirect_target']
                 : '/';
@@ -1813,7 +1867,7 @@ final class SiteBackupExtension extends Extension implements PrependExtensionInt
             $container->removeDefinition(SetupDbDoneRedirectSubscriber::class);
         }
 
-        if (!(bool) ($coldStart['enabled'] ?? false)) {
+        if (($coldStart['enabled'] ?? false) !== true) {
             $container->removeDefinition(ColdStartSchemaGateSubscriber::class);
             $container->removeDefinition(MysqlSchemaExistenceChecker::class);
 
@@ -1836,7 +1890,7 @@ final class SiteBackupExtension extends Extension implements PrependExtensionInt
             ->setArgument('$user', is_string($mysqlUser) && $mysqlUser !== '' ? $mysqlUser : null)
             ->setArgument('$password', is_string($mysqlPass) ? $mysqlPass : null)
             ->setArgument('$database', is_string($mysqlDb) && $mysqlDb !== '' ? $mysqlDb : null)
-            ->setArgument('$requireApplicationTables', (bool) ($coldStart['require_application_tables'] ?? true));
+            ->setArgument('$requireApplicationTables', $coldStart['require_application_tables'] ?? true);
 
         $probeTtl = (int) ($setup['worker_memo']['schema_probe_ttl'] ?? 60);
         if ($probeTtl > 0) {
@@ -1856,7 +1910,7 @@ final class SiteBackupExtension extends Extension implements PrependExtensionInt
             ->setArgument('$setupPathPrefix', $setup['path_prefix'])
             ->setArgument('$safePathPrefixes', $safePrefixes)
             ->setArgument('$enabledLocales', $localeEnabled)
-            ->setArgument('$stopPropagation', (bool) ($coldStart['stop_propagation'] ?? true));
+            ->setArgument('$stopPropagation', $coldStart['stop_propagation'] ?? true);
     }
 
     /**

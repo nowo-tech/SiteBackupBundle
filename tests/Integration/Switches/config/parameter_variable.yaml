@@ -1,0 +1,6 @@
+parameters:
+    app.open: '%env(bool:NOWO_TEST_SWITCH)%'
+
+nowo_site_backup:
+    security:
+        allow_unauthenticated: '%app.open%'

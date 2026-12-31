@@ -149,6 +149,65 @@
 
 ## Unreleased
 
+From **1.44.1**. No database schema change. Nothing to do when the options below are unset, literals or a `%parameter%` that
+holds a literal. Secrets, URLs, binaries and marker files given as environment variables work as before.
+
+**`security.allow_unauthenticated` as an environment variable** (`%env(bool:NAME)%`), directly or through a parameter: the
+build now stops with `"nowo_site_backup.security.allow_unauthenticated" must be a literal true or false`. The option counted as
+`true` whatever the variable said, also when `security.access_checker` was set: the panel asked only its password, not your
+roles or your checker. Remove the option, or write the value in the environment that needs it:
+
+```yaml
+when@dev:
+    nowo_site_backup:
+        security:
+            allow_unauthenticated: true # local demos only
+```
+
+**Users without the right role get 403 from the panel from now on.** Check the backup history for actions you do not know. Clear
+and warm up the cache of each environment before you deploy.
+
+**These options also stop the build when they are an environment variable:** write the value, per environment if you need it.
+
+| Key | Until now, with an environment variable |
+| --- | --- |
+| `web_ui.enabled` (and `panel.enabled`), `setup.enabled` | Counted as `true`: the panel or the setup wizard and their routes were there also with the variable at `0`. If you meant to turn them off, write `false` |
+| `setup.cold_start.enabled`, `setup.durable_done.enabled`, `bump_time_limit` | Counted as `true` |
+| `security.password_protection`, `security.login_throttle.enabled` | Counted as `true`: the password and the limit of attempts were always on |
+| `security_guard.enabled`, `security_guard.require_setup_token`, `security_guard.require_panel_password`, `security_guard.check_app_secret`, `security_guard.check_password_hash_shape` | Counted as `true`: the guard and every check were on. The values that the guard checks (secrets, hashes, DSNs) still take environment variables |
+| `security_guard.app_secret_min_length` | Counted as `0`: the length of the secret was not checked |
+| `subscriber_priority`, `conflict_response.status`, `setup.worker_memo.schema_probe_ttl`, `setup.worker_memo.progress_ddl_ttl` | Counted as `0` |
+
+**Check `backup.drill.skip_binlog` if you give it as an environment variable.** It counted as `true` whatever the variable said.
+With the variable at `true` or `1` nothing changes. **With `false`, `0`, an empty value or a typo, the behaviour changes: the
+drill sessions are written to the binary log again**, in the local drill, the remote drill and the drill with its own account
+(`backup.drill.database_url`). They reach the replicas and the binlog incrementals. If you relied on the old behaviour, set the
+variable to `true` before you deploy.
+
+**Check `backup.signing.required` if you give it as an environment variable.** `0`, `false`, `no` and `off` still turn it
+off, and `1` or `true` still turn it on. **With an empty value, a typo, or a variable that is not defined (with `default:`),
+the behaviour changes:** it counted as `false`; now it counts as an option that is not set, so the signature is required once
+a secret or public key is configured. Verify, import and prune then refuse unsigned backups. If you want to accept them, set
+the variable to `false`.
+
+**These options now follow the variable at run time.** Until now the value was not taken into account, or the build
+stopped with `Environment variables "bool:NAME" are never used`. The variable must exist in
+every environment: if it does not, the page or command that needs it fails with `Environment variable not found`. Text that is
+not a boolean counts as `false`.
+
+| Key | Until now, with an environment variable | From now on |
+| --- | --- | --- |
+| `backup.drill.skip_binlog` | `true`: drill sessions stayed out of the binary log | The value of the variable, see above |
+| `backup.database.skip_ssl_verify_server_cert` | `true`: the certificate of the database server was not verified | The value of the variable. **With `false`, backups, restores and drills stop if the client does not trust the certificate:** try one before you deploy |
+| `setup.reopen_when_detector_requires` | `true`: a detector could re-open the finished wizard | The value of the variable |
+| `security.login_throttle.limit` | `0`: a panel login ended in an error 500 | The value of the variable, 1 or more. With 0 or less a login still ends in an error 500 |
+| `status_code` | The build stopped, or `0` | The value of the variable, 400 to 599. The range is not checked for a variable |
+| `enabled` | `true`: the loading page was always on during a restore | The value of the variable |
+| `backup.preflight_disk_check`, `backup.drill.record_table_stats` | `true` | The value of the variable. **With `false`, the free space is not checked before a backup** |
+| `setup.short_circuit_when_done`, `setup.require_done_marker`, `setup.trigger_after_restore`, `setup.detectors.*`, `setup.progress_step_rows`, `setup.cold_start.stop_propagation`, `setup.cold_start.require_application_tables` | `true` | The value of the variable. `setup.require_done_marker` and the Doctrine detectors at `false` no longer send visitors to the wizard |
+| `backup.compression_level` | `0`: archives were not compressed | The value of the variable |
+| `process_timeout`, `bump_time_limit_seconds`, `backup.drill.stats_lock_wait_timeout`, `backup.database.binlog_min_expiry_seconds`, `backup.encryption.age.work_factor`, `backup.encryption.age.max_work_factor`, `setup.progress_cache_ttl` | `0`, or another option was used in its place | The value of the variable. The ranges in [CONFIGURATION](CONFIGURATION.md) are not all checked for a variable |
+
 ## To 1.44.1
 
 From **1.44.0**:

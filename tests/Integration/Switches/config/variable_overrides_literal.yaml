@@ -1,0 +1,11 @@
+parameters:
+    app.switch: '%env(bool:NOWO_TEST_SWITCH)%' # the application reads the same variable
+
+nowo_site_backup:
+    security:
+        allow_unauthenticated: false
+
+when@variable:
+    nowo_site_backup:
+        security:
+            allow_unauthenticated: '%env(bool:NOWO_TEST_SWITCH)%'

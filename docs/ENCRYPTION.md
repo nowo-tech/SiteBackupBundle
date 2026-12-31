@@ -98,7 +98,8 @@ JSON after the prefix `nowo-site-backup-signature-v1`. It does **not** cover `co
 `label`, `created_by`, `extra_meta` or `warnings`. With `backup.signing.required` (the default as soon as a secret or
 public key is configured) an unsigned or wrongly signed sidecar is refused by `verifyIntegrity()`, `verify --file`
 (exit 4), `importArchive()` (pass the sidecar: `ImportOptions::$sidecar` / `--sidecar`) and `prune()` (unsigned
-sidecars are ignored, so those objects are never deleted).
+sidecars are ignored, so those objects are never deleted). As an environment variable, only `0`, `false`, `no` and `off` turn
+it off; an empty or misspelled value leaves the default.
 
 ## Restore
 
