@@ -3,6 +3,7 @@
 ## Table of contents
 
 - [Unreleased](#unreleased)
+- [To 1.44.3](#to-1443)
 - [To 1.44.2](#to-1442)
 - [To 1.44.1](#to-1441)
 - [To 1.44.0](#to-1440)
@@ -149,6 +150,14 @@
   - [Breaking changes](#breaking-changes-1)
 
 ## Unreleased
+
+## To 1.44.3
+
+From **1.44.2**:
+
+```bash
+composer update nowo-tech/site-backup-bundle
+```
 
 No breaking change, no configuration change and no database change. Check these points:
 
