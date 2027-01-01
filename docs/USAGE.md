@@ -311,7 +311,14 @@ never returns the backup just created or the newest successful one, and returns 
 supports daily / weekly / monthly buckets (`keepDaily`, `keepWeekly`, `keepMonthly`). `plan()` never asks the retention
 hook: when you delete what it returns yourself, call `RetentionSuspensionInterface::suspended()` before each delete and
 stop when it answers `true` or throws (see below). It only knows the items you pass: when they are a subset (for example
-one plan), check yourself that no other backup depends on an id before you delete it.
+one plan), check yourself that no other backup depends on an id before you delete it. 1.44.3+: an id given several times
+(copies of one backup) counts once.
+
+1.44.3+: when `storage_dir` holds chains and a `.meta.json` file there is damaged, or its chain fields have a wrong type, the
+local retention deletes nothing: that backup may be an incremental that needs one of the others. The warning
+`SiteBackup: local sidecar unreadable; retention skipped.` names the files in `sidecars`. Repair the file from its own
+copy, or move it and its archive away.
+`deleteBackup()` does not make this check: with such a file, look before you delete a full backup by hand.
 
 #### Suspending the retention (1.44+)
 
@@ -615,7 +622,8 @@ alias the interface to your service to replace it.
    expired, not issued in the future, lifetime ≤ `backup.drill.remote.approval_max_ttl`. It then dispatches
    `RemoteDrillApprovedEvent` and reads the escrow.
 5. It dispatches `RemoteDrillStartedEvent`. The download streams into a fresh `0700` directory under
-   `backup.work_dir`, into a `0600` file, within `backup.drill.remote.download_timeout`. Size and SHA-256 are compared
+   `backup.work_dir`, into a `0600` file, within `backup.drill.remote.download_timeout` (1.44.3+: counted from before the
+   storage client opens the archive, see [REMOTE-TARGETS.md](REMOTE-TARGETS.md#remote-restore-drill-141)). Size and SHA-256 are compared
    **before** anything is decrypted, then the signature when `backup.signing` requires it.
 6. Decryption and extraction use the import guards: zip slip, links, secret paths, extraction limits and MANIFEST
    checksums. Before anything is extracted, the decompressed size (measured or declared) must fit in the free space
@@ -975,8 +983,8 @@ incremental depends on (delete chains from their head).
   reported in `PruneReport::$errors` and logged; its chain (from the object metadata) is kept, and without that
   metadata nothing is pruned in that run. 1.44.1+: an incremental that `$filter` rejects also keeps the backups it
   depends on, reported as `DependentNotDeleted`. A prefix without any chain sidecar prunes as in 1.35 (the unreadable
-  sidecar is still reported). `orphans()` never returns a chain member (an archive named as a parent or
-  carrying `nowo-chain-id`).
+  sidecar is still reported). `orphans()` leaves out an archive named as a parent, and one
+  carrying `nowo-chain-id` when `list()` returns the metadata; otherwise check `head()` before you delete an orphan.
 - To continue a chain whose parent exists only remotely, download the parent archive and call
   `incrementalOptionsFromArchive($path, $password, $base)`: it verifies the archive and reads the manifest from its
   `MANIFEST.json`.

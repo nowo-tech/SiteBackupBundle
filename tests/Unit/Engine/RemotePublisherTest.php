@@ -15,6 +15,7 @@ use Nowo\SiteBackupBundle\Remote\BackupRemoteTargetInterface;
 use Nowo\SiteBackupBundle\Remote\InMemoryRemoteTarget;
 use Nowo\SiteBackupBundle\Remote\RemoteBackupPublisher;
 use Nowo\SiteBackupBundle\Remote\RemoteObject;
+use Nowo\SiteBackupBundle\Remote\RemoteStream;
 use Nowo\SiteBackupBundle\Remote\VerifyMode;
 use Nowo\SiteBackupBundle\Retention\RetentionPolicy;
 use PHPUnit\Framework\TestCase;
@@ -23,12 +24,24 @@ use RuntimeException;
 use Symfony\Component\Clock\MockClock;
 use Symfony\Component\Filesystem\Filesystem;
 
+use function array_fill;
 use function count;
+use function fclose;
+use function file_get_contents;
 use function file_put_contents;
 use function iterator_to_array;
 use function json_decode;
 use function stream_get_contents;
+use function stream_get_meta_data;
+use function stream_set_timeout;
+use function stream_socket_pair;
 use function strlen;
+use function substr;
+
+use const DATE_ATOM;
+use const STREAM_IPPROTO_IP;
+use const STREAM_PF_UNIX;
+use const STREAM_SOCK_STREAM;
 
 final class RemotePublisherTest extends TestCase
 {
@@ -219,6 +232,162 @@ final class RemotePublisherTest extends TestCase
         $orphans = array_map(static fn (RemoteObject $o): string => $o->key, $publisher->orphans($target, 'b/', 0));
         self::assertEqualsCanonicalizing(['b/foreign.bin', 'b/orphan.tar.gz', 'b/broken.tar.gz'], $orphans);
         self::assertSame([], $publisher->orphans($target, 'b/', 999_999_999));
+    }
+
+    /**
+     * 1.44.3: signing does not stop copies of the newest archive under other keys; they must not use up the policy.
+     */
+    public function testCopiesDoNotUseUpThePolicy(): void
+    {
+        $target    = new InMemoryRemoteTarget();
+        $publisher = $this->publisher();
+        $artifacts = [];
+        for ($i = 0; $i < 4; ++$i) {
+            $artifacts[$i] = $this->archiver->create();
+            $publisher->publish($artifacts[$i], $target, 'b/', 'b/' . $artifacts[$i]->getId() . '.tar.gz');
+            $this->clock->sleep(86400);
+        }
+        foreach (['b/copy1/', 'b/copy2/'] as $directory) {
+            $publisher->publish($artifacts[3], $target, 'b/', $directory . $artifacts[3]->getId() . '.tar.gz');
+        }
+
+        $report = $publisher->prune($target, 'b/', new RetentionPolicy(keepLast: 3), $artifacts[3]->getId());
+        self::assertSame(['b/' . $artifacts[0]->getId() . '.tar.gz'], $report->deletedKeys);
+        self::assertSame([], $report->errors);
+    }
+
+    /**
+     * 1.44.3: PHP turns an array key made only of digits into an integer.
+     */
+    public function testObjectNamesMadeOnlyOfDigits(): void
+    {
+        $target    = new InMemoryRemoteTarget(false);
+        $publisher = $this->publisher();
+        $ids       = [];
+        for ($i = 0; $i < 2; ++$i) {
+            $artifact = $this->archiver->create();
+            $publisher->publish($artifact, $target, '', $artifact->getId() . '.tar.gz');
+            $ids[] = $artifact->getId();
+            $this->clock->sleep(86400);
+        }
+        $this->put($target, '20261230');
+        $this->put($target, '20261231');
+        $this->put($target, '20261231.backup.json', '{not json');
+        $this->put($target, '20270101');
+        $this->put($target, '20270101.backup.json', (string) json_encode(['id' => '7', 'created_at' => $this->clock->now()->format(DATE_ATOM)]));
+
+        $orphans = array_map(static fn (RemoteObject $o): string => $o->key, $publisher->orphans($target, '', 0));
+        self::assertSame(['20261230'], $orphans);
+        $report = $publisher->prune($target, '', new RetentionPolicy(keepLast: 1), $ids[1]);
+        self::assertSame([$ids[0] . '.tar.gz'], $report->deletedKeys);
+        self::assertSame(['20261231.backup.json' => 'UnreadableSidecar'], $report->errors);
+    }
+
+    /**
+     * 1.44.3: valid JSON that does not describe a backup counts as an unreadable sidecar.
+     */
+    public function testASidecarOfAnotherShapeIsUnreadable(): void
+    {
+        $target   = new InMemoryRemoteTarget();
+        $artifact = $this->archiver->create();
+        $key      = 'b/' . $artifact->getId() . '.tar.gz';
+        $this->publisher()->publish($artifact, $target, 'b/', $key);
+        $good = ['id' => $artifact->getId(), 'created_at' => $artifact->getCreatedAt()->format(DATE_ATOM), 'size' => $artifact->getSizeBytes()];
+        foreach ([null, 5, [], ['a'], ['id' => 7] + $good, ['chain' => 'x'] + $good, ['chain' => ['chain_id' => 1]] + $good, ['chain' => ['chain_id' => 'c', 'parent_id' => ['x']]] + $good] as $case => $data) {
+            $target->overwrite($key . '.backup.json', (string) json_encode($data));
+            $report = $this->publisher()->prune($target, 'b/', new RetentionPolicy(keepLast: 1), $artifact->getId());
+            self::assertSame([$key . '.backup.json' => 'UnreadableSidecar'], $report->errors, 'case ' . $case);
+            self::assertSame([], $report->deletedKeys);
+        }
+    }
+
+    /**
+     * 1.44.3: a stream that sends nothing and never ends does not block a run.
+     */
+    public function testSilentAndFailingStreamsEnd(): void
+    {
+        $inner     = new InMemoryRemoteTarget();
+        $publisher = $this->publisher();
+        $artifact  = $this->archiver->create();
+        $key       = $artifact->getId() . '.tar.gz';
+        $target    = static fn (bool $fails): BackupRemoteTargetInterface => new class($inner, $fails) extends ForwardingTarget {
+            public function __construct(InMemoryRemoteTarget $inner, private readonly bool $fails)
+            {
+                parent::__construct($inner);
+            }
+
+            public function openRead(string $key)
+            {
+                return SilentReadStream::open('{"id":', $this->fails);
+            }
+        };
+
+        foreach ([[false, 'stalled'], [true, 'failed']] as [$fails, $message]) {
+            try {
+                $publisher->publish($artifact, $target($fails), '', $key, [], VerifyMode::FullRehash);
+                self::fail('Expected RemoteTargetException');
+            } catch (RemoteTargetException $e) {
+                self::assertStringContainsString($message, $e->getMessage());
+            }
+            // Nothing is known about the stored bytes: the copy stays, without a sidecar.
+            self::assertNotNull($inner->head($key));
+            self::assertNull($inner->head($key . '.backup.json'));
+            $inner->delete($key);
+        }
+
+        $publisher->publish($artifact, $inner, '', $key);
+        foreach ([false, true] as $fails) {
+            $report = $publisher->prune($target($fails), '', new RetentionPolicy(keepLast: 1), $artifact->getId());
+            self::assertSame([$key . '.backup.json' => 'UnreadableSidecar'], $report->errors);
+        }
+    }
+
+    /**
+     * 1.44.3: a slow connection, with pauses below the limit, is verified as usual.
+     */
+    public function testAFullRehashWaitsForASlowStream(): void
+    {
+        $inner    = new InMemoryRemoteTarget();
+        $artifact = $this->archiver->create();
+        $bytes    = (string) file_get_contents($artifact->getAbsolutePath());
+        // 20,000 empty reads of 10 ms each: 200 seconds on the test clock.
+        $pieces = [substr($bytes, 0, 10), ...array_fill(0, 20_000, ''), substr($bytes, 10, 10), ...array_fill(0, 20_000, ''), substr($bytes, 20)];
+        $slow   = new class($inner, $pieces) extends ForwardingTarget {
+            /**
+             * @param list<string> $pieces
+             */
+            public function __construct(InMemoryRemoteTarget $inner, private readonly array $pieces)
+            {
+                parent::__construct($inner);
+            }
+
+            public function openRead(string $key)
+            {
+                return SilentReadStream::open($this->pieces, ends: true);
+            }
+        };
+        $before = $this->clock->now()->getTimestamp();
+        $stored = $this->publisher()->publish($artifact, $slow, '', $artifact->getId() . '.tar.gz', [], VerifyMode::FullRehash);
+        self::assertSame($artifact->getSizeBytes(), $stored->sizeBytes);
+        self::assertGreaterThan(390, $this->clock->now()->getTimestamp() - $before);
+        self::assertNotNull($inner->head($stored->key . '.backup.json'));
+    }
+
+    /**
+     * 1.44.3: a read timeout of a PHP socket is no failure: the connection may still go on.
+     */
+    public function testAReadTimeoutOfASocketCountsAsNothingYet(): void
+    {
+        $pair = stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, STREAM_IPPROTO_IP);
+        self::assertIsArray($pair);
+        [$reader, $writer] = $pair;
+        stream_set_timeout($reader, 0, 1000);
+        self::assertSame('', RemoteStream::read($reader, 100, $this->clock));
+        self::assertTrue(stream_get_meta_data($reader)['timed_out']);
+        fwrite($writer, 'abc');
+        self::assertSame('abc', RemoteStream::read($reader, 100, $this->clock));
+        fclose($writer);
+        fclose($reader);
     }
 
     public function testPruneReportsDeleteErrorsAndListFailuresAreWrapped(): void

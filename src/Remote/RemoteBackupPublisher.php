@@ -25,6 +25,8 @@ use Symfony\Component\Clock\NativeClock;
 use Throwable;
 
 use function array_diff_key;
+use function array_fill_keys;
+use function array_filter;
 use function array_intersect_key;
 use function array_key_exists;
 use function array_keys;
@@ -36,7 +38,6 @@ use function count;
 use function fclose;
 use function feof;
 use function fopen;
-use function fread;
 use function fwrite;
 use function hash_final;
 use function hash_init;
@@ -78,14 +79,29 @@ final class RemoteBackupPublisher
 
     private const SIDECAR_MAX_BYTES = 64 * 1024;
 
+    /** A remote read that brings no byte for this long is given up (a stream may never say that it ended). */
+    private const IDLE_READ_SECONDS = 300;
+
     /** 1.36+: object metadata naming the chain of a chain member. */
     private const CHAIN_METADATA = 'nowo-chain-id';
 
     /** 1.44+: {@see PruneReport::$errors} value of an archive kept because an incremental that needs it is still there. */
     public const ERROR_DEPENDENT_NOT_DELETED = 'DependentNotDeleted';
 
+    /** 1.44.3+: {@see PruneReport::$errors} value, under the prefix: more archives without a sidecar than one run checks. */
+    public const ERROR_TOO_MANY_UNCHECKED = 'TooManyArchivesWithoutSidecar';
+
     /** Bundle backup ids (`Ymd-His-<8 hex>`); other ids in a sidecar are ignored by prune (EO-L3). */
     private const ID_PATTERN = '/^\d{8}-\d{6}-[0-9a-f]{8}$/';
+
+    /** The same id anywhere in an archive key. */
+    private const ID_IN_KEY_PATTERN = '/\d{8}-\d{6}-[0-9a-f]{8}/';
+
+    /** Most `head()` calls of one prune for archives without a sidecar. */
+    private const MAX_BARE_CHECKS = 1000;
+
+    /** Exception code: the stored copy could not be read to its end, so nothing is known about its bytes. */
+    private const NOT_CHECKED = 2;
 
     /** Tolerated clock skew for sidecar dates (EO-L3: future-dated sidecars are ignored). */
     private const FUTURE_SKEW_SECONDS = 300;
@@ -102,7 +118,8 @@ final class RemoteBackupPublisher
     /**
      * @param array<string, string> $extraMetadata host metadata (keys [a-z0-9-], not starting with `nowo-`)
      *
-     * @throws RemoteTargetException upload failure or verify mismatch (the object is deleted best effort, no sidecar)
+     * @throws RemoteTargetException upload failure or verify mismatch (the object is deleted best effort, no sidecar); 1.44.3+:
+     *                               a full rehash whose read stopped keeps the object, without a sidecar
      */
     public function publish(
         BackupArtifact $artifact,
@@ -143,7 +160,10 @@ final class RemoteBackupPublisher
         try {
             $stored = $this->verify($artifact, $target, $key, $verify);
         } catch (RemoteTargetException $e) {
-            $this->deleteQuietly($target, $key);
+            // 1.44.3+: a read that stopped says nothing about the stored bytes: that copy stays, without a sidecar.
+            if ($e->getCode() !== self::NOT_CHECKED) {
+                $this->deleteQuietly($target, $key);
+            }
 
             throw $e;
         }
@@ -180,6 +200,13 @@ final class RemoteBackupPublisher
      * that incremental failed in this run or (1.44.1+) because $filter rejects it. It is reported in
      * {@see PruneReport::$errors} as {@see self::ERROR_DEPENDENT_NOT_DELETED} and the next run retries.
      *
+     * 1.44.3+: the chain named by the metadata of an archive object (`nowo-chain-id`) counts as well. An archive without
+     * a sidecar, or whose sidecar names another chain or none, keeps the chain its object names. This needs a target
+     * that gives the metadata back, in `list()` or in `head()`. `head()` is asked only when the policy drops something and
+     * `list()` gave no metadata: for the archives without a sidecar whose key holds a backup id when a chain is to be
+     * deleted (at most {@see self::MAX_BARE_CHECKS}), and, with $requireSignature, for the archives with a sidecar. When
+     * it fails, no backup of a chain is deleted in that run, and a warning names the key.
+     *
      * @param (callable(array<string, mixed>): bool)|null $filter only sidecars it accepts are counted and deleted
      *                                                            (e.g. one plan); one it rejects is never deleted and
      *                                                            keeps the backups it depends on (1.44.1+)
@@ -192,14 +219,25 @@ final class RemoteBackupPublisher
         ?callable $filter = null,
         ?bool $requireSignature = null,
     ): PruneReport {
-        $required                 = $requireSignature ?? ($this->signer instanceof BackupSigner && $this->signer->isRequired());
-        $latest                   = $this->clock->now()->getTimestamp() + self::FUTURE_SKEW_SECONDS;
-        $keysById                 = [];
-        $items                    = [];
-        [$catalogue, $unreadable] = $this->catalogue($target, $prefix);
-        $errors                   = [];
-        $blind                    = false;
+        $required = $requireSignature ?? ($this->signer instanceof BackupSigner && $this->signer->isRequired());
+        $latest   = $this->clock->now()->getTimestamp() + self::FUTURE_SKEW_SECONDS;
+        $members  = [];
+        $chained  = [];
+        $items    = [];
+        // Flysystem gives no metadata back: asking for it would only cost requests.
+        $asks                            = !$target instanceof FlysystemRemoteTarget;
+        [$catalogue, $unreadable, $bare] = $this->catalogue($target, $prefix);
+        $errors                          = [];
+        $blind                           = false;
+        // PP-D1-I1: a prefix without any chain keeps the 1.35 behaviour (an unreadable sidecar is reported and skipped);
+        // with chains that archive could be a parent, so nothing is pruned in this run.
+        $hasChains = false;
+        foreach ($catalogue as [$sidecar]) {
+            $hasChains = $hasChains || is_array($sidecar['chain'] ?? null);
+        }
         foreach ($unreadable as $archiveKey => $object) {
+            // PHP turns a key made only of digits into an integer.
+            $archiveKey = (string) $archiveKey;
             // PP-M5: never skip silently. The archive's own metadata names its chain: that chain is kept whole; without
             // it nothing is pruned in this run (the archive could be the parent of anything).
             $errors[$archiveKey . self::SIDECAR_SUFFIX] = 'UnreadableSidecar';
@@ -217,10 +255,14 @@ final class RemoteBackupPublisher
         // rejects (or one that is not trusted) needs its chain as much as any other.
         $parentOf = [];
         foreach ($catalogue as $archiveKey => [$sidecar, $object]) {
-            $chain    = is_array($sidecar['chain'] ?? null) ? $sidecar['chain'] : [];
-            $parentId = $chain['parent_id'] ?? null;
+            $archiveKey = (string) $archiveKey;
+            $chain      = is_array($sidecar['chain'] ?? null) ? $sidecar['chain'] : [];
+            $parentId   = $chain['parent_id'] ?? null;
             if (is_string($parentId)) {
                 $parentOf[$archiveKey] = $parentId;
+            }
+            if ($chain !== []) {
+                $chained[(string) $sidecar['id']] = true;
             }
             if ($filter !== null && !$filter($sidecar)) {
                 continue;
@@ -234,18 +276,71 @@ final class RemoteBackupPublisher
                 }
                 continue;
             }
-            $keysById[$id][] = $archiveKey;
-            $items[]         = RetentionItem::fromMeta($id, $createdAt, $chain);
+            $members[$archiveKey] = RetentionItem::fromMeta($id, $createdAt, $chain);
+        }
+
+        // 1.44.3+: the archive object names its chain too (`nowo-chain-id`). An archive that names another chain than its
+        // sidecar does (the signature does not cover the chain block), or that has no sidecar, keeps that chain. The
+        // metadata of the listing is free; head() is asked only when the answer can change what is deleted.
+        $seen = ['chains' => [], 'errors' => []];
+        foreach ($catalogue as $archiveKey => [$sidecar, $object]) {
+            $this->compareChain($target, (string) $archiveKey, $object, $sidecar, false, $seen);
+        }
+        foreach ($bare as $archiveKey => $object) {
+            $this->compareChain($target, (string) $archiveKey, $object, null, false, $seen);
+        }
+        [$plan, $keysById] = $this->planMembers($members, $items, $seen, $policy, $justCreatedId);
+        if ($blind && $hasChains) {
+            $this->logUnknownChain('SiteBackup: the chain of a remote archive with an unreadable sidecar is unknown; no backup is deleted in this run.', count($plan));
+            $plan = [];
+        }
+        $unsure = false;
+        if ($plan !== [] && $asks) {
+            $planned    = array_fill_keys($plan, true);
+            $dropsChain = array_intersect_key($chained, $planned) !== [];
+            if ($required) {
+                foreach ($catalogue as $archiveKey => [$sidecar, $object]) {
+                    // Without a chain among them only the archives to delete have to be checked.
+                    if ($dropsChain || isset($planned[(string) $sidecar['id']])) {
+                        $unsure = !$this->compareChain($target, (string) $archiveKey, $object, $sidecar, true, $seen) || $unsure;
+                    }
+                }
+            }
+            $calls = 0;
+            foreach ($dropsChain ? $bare : [] as $archiveKey => $object) {
+                // Only a key with a backup id can be a backup of this bundle that prune() could know; other objects of a
+                // shared prefix are never asked.
+                if (isset($object->metadata['nowo-backup-id']) || preg_match(self::ID_IN_KEY_PATTERN, (string) $archiveKey) !== 1) {
+                    continue;
+                }
+                if ($unsure) {
+                    break;
+                }
+                if (++$calls > self::MAX_BARE_CHECKS) {
+                    $this->logger?->warning('SiteBackup: too many remote archives without a sidecar to check.', ['bundle' => 'site_backup', 'action' => 'prune', 'checked' => self::MAX_BARE_CHECKS]);
+                    $errors[$prefix] = self::ERROR_TOO_MANY_UNCHECKED;
+                    $unsure          = true;
+                    break;
+                }
+                $unsure = !$this->compareChain($target, (string) $archiveKey, $object, null, true, $seen);
+            }
+            $errors += $seen['errors'];
+            // A backup without a chain block became a chain member: an unknown archive could be its parent, as above.
+            [$plan, $keysById] = $this->planMembers($members, $items, $seen, $policy, $justCreatedId);
+            if ($blind && $seen['chains'] !== []) {
+                $this->logUnknownChain('SiteBackup: the chain of a remote archive with an unreadable sidecar is unknown; no backup is deleted in this run.', count($plan));
+                $plan = [];
+            }
+            if ($unsure) {
+                // One archive could not be checked: it may belong to any chain. No other backup can depend on a backup
+                // without a chain, so only those are deleted.
+                $before = count($plan);
+                $plan   = array_values(array_filter($plan, static fn (string $id): bool => !isset($chained[$id])));
+                $this->logUnknownChain('SiteBackup: the chain of a remote archive is unknown; no backup of a chain is deleted in this run.', $before - count($plan));
+            }
         }
 
         $deleted = [];
-        // PP-D1-I1: a prefix without any chain sidecar keeps the 1.35 behaviour (the unreadable one is reported and
-        // skipped); with chains it could be a parent, so nothing is pruned in this run.
-        $hasChains = false;
-        foreach ($catalogue as [$sidecar]) {
-            $hasChains = $hasChains || is_array($sidecar['chain'] ?? null);
-        }
-        $plan = $blind && $hasChains ? [] : RetentionPlanner::plan($items, $policy, $justCreatedId, $this->clock->now());
         // Archive key => id of what the policy drops. With chains, newest first (like the local retention). A backup
         // published under several keys of the prefix is dropped with all its copies.
         $dropped = [];
@@ -302,6 +397,77 @@ final class RemoteBackupPublisher
         $this->eventDispatcher?->dispatch(new RemoteBackupPrunedEvent($prefix, $report));
 
         return $report;
+    }
+
+    /**
+     * The ids the policy drops, and the archive keys of each trusted id. An archive in $seen is not trusted.
+     *
+     * @param array<RetentionItem> $members archive key => trusted archive
+     * @param list<RetentionItem> $items what the planner must also know (not trusted, unreadable)
+     * @param array{chains: array<string>, errors: array<string, string>} $seen
+     *
+     * @return array{0: list<string>, 1: array<string, list<string>>}
+     */
+    private function planMembers(array $members, array $items, array $seen, RetentionPolicy $policy, string $justCreatedId): array
+    {
+        $keysById = [];
+        foreach ($members as $archiveKey => $item) {
+            if (isset($seen['chains'][$archiveKey]) || isset($seen['errors'][$archiveKey])) {
+                // It stays, so the chain its sidecar names stays too (the chain its object names: below).
+                $items[] = new RetentionItem('claimed:' . $archiveKey, $this->clock->now(), false, $item->chainId, $item->parentId);
+                continue;
+            }
+            $keysById[$item->id][] = (string) $archiveKey;
+            $items[]               = $item;
+        }
+        foreach ($seen['chains'] as $archiveKey => $chainId) {
+            $items[] = new RetentionItem('unconfirmed:' . $archiveKey, $this->clock->now(), false, $chainId);
+        }
+
+        return [RetentionPlanner::plan($items, $policy, $justCreatedId, $this->clock->now()), $keysById];
+    }
+
+    private function logUnknownChain(string $message, int $notDeleted): void
+    {
+        if ($notDeleted > 0) {
+            $this->logger?->warning($message, ['bundle' => 'site_backup', 'action' => 'prune', 'not_deleted' => $notDeleted]);
+        }
+    }
+
+    /**
+     * Compares the chain in the metadata of an archive object with its sidecar and records a difference in $seen, or the
+     * failure to read the metadata.
+     *
+     * @param array<string, mixed>|null $sidecar null = the archive has none
+     * @param bool $ask false = only the metadata of the listing
+     * @param array{chains: array<string>, errors: array<string, string>} $seen archive key => chain of the object; archive key => exception class
+     *
+     * @param-out array{chains: array<string>, errors: array<string, string>} $seen
+     *
+     * @return bool false when the metadata could not be read
+     */
+    private function compareChain(BackupRemoteTargetInterface $target, string $archiveKey, RemoteObject $object, ?array $sidecar, bool $ask, array &$seen): bool
+    {
+        if (isset($seen['chains'][$archiveKey]) || isset($seen['errors'][$archiveKey])) {
+            return !isset($seen['errors'][$archiveKey]);
+        }
+        [, $chainId, $failure] = $this->chainOf($target, $archiveKey, $object, $ask);
+        if ($failure !== null) {
+            $seen['errors'][$archiveKey] = $failure;
+            $this->logger?->warning('SiteBackup: the metadata of a remote archive cannot be read.', ['bundle' => 'site_backup', 'action' => 'prune', 'key' => $archiveKey, 'exception_class' => $failure]);
+
+            return false;
+        }
+        $named = is_array($sidecar['chain'] ?? null) ? ($sidecar['chain']['chain_id'] ?? null) : null;
+        if ($chainId !== null && $chainId !== $named) {
+            $seen['chains'][$archiveKey] = $chainId;
+            $message                     = $sidecar === null
+                ? 'SiteBackup: remote archive of a chain without a sidecar; it is kept and so is its chain.'
+                : 'SiteBackup: a remote sidecar does not name the chain of its archive; the archive is kept and so is its chain.';
+            $this->logger?->warning($message, ['bundle' => 'site_backup', 'action' => 'prune', 'key' => $archiveKey]);
+        }
+
+        return true;
     }
 
     /**
@@ -366,6 +532,7 @@ final class RemoteBackupPublisher
         $limit   = $this->clock->now()->getTimestamp() - $olderThanSeconds;
         $orphans = [];
         foreach ($objects as $key => $object) {
+            $key = (string) $key;
             if (str_ends_with($key, self::SIDECAR_SUFFIX) || isset($objects[$key . self::SIDECAR_SUFFIX]) || isset($object->metadata[self::CHAIN_METADATA])) {
                 continue;
             }
@@ -536,11 +703,13 @@ final class RemoteBackupPublisher
 
         try {
             $context = hash_init('sha256');
-            while (!feof($stream)) {
-                hash_update($context, (string) fread($stream, self::CHUNK_BYTES));
+            foreach ($this->chunks($stream, self::CHUNK_BYTES) as $chunk) {
+                hash_update($context, $chunk);
             }
 
             return hash_final($context);
+        } catch (RemoteTargetException $e) {
+            throw new RemoteTargetException('Upload verification could not finish; the stored copy was kept without a sidecar. ' . $e->getMessage(), self::NOT_CHECKED, $e);
         } finally {
             if (is_resource($stream)) {
                 fclose($stream);
@@ -579,9 +748,9 @@ final class RemoteBackupPublisher
     }
 
     /**
-     * Archive key => [sidecar, archive object], for archives under $prefix that have a readable sidecar.
+     * The archives under $prefix by the state of their sidecar. A key made only of digits is an integer in these arrays.
      *
-     * @return array{0: array<string, array{0: array<string, mixed>, 1: RemoteObject}>, 1: array<string, RemoteObject>} readable, unreadable (archive key => object)
+     * @return array{0: array<array{0: array<string, mixed>, 1: RemoteObject}>, 1: array<RemoteObject>, 2: array<RemoteObject>} archive key => [readable sidecar, object]; archive key => object for the unreadable ones; the same for the objects without a sidecar
      */
     private function catalogue(BackupRemoteTargetInterface $target, string $prefix): array
     {
@@ -592,8 +761,13 @@ final class RemoteBackupPublisher
 
         $catalogue  = [];
         $unreadable = [];
-        foreach ($keys as $key => $_) {
+        $bare       = [];
+        foreach ($keys as $key => $object) {
+            $key = (string) $key;
             if (!str_ends_with($key, self::SIDECAR_SUFFIX)) {
+                if (!isset($keys[$key . self::SIDECAR_SUFFIX])) {
+                    $bare[$key] = $object;
+                }
                 continue;
             }
             $archiveKey = substr($key, 0, -strlen(self::SIDECAR_SUFFIX));
@@ -608,31 +782,60 @@ final class RemoteBackupPublisher
             }
         }
 
-        return [$catalogue, $unreadable];
+        return [$catalogue, $unreadable, $bare];
     }
 
     /**
-     * What an archive object's metadata says about its chain (listing first, then head): [known, chain id]. Known =
-     * the object carries the bundle's metadata (`nowo-backup-id`): without `nowo-chain-id` it is not a chain member.
+     * What an archive object's metadata says about its chain (listing first, then head): [known, chain id, failure].
+     * Known = the object carries the bundle's metadata (`nowo-backup-id`): without `nowo-chain-id` it is not a chain
+     * member. Failure = class of the exception that head threw.
      *
-     * @return array{0: bool, 1: ?string}
+     * @param bool $ask false = only the metadata of the listing
+     *
+     * @return array{0: bool, 1: ?string, 2: ?class-string<Throwable>}
      */
-    private function chainOf(BackupRemoteTargetInterface $target, string $archiveKey, RemoteObject $object): array
+    private function chainOf(BackupRemoteTargetInterface $target, string $archiveKey, RemoteObject $object, bool $ask = true): array
     {
         $metadata = $object->metadata;
-        if (!isset($metadata['nowo-backup-id'])) {
+        if ($ask && !isset($metadata['nowo-backup-id'])) {
             try {
                 $metadata = $target->head($archiveKey)->metadata ?? [];
-            } catch (Throwable) {
-                $metadata = [];
+            } catch (Throwable $e) {
+                return [false, null, $e::class];
             }
         }
         if (!isset($metadata['nowo-backup-id'])) {
-            return [false, null];
+            return [false, null, null];
         }
         $chainId = $metadata[self::CHAIN_METADATA] ?? null;
 
-        return [true, is_string($chainId) && $chainId !== '' ? $chainId : null];
+        return [true, is_string($chainId) && $chainId !== '' ? $chainId : null, null];
+    }
+
+    /**
+     * The stream in chunks until it ends; a stream that fails or stays silent for {@see self::IDLE_READ_SECONDS} throws.
+     * A read timeout of the connection only counts as silence.
+     *
+     * @param resource $stream
+     * @param positive-int $length
+     *
+     * @throws RemoteTargetException
+     *
+     * @return iterable<string>
+     */
+    private function chunks($stream, int $length): iterable
+    {
+        $last = $this->clock->now()->getTimestamp();
+        while (!feof($stream)) {
+            $chunk = RemoteStream::read($stream, $length, $this->clock);
+            $now   = $this->clock->now()->getTimestamp();
+            if ($chunk !== '') {
+                $last = $now;
+                yield $chunk;
+            } elseif ($now - $last > self::IDLE_READ_SECONDS) {
+                throw new RemoteTargetException('The remote read stalled.');
+            }
+        }
     }
 
     /**
@@ -644,10 +847,16 @@ final class RemoteBackupPublisher
             $stream = $target->openRead($key);
             // EO-I10: network streams return short reads; read up to the cap in a loop.
             $raw = '';
-            while (!feof($stream) && strlen($raw) <= self::SIDECAR_MAX_BYTES) {
-                $raw .= (string) fread($stream, self::SIDECAR_MAX_BYTES + 1 - strlen($raw));
+            try {
+                foreach ($this->chunks($stream, self::SIDECAR_MAX_BYTES + 1) as $chunk) {
+                    $raw .= $chunk;
+                    if (strlen($raw) > self::SIDECAR_MAX_BYTES) {
+                        break;
+                    }
+                }
+            } finally {
+                fclose($stream);
             }
-            fclose($stream);
             if (strlen($raw) > self::SIDECAR_MAX_BYTES) {
                 return null;
             }
@@ -657,6 +866,11 @@ final class RemoteBackupPublisher
         }
 
         if (!is_array($data) || !is_string($data['id'] ?? null) || !is_string($data['created_at'] ?? null)) {
+            return null;
+        }
+        // 1.44.3+: with a chain block of a wrong type nobody could see what the archive depends on.
+        $chain = $data['chain'] ?? [];
+        if (!is_array($chain) || !is_string($chain['chain_id'] ?? '') || !is_string($chain['parent_id'] ?? '')) {
             return null;
         }
 

@@ -145,6 +145,20 @@ final class RetentionPlannerTest extends TestCase
         }
     }
 
+    public function testCopiesOfABackupCountOnce(): void
+    {
+        // The newest backup three times, one copy with another date.
+        $items = [...$this->daily(5), new RetentionItem('d0', $this->now), new RetentionItem('d0', $this->now->modify('-20 hours'))];
+
+        self::assertSame(['d4', 'd3'], RetentionPlanner::plan($items, new RetentionPolicy(keepLast: 3), 'd0', $this->now));
+        self::assertSame(['d4', 'd3', 'd2'], RetentionPlanner::plan($items, new RetentionPolicy(keepDaily: 2), 'd0', $this->now), 'a copy takes no day of another backup');
+
+        // A dropped backup with copies is returned once; its newest copy decides.
+        $items = [...$this->daily(3), new RetentionItem('d2', $this->now->modify('-3 days'))];
+        self::assertSame(['d2', 'd1'], RetentionPlanner::plan($items, new RetentionPolicy(keepLast: 1), 'd0', $this->now));
+        self::assertSame([], RetentionPlanner::plan($items, new RetentionPolicy(maxAgeDays: 3), 'd0', $this->now));
+    }
+
     public function testPolicyValidation(): void
     {
         try {

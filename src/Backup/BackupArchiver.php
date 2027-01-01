@@ -51,9 +51,11 @@ use SensitiveParameter;
 use Symfony\Component\Clock\NativeClock;
 use Symfony\Component\Filesystem\Filesystem;
 use Symfony\Component\Finder\Finder;
+use Symfony\Component\Finder\SplFileInfo;
 use Symfony\Component\Process\Exception\ProcessTimedOutException;
 use Symfony\Component\Process\Process;
 use Throwable;
+use ValueError;
 use ZipArchive;
 
 use function array_filter;
@@ -66,6 +68,7 @@ use function array_reverse;
 use function array_unique;
 use function array_values;
 use function bin2hex;
+use function chmod;
 use function class_exists;
 use function count;
 use function deflate_add;
@@ -78,6 +81,7 @@ use function escapeshellarg;
 use function explode;
 use function fclose;
 use function feof;
+use function fflush;
 use function file_exists;
 use function file_get_contents;
 use function file_put_contents;
@@ -86,10 +90,13 @@ use function filesize;
 use function fnmatch;
 use function fopen;
 use function fread;
+use function fsync;
 use function function_exists;
 use function fwrite;
 use function glob;
+use function hash;
 use function hash_equals;
+use function hash_file;
 use function hash_final;
 use function hash_init;
 use function hash_update;
@@ -176,6 +183,13 @@ final class BackupArchiver
 
     /** Default extraction limits (EN-I8): total bytes, entries, compression ratio (checked above 64 MiB). */
     public const DEFAULT_EXTRACT_LIMITS = ['max_bytes' => 107_374_182_400, 'max_entries' => 200_000, 'max_ratio' => 200];
+
+    /** Temporary sidecar files: hidden, never `*.meta.json`. */
+    private const SIDECAR_TEMP_PREFIX = '.nowo-site-backup-sidecar.';
+
+    private const SIDECAR_TEMP_SUFFIX = '.tmp';
+
+    private const SIDECAR_TEMP_MIN_AGE = 3600;
 
     private const RATIO_FLOOR_BYTES = 64 * 1024 * 1024;
 
@@ -701,6 +715,11 @@ final class BackupArchiver
             throw new CorruptArchiveException('This incremental backup does not continue the previous archive of the chain.');
         }
 
+        // 1.44.3+: with ids of another type nobody could see later what the backup depends on.
+        if (!is_string($original['chain_id'] ?? '') || !is_string($original['parent_id'] ?? '')) {
+            throw new CorruptArchiveException('The chain ids recorded in this archive are not valid.');
+        }
+
         $meta = [];
         foreach (self::CHAIN_META_KEYS as $key) {
             if (array_key_exists($key, $original)) {
@@ -1155,12 +1174,15 @@ final class BackupArchiver
 
     /**
      * Removes staging directories left by killed processes (owner-only dirs with the bundle prefix) under `work_dir`.
-     * Does nothing without a configured `work_dir` (the system temp dir is never scanned).
+     * Without a configured `work_dir` no directory is removed (the system temp dir is never scanned).
+     * 1.44.3+: also removes temporary sidecar files older than an hour from `storage_dir` (not counted).
      *
      * @return int number of directories removed
      */
     public function removeStaleWorkDirectories(int $olderThanSeconds): int
     {
+        $this->removeStaleSidecarFiles($olderThanSeconds);
+
         $root = $this->workDir;
         if ($root === null || $root === '' || !is_dir($root)) {
             return 0;
@@ -1180,31 +1202,95 @@ final class BackupArchiver
     }
 
     /**
+     * The backups of `storage_dir`, newest id first. A sidecar that does not describe a backup is left out, see
+     * {@see self::unreadableSidecars()}.
+     *
      * @return list<BackupArtifact>
      */
     public function listArtifacts(): array
+    {
+        $list = [];
+        foreach ($this->sidecarFiles() as $file) {
+            $artifact = self::artifactFrom($this->decodeSidecarFile($file->getPathname()));
+            if ($artifact instanceof BackupArtifact) {
+                $list[] = $artifact;
+            }
+        }
+
+        return array_reverse($list);
+    }
+
+    /**
+     * File names of the local sidecars whose dependencies are not known (1.44.3+): {@see self::listArtifacts()} cannot
+     * list them, or their chain fields have a wrong type.
+     *
+     * @internal
+     *
+     * @return list<string>
+     */
+    public function unreadableSidecars(): array
+    {
+        $names = [];
+        foreach ($this->sidecarFiles() as $file) {
+            $data  = $this->decodeSidecarFile($file->getPathname());
+            $meta  = $data['meta'] ?? [];
+            $known = is_array($meta) && is_string($meta['chain_id'] ?? '') && is_string($meta['parent_id'] ?? '');
+            if (!$known || !self::artifactFrom($data) instanceof BackupArtifact) {
+                $names[] = $file->getFilename();
+            }
+        }
+
+        return $names;
+    }
+
+    /**
+     * @return iterable<SplFileInfo>
+     */
+    private function sidecarFiles(): iterable
     {
         if (!is_dir($this->storageDir)) {
             return [];
         }
 
-        $finder = (new Finder())->files()->in($this->storageDir)->depth(0)->name('*.meta.json')->sortByName(true);
-        $list   = [];
-        foreach ($finder as $file) {
-            $raw = file_get_contents($file->getPathname());
-            if ($raw === false) {
-                continue;
-            }
-            try {
-                /** @var array<string, mixed> $data */
-                $data   = json_decode($raw, true, 512, JSON_THROW_ON_ERROR);
-                $list[] = BackupArtifact::fromArray($data);
-            } catch (JsonException) {
-                continue;
-            }
+        return (new Finder())->files()->in($this->storageDir)->depth(0)->name('*.meta.json')->sortByName(true);
+    }
+
+    /**
+     * @return array<string, mixed>|null
+     */
+    private function decodeSidecarFile(string $path): ?array
+    {
+        $raw = file_get_contents($path);
+        if ($raw === false) {
+            return null;
+        }
+        try {
+            $data = json_decode($raw, true, 512, JSON_THROW_ON_ERROR);
+        } catch (JsonException) {
+            return null;
         }
 
-        return array_reverse($list);
+        if (!is_array($data)) {
+            return null;
+        }
+
+        /* @var array<string, mixed> $data */
+        return $data;
+    }
+
+    /**
+     * @param array<string, mixed>|null $data
+     *
+     * @return BackupArtifact|null null when the fields a backup cannot do without are missing or unusable
+     */
+    private static function artifactFrom(?array $data): ?BackupArtifact
+    {
+        try {
+            return $data === null ? null : BackupArtifact::fromArray($data);
+        } catch (InvalidArgumentException|ValueError) {
+            // No id, filename or path, a negative size, or (ValueError) a date with a NUL byte.
+            return null;
+        }
     }
 
     public function find(string $id): ?BackupArtifact
@@ -2651,23 +2737,69 @@ final class BackupArchiver
         return min($this->extractLimits['max_bytes'], $byRatio);
     }
 
+    /**
+     * Writes the sidecar in one step: a process killed here leaves no half-written `.meta.json`. The temporary file is
+     * hidden and has another extension, so it is never listed; {@see self::removeStaleSidecarFiles()} removes leftovers.
+     */
     private function writeSidecar(BackupArtifact $artifact): void
     {
         $path = $this->sidecarPath($artifact->getId());
         try {
-            file_put_contents(
-                $path,
-                json_encode($artifact->toArray(), JSON_THROW_ON_ERROR | JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES),
-            );
+            $json = json_encode($artifact->toArray(), JSON_THROW_ON_ERROR | JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES);
         } catch (JsonException $e) {
             throw new RuntimeException('Unable to write backup sidecar: ' . $e->getMessage(), 0, $e);
         }
-        $this->filesystem->chmod($path, 0o600);
+
+        $tmp = $this->storagePath(self::SIDECAR_TEMP_PREFIX . $artifact->getId() . '.' . bin2hex(random_bytes(6)) . self::SIDECAR_TEMP_SUFFIX);
+        try {
+            // Owner-only before it has content.
+            $handle = @fopen($tmp, 'x');
+            if ($handle === false) {
+                throw new RuntimeException('Unable to write backup sidecar.');
+            }
+            try {
+                $written = @chmod($tmp, 0o600) && @fwrite($handle, $json) === strlen($json) && @fflush($handle);
+                $synced  = $written && @fsync($handle);
+            } finally {
+                $closed = @fclose($handle);
+            }
+            // Some file systems have no fsync(), others report a full disk only there or when the file is closed: then the
+            // file is read back.
+            if ($written && (!$synced || !$closed)) {
+                $written = @hash_file('sha256', $tmp) === hash('sha256', $json);
+            }
+            if (!$written || !@rename($tmp, $path)) {
+                throw new RuntimeException('Unable to write backup sidecar.');
+            }
+        } finally {
+            if (is_file($tmp)) {
+                @unlink($tmp);
+            }
+        }
+    }
+
+    /**
+     * Removes temporary sidecar files of killed processes; those of the last hour may be in use.
+     */
+    private function removeStaleSidecarFiles(int $olderThanSeconds): void
+    {
+        $limit = $this->clock->now()->getTimestamp() - max(self::SIDECAR_TEMP_MIN_AGE, $olderThanSeconds);
+        foreach (glob($this->storagePath(self::SIDECAR_TEMP_PREFIX . '*' . self::SIDECAR_TEMP_SUFFIX)) ?: [] as $file) {
+            $mtime = @filemtime($file);
+            if ($mtime !== false && $mtime <= $limit) {
+                @unlink($file);
+            }
+        }
+    }
+
+    private function storagePath(string $name): string
+    {
+        return rtrim($this->storageDir, '/\\') . '/' . $name;
     }
 
     private function sidecarPath(string $id): string
     {
-        return rtrim($this->storageDir, '/\\') . '/' . $id . '.meta.json';
+        return $this->storagePath($id . '.meta.json');
     }
 
     private function deflateContext(int $level): DeflateContext

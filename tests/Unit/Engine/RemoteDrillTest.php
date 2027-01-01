@@ -60,7 +60,9 @@ use Symfony\Component\Console\Tester\CommandTester;
 use Symfony\Component\Filesystem\Filesystem;
 use Symfony\Component\Lock\LockFactory;
 
+use function array_fill;
 use function array_map;
+use function base64_encode;
 use function bin2hex;
 use function count;
 use function file_get_contents;
@@ -74,12 +76,22 @@ use function in_array;
 use function is_string;
 use function json_decode;
 use function random_bytes;
+use function restore_error_handler;
 use function rewind;
+use function set_error_handler;
 use function str_repeat;
+use function stream_get_contents;
+use function stream_get_meta_data;
 use function stream_get_wrappers;
+use function stream_socket_pair;
 use function stream_wrapper_register;
 use function strlen;
 use function substr;
+
+use const E_WARNING;
+use const STREAM_IPPROTO_IP;
+use const STREAM_PF_UNIX;
+use const STREAM_SOCK_STREAM;
 
 /**
  * 1.41+: remote restore drill (Beacon request 2026-12-01) — fetch, checks before decryption, approval + escrow,
@@ -584,6 +596,139 @@ final class RemoteDrillTest extends TestCase
         self::assertSame([], glob($this->root . '/imported-*') ?: []);
     }
 
+    /**
+     * 1.44.3: PHP gives no `timed_out` for some streams, for example a `php://temp` copy made by the storage client.
+     */
+    public function testBufferedCopiesAreReadWithoutWarnings(): void
+    {
+        $artifact = $this->publishBackup();
+        $id       = $artifact->getId();
+        $key      = 'backups/' . $id . '.tar.gz';
+        $bytes    = (string) file_get_contents($artifact->getAbsolutePath());
+        $openers  = [
+            'temp' => static fn (string $data) => self::memory($data, 'php://temp'),
+            'data' => static function (string $data) {
+                $stream = fopen('data:application/octet-stream;base64,' . base64_encode($data), 'r');
+                self::assertIsResource($stream);
+
+                return $stream;
+            },
+        ];
+
+        $warnings = [];
+        // @phpstan-ignore frankenphp.worker.noSetErrorExceptionHandler (test process only, restored in the finally below)
+        set_error_handler(static function (int $level, string $message) use (&$warnings): bool {
+            // A warning silenced with @ does not count.
+            if ((error_reporting() & $level) !== 0) {
+                $warnings[] = $message;
+            }
+
+            return true;
+        }, E_WARNING);
+        try {
+            foreach ($openers as $name => $open) {
+                self::assertArrayNotHasKey('timed_out', stream_get_meta_data($open('x')), $name);
+                $schema = 'drill_' . $name;
+                $this->stats($schema, ['user' => [3, '111']]);
+                $drill  = fn (string $data): RemoteRestoreDrillInterface => $this->remoteDrill(restricted: true, resolver: new FixedResolver(new RemoteDrillSource(new ScriptedRemoteTarget($this->target, open: fn (string $k) => $k === $key ? $open($data) : $open((string) stream_get_contents($this->target->openRead($k)))), $key, 'backups/', backupId: $id)));
+                $result = $drill($bytes)->drill(new RemoteDrillRequest('ops', backupId: $id, schema: $schema));
+                self::assertSame($key, $result->remoteKey);
+
+                // A short copy is still refused.
+                try {
+                    $drill(substr($bytes, 0, -1))->drill(new RemoteDrillRequest('ops', backupId: $id, schema: $schema));
+                    self::fail('Expected CorruptArchiveException: ' . $name);
+                } catch (CorruptArchiveException $e) {
+                    self::assertStringContainsString('does not match the size and SHA-256', $e->getMessage());
+                }
+            }
+        } finally {
+            restore_error_handler();
+        }
+        self::assertSame([], $warnings);
+    }
+
+    /**
+     * 1.44.3: a target that downloads the whole archive in openRead() spends the same download_timeout.
+     */
+    public function testTheDeadlineCountsTheOpeningOfTheArchive(): void
+    {
+        $artifact = $this->publishBackup();
+        $id       = $artifact->getId();
+        $key      = 'backups/' . $id . '.tar.gz';
+        $this->stats('drill_open', ['user' => [3, '111']]);
+        $request = new RemoteDrillRequest('ops', backupId: $id, schema: 'drill_open');
+        foreach ([60 => true, 61 => false] as $seconds => $accepted) {
+            $clock  = new MockClock('2026-12-01 10:00:00');
+            $target = new ScriptedRemoteTarget($this->target, open: function (string $k) use ($key, $clock, $seconds) {
+                if ($k === $key) {
+                    $clock->sleep($seconds);
+                }
+
+                return self::memory((string) stream_get_contents($this->target->openRead($k)), 'php://temp');
+            });
+            $drill = $this->remoteDrill(restricted: true, resolver: new FixedResolver(new RemoteDrillSource($target, $key, 'backups/', backupId: $id)), clock: $clock, downloadTimeout: 60);
+            try {
+                $drill->drill($request);
+                self::assertTrue($accepted, 'a copy that arrived too late was accepted');
+            } catch (RemoteTargetException $e) {
+                self::assertFalse($accepted);
+                self::assertStringContainsString('download_timeout', $e->getMessage());
+            }
+            self::assertSame([], glob($this->root . '/work/*') ?: []);
+        }
+    }
+
+    /**
+     * 1.44.3: a stream that brings nothing and never ends stops at the deadline, for the archive and for the sidecar.
+     */
+    public function testSilentStreamsStopAtTheDeadline(): void
+    {
+        $artifact = $this->publishBackup();
+        $id       = $artifact->getId();
+        $key      = 'backups/' . $id . '.tar.gz';
+        foreach ([$key => 'abc', $key . '.backup.json' => '{"id":'] as $silent => $start) {
+            $clock  = new MockClock('2026-12-01 10:00:00');
+            $target = new ScriptedRemoteTarget($this->target, open: fn (string $k) => $k === $silent ? SilentReadStream::open($start) : $this->target->openRead($k));
+            $drill  = $this->remoteDrill(restricted: true, resolver: new FixedResolver(new RemoteDrillSource($target, $key, 'backups/', backupId: $id)), clock: $clock, downloadTimeout: 60);
+            try {
+                $drill->drill(new RemoteDrillRequest('ops', backupId: $id));
+                self::fail('Expected RemoteTargetException: ' . $silent);
+            } catch (RemoteTargetException $e) {
+                self::assertStringContainsString('download_timeout', $e->getMessage());
+            }
+            self::assertSame(61, $clock->now()->getTimestamp() - (new DateTimeImmutable('2026-12-01 10:00:00'))->getTimestamp());
+        }
+    }
+
+    /**
+     * 1.44.3: a healthy stream with empty reads in between passes; a read timeout of PHP itself still stops the drill.
+     */
+    public function testSlowStreamsPassAndASocketTimeoutStops(): void
+    {
+        $artifact = $this->publishBackup();
+        $id       = $artifact->getId();
+        $key      = 'backups/' . $id . '.tar.gz';
+        $bytes    = (string) file_get_contents($artifact->getAbsolutePath());
+        $source   = fn (Closure $open): FixedResolver => new FixedResolver(new RemoteDrillSource(new ScriptedRemoteTarget($this->target, open: fn (string $k) => $k === $key ? $open() : $this->target->openRead($k)), $key, 'backups/', backupId: $id));
+        $this->stats('drill_slow', ['user' => [3, '111']]);
+        $request = new RemoteDrillRequest('ops', backupId: $id, schema: 'drill_slow');
+
+        $pieces = [substr($bytes, 0, 10), ...array_fill(0, 500, ''), substr($bytes, 10)];
+        $result = $this->remoteDrill(restricted: true, resolver: $source(static fn () => SilentReadStream::open($pieces, ends: true)), clock: new MockClock('2026-12-01 10:00:00'), downloadTimeout: 60)->drill($request);
+        self::assertSame($key, $result->remoteKey);
+
+        $pair = stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, STREAM_IPPROTO_IP);
+        self::assertIsArray($pair);
+        try {
+            // One second (the smallest download_timeout): a timeout of 0 makes PHP read without waiting, so no read times out.
+            $this->remoteDrill(restricted: true, resolver: $source(static fn () => $pair[0]), clock: new MockClock('2026-12-01 10:00:00'), downloadTimeout: 1)->drill($request);
+            self::fail('Expected RemoteTargetException');
+        } catch (RemoteTargetException $e) {
+            self::assertStringContainsString('failed or timed out', $e->getMessage());
+        }
+    }
+
     public function testLimitsDiskSpaceAndDeadline(): void
     {
         $artifact = $this->publishBackup();
@@ -824,6 +969,7 @@ final class RemoteDrillTest extends TestCase
         ?Closure $freeSpace = null,
         ?LockFactory $lockFactory = null,
         bool $skipBinlog = false,
+        int $downloadTimeout = RemoteRestoreDrill::DEFAULT_DOWNLOAD_TIMEOUT,
     ): RemoteRestoreDrillInterface {
         return new RemoteRestoreDrill(
             new RestoreDrill($this->archiver($signer), $this->importer($skipBinlog), $this->collector(), $this->root . '/work', restrictedAccount: $restricted),
@@ -835,6 +981,7 @@ final class RemoteDrillTest extends TestCase
             $lockFactory,
             workDir: $this->root . '/work',
             maxArchiveBytes: $maxBytes,
+            downloadTimeoutSeconds: $downloadTimeout,
             eventDispatcher: $this->dispatcher,
             clock: $clock,
             freeSpace: $freeSpace,
@@ -859,9 +1006,9 @@ final class RemoteDrillTest extends TestCase
     /**
      * @return resource
      */
-    public static function memory(string $data)
+    public static function memory(string $data, string $url = 'php://memory')
     {
-        $stream = fopen('php://memory', 'r+');
+        $stream = fopen($url, 'r+');
         self::assertIsResource($stream);
         fwrite($stream, $data);
         rewind($stream);

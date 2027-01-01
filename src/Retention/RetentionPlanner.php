@@ -29,7 +29,9 @@ use function usort;
  * 6. an empty policy deletes nothing;
  * 7. (1.36+) chains are pruned whole: when any member of a chain (same `chainId`) is kept — or is not succeeded, or
  *    is the parent of a kept item — every member of that chain and every ancestor (`parentId`) is kept. A full backup
- *    that a kept incremental depends on is never returned.
+ *    that a kept incremental depends on is never returned;
+ * 8. (1.44.3+) an id given several times (copies of one backup) is one backup, dated by its newest item: it takes one
+ *    place of `keepLast` or of a bucket, and is returned once.
  *
  * Pure: it never asks the host's {@see RetentionSuspensionInterface} (1.44+). A caller that deletes the returned ids
  * itself must ask the hook before each delete. It only knows the given items: a caller that passes a subset (e.g. one
@@ -63,6 +65,16 @@ final class RetentionPlanner
 
         // Newest first; ties broken by id so the result is deterministic.
         usort($succeeded, static fn (RetentionItem $a, RetentionItem $b): int => [$b->createdAt, $b->id] <=> [$a->createdAt, $a->id]);
+
+        // Copies of one backup count once, with their newest date.
+        $seen = [];
+        foreach ($succeeded as $index => $item) {
+            if (isset($seen[$item->id])) {
+                unset($succeeded[$index]);
+            }
+            $seen[$item->id] = true;
+        }
+        $succeeded = array_values($succeeded);
 
         $keep = [$justCreatedId => true, $succeeded[0]->id => true];
 
