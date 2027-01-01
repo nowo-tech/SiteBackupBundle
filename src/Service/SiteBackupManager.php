@@ -209,6 +209,9 @@ final class SiteBackupManager implements SiteBackupManagerInterface, Incremental
      * 1.44+ (LH-PURGE-HOOKS): when the plan deletes something, the host's {@see RetentionSuspensionInterface} is asked
      * once, under the operation lock the backup holds; while suspended (or when the hook throws) nothing is deleted and
      * one line logs how many backups were kept.
+     *
+     * 1.44.3+: with chains in `storage_dir`, nothing is deleted while a sidecar there is unreadable: its backup may be
+     * an incremental that needs one of the others. A warning names the files.
      */
     private function applyLocalRetention(BackupArtifact $created, ?string $actor): void
     {
@@ -222,15 +225,24 @@ final class SiteBackupManager implements SiteBackupManagerInterface, Incremental
             $items[] = RetentionItem::fromArtifact($artifact);
         }
 
+        $chains = false;
+        foreach ($items as $item) {
+            $chains = $chains || $item->chainId !== null;
+        }
+
         $plan = RetentionPlanner::plan($items, $policy, $created->getId(), $this->clock->now());
+        if ($plan !== [] && $chains) {
+            $unreadable = $this->archiver->unreadableSidecars();
+            if ($unreadable !== []) {
+                $this->logger->warning('SiteBackup: local sidecar unreadable; retention skipped.', $this->context('retention', $created->getId()) + ['sidecars' => $unreadable, 'kept' => count($plan)]);
+
+                return;
+            }
+        }
         if ($plan !== [] && RetentionSuspension::isSuspended($this->retentionSuspension, $this->logger, 'retention')) {
             $this->logger->info('SiteBackup: retention suspended.', $this->context('retention', $created->getId()) + ['kept' => count($plan)]);
 
             return;
-        }
-        $chains = false;
-        foreach ($items as $item) {
-            $chains = $chains || $item->chainId !== null;
         }
         // 1.36+: with chains, newest first (an incremental before the backup it depends on); otherwise the 1.35 order.
         foreach ($chains ? array_reverse($plan) : $plan as $id) {

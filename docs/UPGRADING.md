@@ -150,6 +150,31 @@
 
 ## Unreleased
 
+No breaking change, no configuration change and no database change. Check these points:
+
+- **A backup or an import now fails when its `.meta.json` sidecar cannot be written completely**, for example on a full
+  disk, and removes its own archive. Before, it could report success for an archive that was not listed. Check that you
+  notice failed backups.
+- **Incremental backups in `storage_dir`.** While a `.meta.json` file there is damaged, or its chain fields have a wrong
+  type, the local retention deletes nothing and logs `SiteBackup: local sidecar unreadable; retention skipped.` with the
+  file name, after each backup that would have deleted something. Repair that file from its own copy, or move it and its
+  archive away. A manual delete does not check it. See [USAGE.md](USAGE.md#retention).
+- **Incremental backups on a remote target.** An archive that has no sidecar now keeps its chain, and the log names it. Do
+  not delete it for that reason alone: it is normally complete, and a later incremental can depend on it. See
+  [REMOTE-TARGETS.md](REMOTE-TARGETS.md#publish-verify-prune).
+- **Rights of the account that prunes.** When a chain is to be deleted, `prune()` can call `head()` for archives that
+  `list()` returns without metadata. If one of these calls fails, the backups of chains stay in that run, with a warning
+  in every run. Check that the account may read the metadata of every backup in the prefix.
+- **`VerifyMode::FullRehash`.** When the read fails after the object was opened, or brings no data for about five
+  minutes, `publish()` throws and leaves the uploaded archive without a sidecar. Publish the backup again under a new key
+  and, after that copy was verified, delete the first one.
+- **Remote restore drills with a storage client that downloads the whole archive before it returns the stream.** Only you
+  have to check something, for example with SFTP through Flysystem or a client of your own that buffers. That download now
+  counts for `backup.drill.remote.download_timeout` (default 3600 seconds); before, it had no limit from the bundle. A
+  drill that needs longer now fails with `The download exceeded backup.drill.remote.download_timeout.` Compare the option
+  with the download time of your largest archive and raise it if needed (maximum 86400). Set a timeout in the client too:
+  the bundle cannot interrupt it. Clients that return an open connection need no change.
+
 ## To 1.44.2
 
 From **1.44.1**:

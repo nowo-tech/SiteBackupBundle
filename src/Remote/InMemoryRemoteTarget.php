@@ -49,6 +49,8 @@ final class InMemoryRemoteTarget implements BackupRemoteTargetInterface
         // @igor-ignore - Test / demo double, never registered as a service: holding the uploads is its purpose.
         ksort($this->objects);
         foreach ($this->objects as $key => $object) {
+            // PHP turns a key made only of digits into an integer.
+            $key = (string) $key;
             if (str_starts_with($key, $prefix)) {
                 yield $this->object($key);
             }

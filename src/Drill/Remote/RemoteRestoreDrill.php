@@ -30,6 +30,7 @@ use Nowo\SiteBackupBundle\Model\ArchivePassword;
 use Nowo\SiteBackupBundle\Remote\BackupRemoteTargetInterface;
 use Nowo\SiteBackupBundle\Remote\RemoteBackupPublisher;
 use Nowo\SiteBackupBundle\Remote\RemoteObject;
+use Nowo\SiteBackupBundle\Remote\RemoteStream;
 use Psr\Clock\ClockInterface;
 use Psr\EventDispatcher\EventDispatcherInterface;
 use RuntimeException;
@@ -47,7 +48,6 @@ use function fclose;
 use function feof;
 use function filesize;
 use function fopen;
-use function fread;
 use function fwrite;
 use function hash;
 use function hash_equals;
@@ -397,6 +397,9 @@ final class RemoteRestoreDrill implements RemoteRestoreDrillInterface
     /**
      * Streams the archive into $work and verifies size and SHA-256.
      *
+     * The deadline counts from before the target opens the archive: a target may download all of it there and return a
+     * buffered copy. The bundle cannot interrupt that call; it refuses the copy when it arrives too late.
+     *
      * @param Closure(): void $beat
      */
     private function download(RemoteDrillSource $source, string $work, string $sha, int $size, Closure $beat, ?DrillProgressInterface $progress = null): string
@@ -413,21 +416,15 @@ final class RemoteRestoreDrill implements RemoteRestoreDrillInterface
         $hash    = hash_init('sha256');
         $written = 0;
         try {
-            $in       = $this->remote('read', static fn (): mixed => $target->openRead($source->key));
             $deadline = $this->clock->now()->getTimestamp() + $this->downloadTimeoutSeconds;
+            $in       = $this->remote('read', static fn (): mixed => $target->openRead($source->key));
             if (!is_resource($in)) {
                 throw new RemoteTargetException('The remote target returned no readable stream.');
             }
             stream_set_timeout($in, $this->downloadTimeoutSeconds);
             $progress?->progress(DrillProgressInterface::DOWNLOAD, 0, $size);
             while (!feof($in)) {
-                if ($this->clock->now()->getTimestamp() > $deadline) {
-                    throw new RemoteTargetException('The download exceeded backup.drill.remote.download_timeout.');
-                }
-                $chunk = fread($in, self::CHUNK_BYTES);
-                if ($chunk === false || stream_get_meta_data($in)['timed_out']) {
-                    throw new RemoteTargetException('The remote read failed or timed out.');
-                }
+                $chunk = $this->read($in, self::CHUNK_BYTES, $deadline);
                 $written += strlen($chunk);
                 if ($written > $size) {
                     throw new CorruptArchiveException('The remote archive is larger than its sidecar records.', CorruptArchiveException::CHECKSUM);
@@ -454,16 +451,44 @@ final class RemoteRestoreDrill implements RemoteRestoreDrillInterface
     }
 
     /**
+     * The next chunk of a remote stream, within the deadline.
+     *
+     * @param resource $in
+     * @param positive-int $length
+     *
+     * @throws RemoteTargetException
+     */
+    private function read($in, int $length, int $deadline): string
+    {
+        if ($this->clock->now()->getTimestamp() > $deadline) {
+            throw new RemoteTargetException('The download exceeded backup.drill.remote.download_timeout.');
+        }
+        $chunk = RemoteStream::read($in, $length, $this->clock);
+        // PHP leaves `timed_out` out for streams that cannot time out (`php://temp`, `data:`), whatever the stubs say.
+        if (stream_get_meta_data($in)['timed_out'] ?? false) { // @phpstan-ignore nullCoalesce.offset
+            throw new RemoteTargetException('The remote read failed or timed out.');
+        }
+
+        return $chunk;
+    }
+
+    /**
+     * @throws CorruptArchiveException|RemoteTargetException
+     *
      * @return array<string, mixed>
      */
     private function readSidecar(BackupRemoteTargetInterface $target, string $key): array
     {
-        $stream = $this->remote('sidecar read', static fn (): mixed => $target->openRead($key));
-        $raw    = '';
+        $deadline = $this->clock->now()->getTimestamp() + $this->downloadTimeoutSeconds;
+        $stream   = $this->remote('sidecar read', static fn (): mixed => $target->openRead($key));
+        $raw      = '';
         try {
+            if (is_resource($stream)) {
+                stream_set_timeout($stream, $this->downloadTimeoutSeconds);
+            }
             // EO-I10: network streams return short reads; read up to the cap in a loop.
             while (is_resource($stream) && !feof($stream) && strlen($raw) <= self::SIDECAR_MAX_BYTES) {
-                $raw .= (string) fread($stream, self::SIDECAR_MAX_BYTES + 1 - strlen($raw));
+                $raw .= $this->read($stream, self::SIDECAR_MAX_BYTES + 1 - strlen($raw), $deadline);
             }
         } finally {
             if (is_resource($stream)) {

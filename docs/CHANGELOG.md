@@ -95,6 +95,43 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **`RemoteBackupPublisher::prune()` and archives of a chain without a sidecar:** such an archive now keeps its chain, so
+  the full backup it needs is not deleted. This needs a storage target that gives the object metadata back, and a backup
+  id in the archive key.
+- **`prune()` compares the chain in a sidecar with the chain in the metadata of its archive.** When they differ, the
+  archive and both chains are kept.
+- **`head()` calls of `prune()`:** when the policy drops a backup and `list()` gave no metadata, `prune()` asks for that of
+  archives without a sidecar (at most 1000, only keys with a backup id) and, with signatures required, of archives with
+  one. When a call fails, no backup of a chain is deleted in that run, a warning names the key, and the key is in
+  `PruneReport::$errors`. With more than 1000 archives to ask, `$errors` has `TooManyArchivesWithoutSidecar` under the
+  prefix.
+- **An unreadable remote sidecar that stops the run** is now logged with the number of backups that were not deleted.
+- **Retention counts a backup once, however many copies it has.** With one backup under several keys, `keepLast` and the
+  daily, weekly and monthly rules used to count every copy, so fewer different backups were kept.
+  `RetentionPlanner::plan()` returns each id once.
+- **Local retention with chains and an unreadable `.meta.json`:** nothing is deleted in that run and a warning names the
+  file. Before, a backup that an incremental needed could be deleted.
+- **A `.meta.json` that is valid JSON but no backup** (`null`, `{}`, a list, no usable id, file name or path, a negative
+  size) is left out of the backup list, and new backups work. Before, listing the backups failed. A remote sidecar whose
+  `chain` block has a wrong type counts as unreadable.
+- **The `.meta.json` file of a backup is written in one step** (temporary file, then rename), with the same permissions
+  (`0600`). A process killed at that moment leaves no half-written file; its temporary file is removed by a later backup
+  or by `nowo:site-backup:cleanup`, when it is at least an hour old. **A backup or import whose sidecar cannot be written
+  completely now fails** and removes its archive, instead of leaving an archive that is not listed.
+- **An import refuses an archive whose recorded chain ids are not text.**
+- **`prune()` and `orphans()` accept object names made only of digits.** They used to stop with a `TypeError`.
+- **Remote restore drill:**
+  - A storage client that returns a buffered copy (`php://temp`) no longer fills the log with `Undefined array key`
+    warnings.
+  - `backup.drill.remote.download_timeout` now also counts the time the storage client needs to open the archive, and
+    applies to the sidecar too.
+- **Remote reads that bring nothing and never end** now stop: in a drill at `download_timeout`, in `prune()`, `orphans()`
+  and `VerifyMode::FullRehash` after about five minutes without data.
+- **`VerifyMode::FullRehash` keeps the uploaded archive when its read fails or brings no more data**, because nothing is
+  known about the stored bytes. `publish()` throws and writes no sidecar. Different bytes are still deleted.
+
 ## [1.44.2] - 2026-12-31
 
 ### Fixed

@@ -42,7 +42,8 @@ use const SODIUM_CRYPTO_SIGN_SEEDBYTES;
  * The signed message is `nowo-site-backup-signature-v1\n` + the canonical JSON (keys sorted) of exactly: id,
  * created_at, format, encrypted, encryption, key_id, sha256 (archive bytes), size, plaintext_sha256 and
  * checksums_sha256 (SHA-256 of the canonical per-file checksum map, so every archived file's content). It does NOT
- * cover content, table_rules, table_stats, label, created_by, extra_meta or warnings. It protects the sidecars that
+ * cover content, table_rules, table_stats, label, created_by, extra_meta, warnings or the chain fields (chain_id,
+ * parent_id; the remote prune compares the chain id with the metadata of the archive object). It protects the sidecars that
  * retention and import trust, and unencrypted archives, against a bucket writer. With `backup.signing.required`
  * (default when a verification key is configured) an unsigned sidecar is refused (EO-M2).
  *

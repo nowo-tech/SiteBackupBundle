@@ -35,6 +35,7 @@ use Nowo\SiteBackupBundle\Incremental\IncrementalOptions;
 use Nowo\SiteBackupBundle\Incremental\MysqlBinlogTool;
 use Nowo\SiteBackupBundle\Incremental\MysqlClientBinlogServer;
 use Nowo\SiteBackupBundle\Model\ArchivePassword;
+use Nowo\SiteBackupBundle\Model\BackupArtifact;
 use Nowo\SiteBackupBundle\Model\BackupOptions;
 use Nowo\SiteBackupBundle\Remote\InMemoryRemoteTarget;
 use Nowo\SiteBackupBundle\Remote\RemoteBackupPublisher;
@@ -66,6 +67,7 @@ use function implode;
 use function rewind;
 use function str_repeat;
 use function strlen;
+use function substr;
 use function symlink;
 use function touch;
 
@@ -424,6 +426,58 @@ final class PpAuditFixesTest extends TestCase
             }
         }
         self::assertSame($ids, $deletes, 'oldest first, as in 1.35');
+    }
+
+    /**
+     * 1.44.3: a local sidecar that is not readable may belong to an incremental that needs an older backup.
+     */
+    public function testLocalRetentionWaitsForAnUnreadableSidecar(): void
+    {
+        $damages = [
+            'cut'        => static fn (string $json): string => substr($json, 0, 40),
+            'null'       => static fn (): string => 'null',
+            'wrong type' => static fn (string $json): string => (string) json_encode(['meta' => 'x'] + (array) json_decode($json, true)),
+        ];
+        foreach ([['cut', true], ['null', true], ['wrong type', true], ['null', false]] as [$damage, $chains]) {
+            $storage  = $this->root . '/unreadable-' . $damage . (int) $chains;
+            $clock    = new MockClock(new DateTimeImmutable('-10 days'));
+            $archiver = new BackupArchiver($this->project, $storage, ['config'], [], null, 60, clock: $clock);
+            $manager  = new SiteBackupManager(
+                archiver: $archiver,
+                restoreOrchestrator: new RestoreOrchestrator($this->project, $archiver, new MemoryRestoreProgressStorage(), []),
+                historyStorage: new MemoryHistoryStorage(),
+                clock: $clock,
+                logger: $logger = new RecordingLogger(),
+                localRetention: new RetentionPolicy(keepLast: 1),
+            );
+            $options = new BackupOptions(includeDatabase: false, recordFileManifest: $chains);
+            $full    = $manager->createBackup($options);
+            $clock->sleep(60);
+            $second = $manager->createBackup($chains ? $manager->incrementalOptions($full->getId()) : $options);
+            $clock->sleep(60);
+            $sidecar = $storage . '/' . $second->getId() . '.meta.json';
+            $content = (string) file_get_contents($sidecar);
+            file_put_contents($sidecar, $damages[$damage]($content));
+
+            $third = $manager->createBackup($options);
+            $lines = implode("\n", $logger->lines());
+            if (!$chains) {
+                self::assertNull($manager->getBackup($full->getId()), 'without chains nothing can depend on it');
+                self::assertStringNotContainsString('sidecar unreadable', $lines);
+                continue;
+            }
+            self::assertNotNull($manager->getBackup($full->getId()));
+            self::assertFileExists($full->getAbsolutePath());
+            self::assertStringContainsString('local sidecar unreadable', $lines);
+
+            // Repaired: the next run deletes what the policy drops.
+            file_put_contents($sidecar, $content);
+            $clock->sleep(60);
+            $last = $manager->createBackup($options);
+            self::assertSame([$last->getId()], array_map(static fn (BackupArtifact $a): string => $a->getId(), $manager->listBackups()));
+            self::assertFileDoesNotExist($third->getAbsolutePath());
+        }
+        self::assertSame([], (new BackupArchiver($this->project, $this->root . '/none', [], [], null, 60))->unreadableSidecars());
     }
 
     public function testCornerCasesOfTheNewPaths(): void

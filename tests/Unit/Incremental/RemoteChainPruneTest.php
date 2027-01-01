@@ -16,12 +16,15 @@ use Nowo\SiteBackupBundle\Remote\InMemoryRemoteTarget;
 use Nowo\SiteBackupBundle\Remote\RemoteBackupPublisher;
 use Nowo\SiteBackupBundle\Remote\RemoteObject;
 use Nowo\SiteBackupBundle\Retention\RetentionPolicy;
+use Nowo\SiteBackupBundle\Signing\BackupSigner;
 use Nowo\SiteBackupBundle\Tests\Unit\Engine\EngineFixtures;
+use Nowo\SiteBackupBundle\Tests\Unit\RecordingLogger;
 use PHPUnit\Framework\TestCase;
 use RuntimeException;
 use Symfony\Component\Clock\MockClock;
 use Symfony\Component\Filesystem\Filesystem;
 
+use function array_column;
 use function array_keys;
 use function array_map;
 use function array_unique;
@@ -29,10 +32,12 @@ use function array_values;
 use function file_put_contents;
 use function fopen;
 use function fwrite;
+use function implode;
 use function in_array;
 use function json_decode;
 use function json_encode;
 use function rewind;
+use function sprintf;
 use function stream_get_contents;
 use function strlen;
 use function touch;
@@ -46,6 +51,9 @@ final class RemoteChainPruneTest extends TestCase
     private MockClock $clock;
 
     private BackupArchiver $archiver;
+
+    /** @var list<string> keys that prune() asked head() for */
+    private array $asked = [];
 
     protected function setUp(): void
     {
@@ -253,6 +261,207 @@ final class RemoteChainPruneTest extends TestCase
         self::assertSame(['DependentNotDeleted'], array_values(array_unique($report->errors)));
     }
 
+    /**
+     * 1.44.3: the upload of an incremental stopped before its sidecar. Its archive still needs the full backup.
+     */
+    public function testAnArchiveWithoutASidecarKeepsItsChain(): void
+    {
+        foreach ([false, true] as $listed) {
+            $inner     = new InMemoryRemoteTarget();
+            $target    = $listed ? $inner : $this->listingWithoutMetadata($inner);
+            $logger    = new RecordingLogger();
+            $publisher = new RemoteBackupPublisher(clock: $this->clock, logger: $logger);
+            $old       = $this->publish($publisher, $inner, $this->full());
+            $full      = $this->publish($publisher, $inner, $this->full());
+            $first     = $this->publish($publisher, $inner, $this->incremental($full));
+            $second    = $this->publish($publisher, $inner, $this->incremental($first));
+            $last      = $this->publish($publisher, $inner, $this->full());
+            $this->put($inner, 'p/foreign.bin', 'x');
+
+            // In the middle of a chain whose head the filter rejects.
+            $inner->delete($this->key($first) . RemoteBackupPublisher::SIDECAR_SUFFIX);
+            $report = $publisher->prune($target, 'p/', new RetentionPolicy(keepLast: 1), $last->getId(), $this->rejecting($second));
+            self::assertSame([$this->key($old)], $report->deletedKeys);
+            self::assertSame([], $report->errors);
+            $this->assertStored($inner, $full, $second, $last);
+
+            // At the head: nothing else names the full backup.
+            $inner->delete($this->key($second));
+            $inner->delete($this->key($second) . RemoteBackupPublisher::SIDECAR_SUFFIX);
+            $report = $publisher->prune($target, 'p/', new RetentionPolicy(keepLast: 1), $last->getId());
+            self::assertSame([], $report->deletedKeys);
+            self::assertNotNull($inner->head($this->key($first)));
+            self::assertStringContainsString('remote archive of a chain without a sidecar', implode("\n", $logger->lines()));
+
+            // Once that archive is gone the chain goes.
+            $inner->delete($this->key($first));
+            self::assertSame([$this->key($full)], $publisher->prune($target, 'p/', new RetentionPolicy(keepLast: 1), $last->getId())->deletedKeys);
+        }
+    }
+
+    /**
+     * Its metadata cannot be read: it could belong to any chain, so chains stay. Other backups still go.
+     */
+    public function testAnArchiveWithoutASidecarThatCannotBeCheckedKeepsEveryChain(): void
+    {
+        $inner     = new InMemoryRemoteTarget();
+        $publisher = new RemoteBackupPublisher(clock: $this->clock, logger: $logger = new RecordingLogger());
+        $plain     = $this->publish($publisher, $inner, $this->archiver->create());
+        $full      = $this->publish($publisher, $inner, $this->full());
+        $first     = $this->publish($publisher, $inner, $this->incremental($full));
+        $last      = $this->publish($publisher, $inner, $this->full());
+        $inner->delete($this->key($first) . RemoteBackupPublisher::SIDECAR_SUFFIX);
+
+        $report = $publisher->prune($this->listingWithoutMetadata($inner, $this->key($first)), 'p/', new RetentionPolicy(keepLast: 1), $last->getId());
+        self::assertSame([$this->key($plain)], $report->deletedKeys);
+        self::assertSame([$this->key($first) => RuntimeException::class], $report->errors);
+        $this->assertStored($inner, $full, $last);
+        $lines = implode("\n", $logger->lines());
+        self::assertStringContainsString('the metadata of a remote archive cannot be read', $lines);
+        self::assertStringContainsString('no backup of a chain is deleted in this run', $lines);
+        self::assertContains($this->key($first), array_column(array_column($logger->records, 'context'), 'key'));
+    }
+
+    /**
+     * Other files of a shared prefix are never asked for metadata, and nothing is asked when nothing is to be deleted.
+     */
+    public function testOnlyArchivesThatCanBeBackupsAreAskedForTheirMetadata(): void
+    {
+        $inner     = new InMemoryRemoteTarget();
+        $publisher = new RemoteBackupPublisher(clock: $this->clock);
+        $full      = $this->publish($publisher, $inner, $this->full());
+        $first     = $this->publish($publisher, $inner, $this->incremental($full));
+        $last      = $this->publish($publisher, $inner, $this->full());
+        $this->put($inner, 'p/locked.bin', 'x');
+        for ($i = 0; $i < 50; ++$i) {
+            $this->put($inner, 'p/files/' . $i, 'x');
+        }
+        $bare = 'p/20260101-000000-0000abcd.tar.gz';
+        $this->put($inner, $bare, 'x');
+        $target = $this->listingWithoutMetadata($inner, 'p/locked.bin');
+
+        self::assertSame([], $publisher->prune($target, 'p/', new RetentionPolicy(keepLast: 9), $last->getId())->deletedKeys);
+        self::assertSame([], $this->asked);
+
+        $report = $publisher->prune($target, 'p/', new RetentionPolicy(keepLast: 1), $last->getId());
+        self::assertSame([$this->key($first), $this->key($full)], $report->deletedKeys);
+        self::assertSame([], $report->errors);
+        self::assertSame([$bare], $this->asked);
+    }
+
+    /**
+     * An unreadable sidecar on a target without metadata: the run deletes nothing and says so, when there was something.
+     */
+    public function testAnUnreadableSidecarWithoutMetadataSaysThatNothingIsDeleted(): void
+    {
+        $target    = new InMemoryRemoteTarget(false);
+        $publisher = new RemoteBackupPublisher(clock: $this->clock, logger: $logger = new RecordingLogger());
+        $full      = $this->publish($publisher, $target, $this->full());
+        $broken    = $this->publish($publisher, $target, $this->incremental($full));
+        $last      = $this->publish($publisher, $target, $this->full());
+        $this->put($target, $this->key($broken) . RemoteBackupPublisher::SIDECAR_SUFFIX, '{');
+        $line = 'no backup is deleted in this run';
+
+        $publisher->prune($target, 'p/', new RetentionPolicy(keepLast: 9), $last->getId());
+        self::assertStringNotContainsString($line, implode("\n", $logger->lines()));
+
+        $report = $publisher->prune($target, 'p/', new RetentionPolicy(keepLast: 1), $last->getId());
+        self::assertSame([], $report->deletedKeys);
+        self::assertSame([$this->key($broken) . RemoteBackupPublisher::SIDECAR_SUFFIX => 'UnreadableSidecar'], $report->errors);
+        self::assertStringContainsString($line, implode("\n", $logger->lines()));
+        $this->assertStored($target, $full, $last);
+    }
+
+    /**
+     * The sidecar names one chain and the object another: both chains stay whole.
+     */
+    public function testBothChainsStayWhenSidecarAndObjectNameDifferentOnes(): void
+    {
+        $target    = new InMemoryRemoteTarget();
+        $publisher = new RemoteBackupPublisher(clock: $this->clock);
+        $one       = $this->publish($publisher, $target, $this->full());
+        $side      = $this->publish($publisher, $target, $this->incremental($one));
+        $two       = $this->publish($publisher, $target, $this->full());
+        $member    = $this->publish($publisher, $target, $this->incremental($two));
+        $last      = $this->publish($publisher, $target, $this->full());
+        // $member belongs to the chain of $two; its sidecar says the chain of $one, directly on its full backup.
+        $this->rewriteKeepingMetadata($target, $this->key($member), ['chain' => ['chain_id' => $one->getId(), 'parent_id' => $one->getId(), 'type' => 'incremental']]);
+
+        $report = $publisher->prune($target, 'p/', new RetentionPolicy(keepLast: 1), $last->getId());
+        self::assertSame([], $report->deletedKeys);
+        $this->assertStored($target, $one, $side, $two, $member, $last);
+    }
+
+    /**
+     * The number of questions has a limit; beyond it the chains stay.
+     */
+    public function testTheNumberOfQuestionsIsLimited(): void
+    {
+        $inner     = new InMemoryRemoteTarget();
+        $publisher = new RemoteBackupPublisher(clock: $this->clock, logger: $logger = new RecordingLogger());
+        $plain     = $this->publish($publisher, $inner, $this->archiver->create());
+        $full      = $this->publish($publisher, $inner, $this->full());
+        $last      = $this->publish($publisher, $inner, $this->full());
+        for ($i = 0; $i < 1001; ++$i) {
+            $this->put($inner, sprintf('p/20260101-000000-%08x.tar.gz', $i), 'x');
+        }
+
+        $report = $publisher->prune($this->listingWithoutMetadata($inner), 'p/', new RetentionPolicy(keepLast: 1), $last->getId());
+        self::assertSame([$this->key($plain)], $report->deletedKeys);
+        self::assertSame(['p/' => 'TooManyArchivesWithoutSidecar'], $report->errors);
+        self::assertCount(1000, $this->asked);
+        $this->assertStored($inner, $full, $last);
+        self::assertStringContainsString('too many remote archives without a sidecar', implode("\n", $logger->lines()));
+    }
+
+    /**
+     * 1.44.3: the signature does not cover the chain block, the metadata of the object names the chain too.
+     */
+    public function testASidecarThatDoesNotNameTheChainOfItsArchiveKeepsThatChain(): void
+    {
+        $signer         = new BackupSigner(BackupSigner::generateKeyPair()['secret_key']);
+        $this->archiver = new BackupArchiver($this->root . '/project', $this->root . '/signed', ['config'], [], null, 60, clock: $this->clock, signer: $signer);
+        foreach ([[], ['chain' => []], ['chain' => ['chain_id' => 'other', 'type' => 'incremental']]] as $changed) {
+            foreach ([false, true] as $filtered) {
+                $inner     = new InMemoryRemoteTarget();
+                $logger    = new RecordingLogger();
+                $publisher = new RemoteBackupPublisher(clock: $this->clock, signer: $signer, logger: $logger);
+                $old       = $this->publish($publisher, $inner, $this->full());
+                $full      = $this->publish($publisher, $inner, $this->full());
+                $first     = $this->publish($publisher, $inner, $this->incremental($full));
+                $last      = $this->publish($publisher, $inner, $this->full());
+                $this->rewriteKeepingMetadata($inner, $this->key($first), $changed);
+
+                $report = $publisher->prune($this->listingWithoutMetadata($inner), 'p/', new RetentionPolicy(keepLast: 1), $last->getId(), $filtered ? $this->rejecting($first) : null);
+                self::assertSame([$this->key($old)], $report->deletedKeys);
+                self::assertSame([], $report->errors);
+                $this->assertStored($inner, $full, $first, $last);
+                self::assertStringContainsString('does not name the chain of its archive', implode("\n", $logger->lines()));
+
+                // The metadata cannot be read: nothing is deleted.
+                $report = $publisher->prune($this->listingWithoutMetadata($inner, $this->key($first)), 'p/', new RetentionPolicy(keepLast: 1), $last->getId());
+                self::assertSame([], $report->deletedKeys);
+                self::assertSame([$this->key($first) => RuntimeException::class], $report->errors);
+            }
+        }
+    }
+
+    /**
+     * Without signatures the metadata is used when the listing has it, and never asked for.
+     */
+    public function testWithoutSignaturesNoArchiveWithASidecarIsAskedForItsMetadata(): void
+    {
+        $inner     = new InMemoryRemoteTarget();
+        $publisher = new RemoteBackupPublisher(clock: $this->clock);
+        $full      = $this->publish($publisher, $inner, $this->full());
+        $first     = $this->publish($publisher, $inner, $this->incremental($full));
+        $last      = $this->publish($publisher, $inner, $this->full());
+
+        $report = $publisher->prune($this->listingWithoutMetadata($inner, $this->key($first)), 'p/', new RetentionPolicy(keepLast: 1), $last->getId());
+        self::assertSame([$this->key($first), $this->key($full)], $report->deletedKeys);
+        self::assertSame([], $report->errors);
+    }
+
     private function full(): BackupArtifact
     {
         return $this->archiver->create(new BackupOptions(includeDatabase: false, recordFileManifest: true));
@@ -305,6 +514,40 @@ final class RemoteChainPruneTest extends TestCase
         });
 
         return $storage;
+    }
+
+    /**
+     * Like most object stores: only head() gives the metadata.
+     */
+    private function listingWithoutMetadata(InMemoryRemoteTarget $target, ?string $unreadable = null): BackupRemoteTargetInterface
+    {
+        $storage = $this->createStub(BackupRemoteTargetInterface::class);
+        $storage->method('list')->willReturnCallback(static function (string $prefix) use ($target): iterable {
+            foreach ($target->list($prefix) as $object) {
+                yield new RemoteObject($object->key, $object->sizeBytes, $object->lastModified);
+            }
+        });
+        $storage->method('head')->willReturnCallback(function (string $key) use ($target, $unreadable): ?RemoteObject {
+            $this->asked[] = $key;
+
+            return $key === $unreadable ? throw new RuntimeException('503 Service Unavailable') : $target->head($key);
+        });
+        $storage->method('openRead')->willReturnCallback($target->openRead(...));
+        $storage->method('delete')->willReturnCallback($target->delete(...));
+
+        return $storage;
+    }
+
+    /**
+     * Replaces the chain block of a sidecar; the archive object keeps its bytes and metadata.
+     *
+     * @param array<string, mixed> $chain
+     */
+    private function rewriteKeepingMetadata(InMemoryRemoteTarget $target, string $key, array $chain): void
+    {
+        $sidecar = $this->sidecar($target, $key);
+        unset($sidecar['chain']);
+        $target->overwrite($key . RemoteBackupPublisher::SIDECAR_SUFFIX, (string) json_encode($chain + $sidecar));
     }
 
     private function publish(RemoteBackupPublisher $publisher, InMemoryRemoteTarget $target, BackupArtifact $artifact): BackupArtifact
